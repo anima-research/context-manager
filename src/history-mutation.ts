@@ -323,7 +323,7 @@ const OP_FIELDS: Record<HistoryMutationOp['kind'], readonly string[]> = {
   remove_messages: ['kind', 'messageIds', 'expectedSha256ById', 'expandBodyGroups', 'foldedPolicy'],
 };
 
-function describeGiven(value: unknown): string {
+export function describeGiven(value: unknown): string {
   if (typeof value === 'string') return JSON.stringify(value.length > 40 ? `${value.slice(0, 40)}…` : value);
   if (value === null) return 'null';
   if (Array.isArray(value)) return 'an array';
@@ -1000,7 +1000,13 @@ export class HistoryMutationError extends Error {
   }
 }
 
-/** What an apply did: the branch it built and moved the store to, from what, and what it dropped. */
+/**
+ * What an apply did: the branch it built and moved the store to, from what,
+ * and what it dropped. To undo an apply, switch the store to `sourceBranch`
+ * and re-initialize every other manager on it: the apply wrote nothing to
+ * the source branch, and what the agents wrote on the target since stays on
+ * the target.
+ */
 export interface HistoryMutationReceipt {
   sourceBranch: string;
   targetBranch: string;

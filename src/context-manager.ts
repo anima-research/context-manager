@@ -55,7 +55,7 @@ import {
 } from './types/index.js';
 import type { DerivationManifestOptions, ExternalMemoryProvenance, ExternalMemoryStrategy, HistoryMemorySource, HistoryMutationStrategy, MemoryWorkItem, MemoryWorkTarget, SummaryTextEdit, SummaryTextEditOptions } from './types/index.js';
 import {
-  describeTarget, historyAnomalies, HistoryMutationError, introducedAnomalies, planMutation, readBackMismatches, readerReadBackMismatches, snapshotOf,
+  describeGiven, describeTarget, historyAnomalies, HistoryMutationError, introducedAnomalies, planMutation, readBackMismatches, readerReadBackMismatches, snapshotOf,
   type HistoryAnomaly, type HistoryMutationManifest, type HistoryMutationPlan, type HistoryMutationReceipt, type HistoryState, type UnlistedNamespace,
   type MessageEditStamp, type MutationTargetDescription, type MutationViolationCode, type PlannedReader,
 } from './history-mutation.js';
@@ -4765,7 +4765,7 @@ export class ContextManager {
   planHistoryMutation(manifest: HistoryMutationManifest, options: { readers?: readonly ContextManager[]; ignoreNamespaces?: readonly string[] } = {}): HistoryMutationPlan {
     this.requireInitialized('planHistoryMutation');
     const readers = this.readersOf(options.readers, 'planHistoryMutation');
-    return planMutation(this.historyState(), manifest, readers, this.unlistedNamespaces(readers, options.ignoreNamespaces));
+    return planMutation(this.historyState(), manifest, readers, this.unlistedNamespaces(readers, options.ignoreNamespaces, 'planHistoryMutation'));
   }
 
   private readersOf(
@@ -4774,6 +4774,10 @@ export class ContextManager {
   ): Array<{ manager: ContextManager; namespace: string; state: HistoryState; strategy: () => ContextStrategy }> {
     const out: Array<{ manager: ContextManager; namespace: string; state: HistoryState; strategy: () => ContextStrategy }> = [];
     const namespaces = new Set([this.strategyNamespace]);
+    const given: unknown = readers ?? [];
+    if (!Array.isArray(given) || given.some((reader) => !(reader instanceof ContextManager))) {
+      throw new Error(`ContextManager.${operation}: readers is ${describeGiven(given)}, not an array of managers, so nothing is written: give an array of ContextManager instances`);
+    }
     for (const reader of readers ?? []) {
       if (reader === this) throw new Error(`ContextManager.${operation}: a reader is the manager itself, so nothing is written: leave it out of readers`);
       if (out.some((r) => r.manager === reader)) throw new Error(`ContextManager.${operation}: the reader with strategy namespace ${reader.strategyNamespace} is named twice, so nothing is written: name each reader once`);
@@ -4804,7 +4808,16 @@ export class ContextManager {
     return historyAnomalies(this.visibleHistoryState('checkHistoryInvariants'));
   }
 
-  private unlistedNamespaces(readers: ReadonlyArray<{ namespace: string }>, ignore: readonly string[] = []): { namespaces: UnlistedNamespace[]; ignore: readonly string[] } {
+  private unlistedNamespaces(
+    readers: ReadonlyArray<{ namespace: string }>,
+    ignore: readonly string[] | undefined,
+    operation: 'planHistoryMutation' | 'compileMutationPreview' | 'applyHistoryMutation',
+  ): { namespaces: UnlistedNamespace[]; ignore: readonly string[] } {
+    const given: unknown = ignore ?? [];
+    const isNamespaces = (value: unknown): value is readonly string[] => Array.isArray(value) && value.every((namespace) => typeof namespace === 'string');
+    if (!isNamespaces(given)) {
+      throw new Error(`ContextManager.${operation}: ignoreNamespaces is ${describeGiven(given)}, not an array of namespaces, so nothing is written: give an array of strings`);
+    }
     const listed = new Set([this.strategyNamespace, ...readers.map((r) => r.namespace)]);
     const ids = new Set(this.store.listStates().map((state) => state.id));
     const suffixes = ['/autobio:summaries', '/autobio:chunks', '/window'];
@@ -4817,7 +4830,7 @@ export class ContextManager {
       const value: unknown = this.store.getStateJson(id);
       return Array.isArray(value) ? value : [];
     };
-    const namespaces = [...found].filter((namespace) => !listed.has(namespace) && !ignore.includes(namespace)).sort().map((namespace): UnlistedNamespace => {
+    const namespaces = [...found].filter((namespace) => !listed.has(namespace) && !given.includes(namespace)).sort().map((namespace): UnlistedNamespace => {
       const window = ids.has(windowIndexStateId(namespace)) ? new WindowIndex(this.store, namespace, this.diag) : null;
       return {
         namespace,
@@ -4826,7 +4839,7 @@ export class ContextManager {
         windowHolds: (id) => window !== null && window.mode() === 'presented' && window.ordinalOf(id) !== undefined,
       };
     });
-    return { namespaces, ignore: [...ignore] };
+    return { namespaces, ignore: [...given] };
   }
 
   private visibleHistoryState(operation: 'describeMutationTarget' | 'checkHistoryInvariants'): HistoryState {
@@ -4881,7 +4894,7 @@ export class ContextManager {
     const by = requireEditor('compileMutationPreview', options.by);
     const { budget, injections, selectOptions, beforeCompile, strategy } = options;
     const readers = this.readersOf(options.readers, 'compileMutationPreview');
-    const plan = planMutation(this.historyState(), manifest, readers, this.unlistedNamespaces(readers, options.ignoreNamespaces));
+    const plan = planMutation(this.historyState(), manifest, readers, this.unlistedNamespaces(readers, options.ignoreNamespaces, 'compileMutationPreview'));
     if (!plan.valid) throw invalidPlan(plan);
     const scratch = `preview-mutation/${randomUUID()}`;
     let created: { id: string };
@@ -4916,7 +4929,8 @@ export class ContextManager {
    * the store, so other managers' states come along. A manager bound to it
    * makes the writes. Then `beforeSwitch` runs, where a host writes what
    * else the branch needs through `view` (such as other residents' states),
-   * and a fresh open of the branch reads it back: its rows must be the
+   * and a new manager with a cold strategy, on a view of the branch, reads
+   * it back: its rows must be the
    * source's with the plan's edits and removals (rows appended after them
    * are allowed), its window the source's without the removed rows, each
    * row at its place, its summaries the source's without the plan's drops,
@@ -4949,7 +4963,8 @@ export class ContextManager {
    * cloneForScratch, or a PassthroughStrategy where the reader's strategy
    * keeps no summaries and has no onRetracted): the rows the plan removes
    * leave its window, with what its strategy folded of them, and its
-   * summaries the plan drops go. Each is read back too, by a fresh open: no
+   * summaries the plan drops go. Each is read back too, by a new manager
+   * with a cold strategy on a view of the branch: no
    * removed row in its window and every other row at its place there, the
    * edited rows as planned in its record,
    * its summaries its source's without its planned drops, and no rule
@@ -4986,7 +5001,7 @@ export class ContextManager {
     }
     const readers = this.readersOf(options.readers, 'applyHistoryMutation');
     const state = this.historyState();
-    const plan = planMutation(state, manifest, readers, this.unlistedNamespaces(readers, options.ignoreNamespaces));
+    const plan = planMutation(state, manifest, readers, this.unlistedNamespaces(readers, options.ignoreNamespaces, 'applyHistoryMutation'));
     const refuse = (code: MutationViolationCode, message: string): never => {
       throw new HistoryMutationError(message, [{ opIndex: -1, code, message }], plan);
     };

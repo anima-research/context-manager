@@ -58,7 +58,8 @@
     the head with every state. A manager on that branch makes the writes,
     with a fresh instance of the strategy
     (`ContextStrategy.cloneForScratch`, or `strategy`). After
-    `beforeSwitch`, a fresh open reads the branch back. The rows must be the
+    `beforeSwitch`, a new manager with a cold strategy reads the branch back,
+    on a view of it. The rows must be the
     source's, with the plan's edits and removals. A presented window must
     hold the source window's rows, less the removed ones, each at its place.
     The summaries must be the source's, with the plan's summary edits and
@@ -106,7 +107,8 @@
     leave its window, and the summaries that the plan drops for it go. It
     uses a fresh instance of the reader's strategy (`cloneForScratch`), or a
     `PassthroughStrategy` where that strategy keeps no summaries and has no
-    `onRetracted`. A fresh open reads each reader back too. So a failure
+    `onRetracted`. A new manager with a cold strategy reads each reader back
+    too. So a failure
     before the switch leaves every reader as it was. A reader is refused,
     thrown before anything is written, where it is the manager itself, is
     named twice, shares a strategy namespace with the manager or another
@@ -151,15 +153,6 @@
     record order and in the order that a compile reads the window, with the
     view filter applied, and names a split once in each of the two where it
     stands.
-  - Under `recallEnvelope: 'xml'`, the recall envelope of a summary gains
-    `writtenBy` when the summary's text came from outside the strategy and
-    names who wrote it (`external.by` isn't empty). Its carriers gain it
-    too. The value escapes `&`, `<`, `>`, `"` and line breaks as character
-    references. A summary stored with `external` before this change gains
-    it as well. A compile that renders such a summary sends different bytes
-    once, and so does a compression or merge request whose prompt holds it,
-    so that request can miss its cached prefix once, and a quarantine
-    entry keyed by that request's hash no longer matches it.
   - `editMessage` and `MessageStore.edit` take `{ mergeMetadata }`. The
     store's edit event still carries the content alone.
   - `AutobiographicalStrategy`, `KnowledgeStrategy` and
