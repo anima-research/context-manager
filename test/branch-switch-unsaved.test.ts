@@ -6,8 +6,8 @@
  * selection, and a failed checkpoint leaves the selection in effect. The
  * manager takes that as a switch that is made and not saved: the call
  * rejects, saying so, and the manager refuses work until it is initialized
- * on the branch. Chronicle 0.8 undoes such a selection, so there the switch
- * is a refusal. Each test of a real failed checkpoint runs on the chronicle
+ * on the branch. Chronicle 0.8 keeps the open store on its branch, so
+ * there the switch is a refusal. Each test of a real failed checkpoint runs on the chronicle
  * that behaves as it says; the other tests make the store's answer with
  * wrappers.
  */
@@ -398,6 +398,144 @@ describe('a branch selection that the store makes and does not save', () => {
       }
       assert.equal(store.currentBranch().name, 'main');
       manager.editMessage(id, [{ type: 'text', text: 'an edit' }]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('names the branch that fork(), branchAt() and derive() made where saving it failed and the store keeps it', async () => {
+    const kept: string[] = [];
+    for (const [operation, name] of [['fork', 'forked-here'], ['branchAt', 'cut-here'], ['derive', 'derived-here']] as const) {
+      const path = join(dir, `store-${stores++}`);
+      const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+      try {
+        const id = manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+        const store = manager.getStore();
+        const createBranchAt = store.createBranchAt.bind(store);
+        const createBranchWithStates = store.createBranchWithStates.bind(store);
+        store.createBranchAt = (...args: Parameters<typeof createBranchAt>) => withBranchFileBlocked(path, () => createBranchAt(...args));
+        store.createBranchWithStates = (...args: Parameters<typeof createBranchWithStates>) => withBranchFileBlocked(path, () => createBranchWithStates(...args));
+        let error: unknown;
+        try {
+          error = await (operation === 'fork' ? manager.fork(name)
+            : operation === 'branchAt' ? (async () => manager.branchAt(id, name))()
+              : manager.derive({ branch: name, strategy: new PassthroughStrategy() })).then(() => undefined, (e: unknown) => e);
+        } finally {
+          store.createBranchAt = createBranchAt;
+          store.createBranchWithStates = createBranchWithStates;
+        }
+        assert.ok(error instanceof Error, `${operation} rejects`);
+        if (store.listBranches().some((branch) => branch.name === name)) {
+          kept.push(name);
+          assert.match(error.message, new RegExp(`^ContextManager\\.${operation}: branch ${name} was created, and then saving it failed, so the store holds it unsaved: sync\\(\\) saves it`), operation);
+          assert.ok(error.cause instanceof Error && !/was created/.test(error.cause.message), `${operation}: the native error is the cause`);
+        } else {
+          assert.doesNotMatch(error.message, /was created, and then saving it failed/, `${operation}: the store holds no such branch`);
+        }
+        assert.equal(store.currentBranch().name, 'main', `${operation}: the store stays on its branch`);
+        manager.editMessage(id, [{ type: 'text', text: 'an edit' }]);
+      } finally {
+        manager.close();
+      }
+    }
+    if (KEEPS_UNSAVED) assert.deepEqual(kept, ['forked-here', 'cut-here', 'derived-here'], 'this chronicle keeps each branch');
+  });
+
+  it('reports a newer initialization that the store\'s failed switch started, and leaves it standing', async () => {
+    const path = join(dir, `store-${stores++}`);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+    try {
+      const id = manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+      const store = manager.getStore();
+      store.createBranch('elsewhere', 'main');
+      const native = store.switchBranch.bind(store);
+      let newer: Promise<void> | undefined;
+      store.switchBranch = (name: string) => {
+        const branch = native(name);
+        if (name !== 'elsewhere') return branch;
+        newer = manager.setStrategy(manager.getStrategy());
+        throw new Error('zz the save failed');
+      };
+      try {
+        await assert.rejects(manager.switchBranch('elsewhere'), (error: unknown) => error instanceof InitializationSupersededError && (error.cause as Error).message === 'zz the save failed');
+      } finally {
+        store.switchBranch = native;
+      }
+      await newer;
+      assert.equal(manager.currentBranch().name, 'elsewhere');
+      assert.doesNotThrow(() => manager.editMessage(id, [{ type: 'text', text: 'an edit' }]), 'the newer initialization stands');
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('refuses a write that a read after a failed switch starts, while the manager isn\'t initialized', async () => {
+    const path = join(dir, `store-${stores++}`);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+    try {
+      manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+      const store = manager.getStore();
+      store.createBranch('elsewhere', 'main');
+      const native = store.switchBranch.bind(store);
+      const currentBranch = store.currentBranch.bind(store);
+      let armed = false;
+      let tried: unknown = 'not tried';
+      store.switchBranch = (name: string) => {
+        const branch = native(name);
+        if (name !== 'elsewhere') return branch;
+        armed = true;
+        throw new Error('zz the save failed');
+      };
+      store.currentBranch = () => {
+        if (armed) {
+          armed = false;
+          try {
+            manager.addMessage('User', [{ type: 'text', text: 'a write during the read' }]);
+            tried = 'accepted';
+          } catch (error) {
+            tried = error;
+          }
+        }
+        return currentBranch();
+      };
+      try {
+        await assert.rejects(manager.switchBranch('elsewhere'), /took effect, and then the switch failed/);
+      } finally {
+        store.switchBranch = native;
+        store.currentBranch = currentBranch;
+      }
+      assert.ok(tried instanceof Error && /requires successful strategy initialization/.test(tried.message), `the write is refused: ${String(tried)}`);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('says that a kept switch may not be saved where moving the branch generation fails after it', async () => {
+    const path = join(dir, `store-${stores++}`);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+    try {
+      manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+      const store = manager.getStore();
+      store.createBranch('elsewhere', 'main');
+      const native = store.switchBranch.bind(store);
+      const currentBranch = store.currentBranch.bind(store);
+      let reads = -1;
+      store.switchBranch = (name: string) => {
+        const branch = native(name);
+        if (name !== 'elsewhere') return branch;
+        reads = 0;
+        throw new Error('zz the save failed');
+      };
+      store.currentBranch = () => {
+        if (reads >= 0 && ++reads >= 2) throw new Error('zz no read');
+        return currentBranch();
+      };
+      try {
+        await assert.rejects(manager.switchBranch('elsewhere'), /uncertain: .*; the native switch had failed with the store on elsewhere, so the selection may not be saved, and sync\(\) saves it once the store can write: zz the save failed$/);
+      } finally {
+        store.switchBranch = native;
+        store.currentBranch = currentBranch;
+      }
     } finally {
       manager.close();
     }
