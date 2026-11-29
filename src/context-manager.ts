@@ -2722,7 +2722,7 @@ export class ContextManager {
 
     // Use createBranchAt to branch at the message's sequence (time-travel),
     // or at the write that presented it
-    const branch = this.store.createBranchAt(branchName, currentBranch.name, branchPoint);
+    const branch = this.createBranchSaying('branchAt', branchName, () => this.store.createBranchAt(branchName, currentBranch.name, branchPoint));
 
     return branch.name;
   }
@@ -2803,8 +2803,8 @@ export class ContextManager {
    * If a newer initialization supersedes this one, the call rejects with
    * InitializationSupersededError naming the branch it selected, or saying
    * that its native switch threw. Where the store selects the branch and
-   * then the native switch fails, as chronicle 0.6 and 0.7 can (0.8 undoes
-   * such a selection), the switch is in effect and may not be saved: the
+   * then the native switch fails, as chronicle 0.6 and 0.7 can (0.8 keeps
+   * the open store on its branch), the switch is in effect and may not be saved: the
    * call rejects, saying so, the strategy isn't initialized there, and
    * sync() saves the selection once the store can write. Where the failed
    * switch leaves the store on another branch, the call rejects and names
@@ -2823,12 +2823,39 @@ export class ContextManager {
     await this.selectBranch(branchId, false);
   }
 
+  /**
+   * Makes branch `name` through `create`. Where `create` throws and the store
+   * holds the branch all the same (chronicle 0.6 and 0.7 keep a branch whose
+   * creation checkpoint fails), the error names it, with the native error as
+   * its cause; elsewhere the native error stands.
+   */
+  private createBranchSaying<T>(operation: 'branchAt' | 'fork' | 'derive', name: string, create: () => T): T {
+    const holds = (): boolean | undefined => {
+      try {
+        return this.store.listBranches().some((branch) => branch.name === name);
+      } catch {
+        return undefined;
+      }
+    };
+    const before = holds();
+    try {
+      return create();
+    } catch (error) {
+      if (before !== false || holds() !== true) throw error;
+      throw new Error(
+        `ContextManager.${operation}: branch ${name} was created, and then saving it failed, so the store holds it unsaved: ` +
+          `sync() saves it once the store can write, and the store's deleteBranch() removes it: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+  }
+
   private async selectBranch(name: string, created: boolean): Promise<void> {
     // A rejected native selection leaves the loaded branch usable. Chronicle
     // 0.6 and 0.7 select the branch before they checkpoint the selection, and
     // a failed checkpoint leaves the selection in effect: that is a switch,
-    // unsaved. Chronicle 0.8 undoes such a selection. Once the switch
-    // succeeds, invalidate BEFORE fallible/reentrant bookkeeping.
+    // unsaved. Chronicle 0.8 keeps the open store on its branch. Once the
+    // switch succeeds, invalidate BEFORE fallible/reentrant bookkeeping.
     const said = (error: unknown): string => (error instanceof Error ? error.message : String(error));
     const made = created ? ' (created)' : '';
     let from: string | undefined;
@@ -2838,10 +2865,15 @@ export class ContextManager {
       from = undefined;
     }
     let unsaved: { error: unknown } | undefined;
+    // Fenced across the native call and the reads after a failure, which a
+    // store's wrapper can re-enter: the attempt isn't moved, so work already
+    // stamped isn't cancelled by a refusal, which gives the fence back.
+    const before = this.initializationAttempt;
+    const ready = this.initializedAttempt;
+    this.initializedAttempt = null;
     try {
       this.store.switchBranch(name);
     } catch (error) {
-      const before = this.initializationAttempt;
       let now: { id: string; name: string } | undefined;
       try {
         now = this.store.currentBranch();
@@ -2850,6 +2882,7 @@ export class ContextManager {
       }
       if (this.initializationAttempt !== before) throw new InitializationSupersededError({ branch: name, created, failed: { error } });
       if (now !== undefined && now.id === from) {
+        this.initializedAttempt = ready;
         if (!created) throw error;
         throw new Error(`Branch selection ${name} (created) was refused, and the store stays on its branch: branch ${name} exists, and the loaded branch stays usable: ${said(error)}`, { cause: error });
       }
@@ -2940,7 +2973,7 @@ export class ContextManager {
     const branchName = name ?? `fork-${Date.now()}`;
     const currentBranch = this.store.currentBranch();
     const currentSeq = this.store.currentSequence();
-    const branch = this.store.createBranchAt(branchName, currentBranch.name, currentSeq);
+    const branch = this.createBranchSaying('fork', branchName, () => this.store.createBranchAt(branchName, currentBranch.name, currentSeq));
     await this.selectBranch(branch.name, true);
     return branch.name;
   }
@@ -3057,9 +3090,9 @@ export class ContextManager {
         : undefined;
 
     const branch = options.branch;
-    const created = atHead
+    const created = this.createBranchSaying('derive', branch, () => (atHead
       ? source.createBranchWithStates(branch, parentBranch, filter)
-      : source.createBranchAtWithStates(branch, parentBranch, atSequence, filter);
+      : source.createBranchAtWithStates(branch, parentBranch, atSequence, filter)));
     let derived: ContextManager | undefined;
     try {
       const view = source.view(branch);
