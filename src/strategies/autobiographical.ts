@@ -2371,6 +2371,11 @@ export interface StrandedSummary {
   beside: Array<{ kind: 'compression-quarantine' | 'merge-quarantine' | 'hold'; id: string; side: 'before' | 'after'; level: number }>;
 }
 
+/** The text a merge reads of a source: its content and the response blocks that render in its place. */
+function mergeSourceText(summary: SummaryEntry): string {
+  return canonicalJson([summary.content, summary.responseContent ?? null]);
+}
+
 /**
  * Autobiographical chunking strategy.
  * Compresses old conversation chunks into summaries in the model's own words.
@@ -9960,6 +9965,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private mergeOvertakenDuringCall(
     sources: readonly SummaryEntry[],
+    sourceTexts: ReadonlyMap<string, string>,
     targetLevel: number,
     leafOrdinals: ReadonlyMap<MessageId, number> | undefined,
     ctx: StrategyContext,
@@ -9984,6 +9990,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           `(${droppedSince.map((source) => source.id).join(', ')}); ${outcome}`,
       );
       if (tookUpStore) this.rebuildChunks(ctx.messageStore);
+      return true;
+    }
+    const editedSince = sources.filter((source) => {
+      const now = this.summaryById(source.id);
+      return now != null && mergeSourceText(now) !== sourceTexts.get(source.id);
+    });
+    if (editedSince.length > 0) {
+      this.diag.warn(
+        `executeMerge: ${editedSince.length}/${sources.length} source(s) edited while the L${targetLevel} ` +
+          `merge's call was out (${editedSince.map((source) => source.id).join(', ')}), so the merge was ` +
+          `written from text they no longer hold; ${outcome}`,
+      );
       return true;
     }
     const leafRowsSince = this.leafRowsOf(sources);
@@ -14931,6 +14949,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.diag.warn('executeMerge: some source summaries not found, skipping');
       return false;
     }
+    // What the merge is written from, so that an edit of a source while the
+    // call is out overtakes it (mergeOvertakenDuringCall).
+    const sourceTexts = new Map(sources.map((source) => [source.id, mergeSourceText(source)]));
 
     // A queued merge may become stale after another worker/earlier queue item
     // parents only SOME of its sources. Reparenting the whole list in that
@@ -15561,7 +15582,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       !isCompressionWithdrawn(error) && !this.isCompressionBranchCurrent(sourceBranch);
     const rejectedObsolete = (error: unknown): boolean =>
       compressionFailureKind(error) === 'rejection' &&
-      this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, 'its rejection is not counted, and nothing is written');
+      this.mergeOvertakenDuringCall(sources, sourceTexts, targetLevel, leafOrdinals, ctx, 'its rejection is not counted, and nothing is written');
     // Preparing the request can run a subclass's prepareCompressionRequest(),
     // so the currency is checked again just before the call, as each L1
     // attempt checks it: a generation ended there makes no call.
@@ -15632,7 +15653,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // window with is dropped, so the checks at entry are made again here,
       // after the call (mergeOvertakenDuringCall). Nothing below awaits
       // before the writes.
-      if (this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, 'its summary is not written')) return false;
+      if (this.mergeOvertakenDuringCall(sources, sourceTexts, targetLevel, leafOrdinals, ctx, 'its summary is not written')) return false;
 
       // Terminal-disposition gate (2026-08-01): a consolidation may become
       // canonical only after a COMPLETE accepted disposition — `end_turn` +
@@ -15762,7 +15783,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
 
       for (const source of sources) {
-        this.setMergedInto(source, newEntry.id);
+        this.setMergedInto(this.summaryById(source.id) ?? source, newEntry.id);
       }
 
       // Check if this merge triggers a further merge
@@ -16080,7 +16101,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         } catch (error) {
           let landed: boolean | undefined;
           try {
-            landed = canonicalJson(store.getStateJson(this.summariesStateId) ?? null) === storedCanonicalJson(summaries);
+            const now = canonicalJson(store.getStateJson(this.summariesStateId) ?? null);
+            landed = now === storedCanonicalJson(summaries) ? true : now === storedCanonicalJson(this.summaries) ? false : undefined;
           } catch {
             landed = undefined;
           }
@@ -16091,7 +16113,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             ? 'landed: the strategy holds the new text'
             : landed === false
               ? "didn't land: the store and the strategy hold the old text, and the edit can be asked for again"
-              : 'may have landed, and reading the store back failed: the strategy refuses work until it is initialized again (setStrategy(getStrategy())), or the store is opened again';
+              : 'may have landed: the store reads back as neither the old summaries nor the new, or reading it failed, so the strategy refuses work until it is initialized again (setStrategy(getStrategy())), or the store is opened again';
           throw new Error(`the write of summary ${id}'s edit threw, and it ${outcome} (${error instanceof Error ? error.message : String(error)})`, { cause: error });
         }
       }
