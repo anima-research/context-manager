@@ -1095,6 +1095,23 @@ describe('history mutation', () => {
     }
   });
 
+  it('refuses readers and ignoreNamespaces that aren\'t arrays of managers and of namespaces, before anything is written', async () => {
+    const path = await residentStore();
+    await resident(path, async (a) => {
+      const { manifest } = l1Edit(a);
+      const branches = branchNames(a);
+      const loose = (options: Record<string, unknown>) => options as never;
+      assert.throws(() => a.planHistoryMutation(manifest, loose({ ignoreNamespaces: 'agents' })), /ContextManager\.planHistoryMutation: ignoreNamespaces is "agents", not an array of namespaces, so nothing is written/);
+      assert.throws(() => a.planHistoryMutation(manifest, loose({ ignoreNamespaces: [7] })), /ignoreNamespaces is an array, not an array of namespaces/);
+      assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: a.getStore() })), /ContextManager\.planHistoryMutation: readers is an object, not an array of managers/);
+      assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: [{ strategyNamespace: 'agents/Bea' }] })), /readers is an array, not an array of managers/);
+      const plan = a.planHistoryMutation(manifest);
+      await assert.rejects(a.compileMutationPreview(manifest, loose({ by: { by: 'operator' }, ignoreNamespaces: 'agents' })), /ContextManager\.compileMutationPreview: ignoreNamespaces is "agents"/);
+      await assert.rejects(a.applyHistoryMutation(manifest, loose({ targetBranch: 'surgery/loose', expectedSourceBranch: 'main', expectedPlanSha256: plan.planSha256, by: { by: 'operator' }, ignoreNamespaces: 'agents' })), /ContextManager\.applyHistoryMutation: ignoreNamespaces is "agents"/);
+      assert.deepEqual(branchNames(a), branches, 'nothing is written');
+    });
+  });
+
   it('tells a legacy reader only of the removed rows that it held', async () => {
     const heard: string[][] = [];
     class Listening extends PassthroughStrategy implements HistoryMemorySource {
