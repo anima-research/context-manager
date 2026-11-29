@@ -373,7 +373,7 @@ describe('external-memory', () => {
     const before = memory(path);
     const dry = await run(args);
     assert.equal(dry.code, 0, dry.stderr);
-    assert.match(dry.stdout, new RegExp(`DRY RUN: nothing written; run again with --apply --expected-prior-sha256 ${sha256(target.content)},`));
+    assert.match(dry.stdout, new RegExp(`DRY RUN: nothing written; run the same command again with --apply, and with --expected-prior-sha256 ${sha256(target.content)} in place of any given before,`));
     assert.equal(memory(path), before, 'a dry run writes nothing to the memory');
 
     const other = await run([...args, '--apply', '--expected-prior-sha256', sha256('another text')]);
@@ -576,6 +576,84 @@ describe('external-memory', () => {
     });
   });
 
+  it('keeps an edit of a merge\'s source made while the merge\'s call is out, and lands no merge written from the old text', async () => {
+    const path = await residentStore();
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const out = new Promise<void>((resolve) => { entered = resolve; });
+    let heldAnswer: string | undefined;
+    const membrane = {
+      complete: async (request: never) => {
+        const answer = answers(request) as { content: Array<{ type: string; text?: string }> };
+        if (heldAnswer === undefined) {
+          heldAnswer = answer.content.find((block) => block.type === 'text')!.text;
+          entered();
+          await gate;
+        }
+        return answer;
+      },
+    } as never;
+    const strategy = new AutobiographicalStrategy({ ...RESIDENT, autoTickOnNewMessage: false } as never);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane });
+    try {
+      const held = () => (strategy as unknown as { summaries: SummaryEntry[] }).summaries;
+      const ticking = (async () => {
+        for (let i = 0; i < 4; i++) await manager.tick();
+      })();
+      await out;
+      const edited = held().filter((s) => s.level === 1 && !s.mergedInto && !s.parentId).map((s) => s.id);
+      assert.ok(edited.length >= 3, `setup: L1s a merge can take (${edited.join(', ')})`);
+      for (const id of edited) manager.editSummaryText(id, `EDITED ${id}`, { by: 'tester' }, { apply: true, dropResponseContent: true });
+      release();
+      await ticking;
+      const stored = new Map((manager.getStore().getStateJson(`${NS}/autobio:summaries`) as SummaryEntry[]).map((s) => [s.id, s.content]));
+      for (const id of edited) {
+        assert.equal(held().find((s) => s.id === id)?.content, `EDITED ${id}`, `${id} keeps its edit in memory`);
+        assert.equal(stored.get(id), `EDITED ${id}`, `${id} keeps its edit in the store`);
+      }
+      assert.ok(!held().some((s) => s.content === heldAnswer), 'the merge written from the old text is not written');
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('marks the summaries it holds as merged, where their objects were replaced with the same text while the call was out', async () => {
+    const path = await residentStore();
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const out = new Promise<void>((resolve) => { entered = resolve; });
+    let first = true;
+    const membrane = {
+      complete: async (request: never) => {
+        if (first) {
+          first = false;
+          entered();
+          await gate;
+        }
+        return answers(request);
+      },
+    } as never;
+    const strategy = new AutobiographicalStrategy({ ...RESIDENT, autoTickOnNewMessage: false } as never);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane });
+    try {
+      const held = strategy as unknown as { summaries: SummaryEntry[] };
+      const merging = manager.tick();
+      await out;
+      held.summaries = held.summaries.map((s) => ({ ...s }));
+      release();
+      await merging;
+      const merged = held.summaries.filter((s) => s.level === 2);
+      assert.ok(merged.length > 0, 'setup: the merge landed');
+      for (const parent of merged) {
+        for (const id of parent.sourceIds) assert.equal(held.summaries.find((s) => s.id === id)?.mergedInto, parent.id, `${id} as held is merged into ${parent.id}`);
+      }
+    } finally {
+      manager.close();
+    }
+  });
+
   it('holds an edit a summary write made before it threw, so asking again finds the new text', async () => {
     const path = await residentStore();
     const summariesId = `${NS}/autobio:summaries`;
@@ -679,7 +757,7 @@ describe('external-memory', () => {
       };
       const ask = () => manager.editSummaryText(target.id, 'Edited by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true });
       try {
-        assert.throws(ask, /threw, and it may have landed, and reading the store back failed: the strategy refuses work until it is initialized again/);
+        assert.throws(ask, /threw, and it may have landed: the store reads back as neither the old summaries nor the new, or reading it failed, so the strategy refuses work until it is initialized again/);
       } finally {
         store.setStateJson = set;
         store.getStateJson = get;
@@ -690,6 +768,27 @@ describe('external-memory', () => {
       if (!lands) assert.equal(ask().applied, true);
     });
     assert.equal(summariesOf(path).find((s) => s.id === target.id)?.content, 'Edited by hand.');
+  });
+
+  it('refuses work after a write that threw where the store reads back as neither the old summaries nor the new', async () => {
+    const path = await residentStore();
+    const summariesId = `${NS}/autobio:summaries`;
+    const target = summariesOf(path)[0]!;
+    await asResident(path, answers, async (manager) => {
+      const store = manager.getStore();
+      const set = store.setStateJson.bind(store);
+      store.setStateJson = (id: string, value: unknown) => {
+        if (id !== summariesId) return set(id, value);
+        set(id, (value as SummaryEntry[]).map((s) => (s.id === target.id ? { ...s, content: 'part of a write' } : s)));
+        throw new Error('the write tore');
+      };
+      try {
+        assert.throws(() => manager.editSummaryText(target.id, 'Edited by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true }), /threw, and it may have landed: the store reads back as neither the old summaries nor the new/);
+      } finally {
+        store.setStateJson = set;
+      }
+      assert.throws(() => manager.editSummaryText(target.id, 'Edited by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true }), /requires reinitialization/, 'the strategy refuses work');
+    });
   });
 
   it('prices a summary by its text again once it takes up the summaries another handle wrote', async () => {
