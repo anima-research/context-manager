@@ -3307,6 +3307,10 @@ describe('OverBudgetError.clearedBy', () => {
       assert.ok(withOne > 0, 'premise: a count reads the boundary with the hold in place');
       strategy.queueMergeOf(['L1-c', 'L1-d']);
       strategy.queueMergeOf(['L1-b', 'L1-c']);
+      assert.equal(strategy.queuedMergeCount(), 2, 'an overlapping offer adds no work');
+      // A disjoint stale group still makes the count walk another entry;
+      // the native offer gate now correctly rejects the overlapping group.
+      strategy.queueMerge();
       assert.equal(strategy.queuedMergeCount(), 3, 'premise: three merges are queued');
       assert.equal(scans(), withOne, 'two merges more cost no read of the boundary');
       const ticking = manager.tick().then(() => undefined, (error: unknown) => error);

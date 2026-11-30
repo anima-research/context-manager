@@ -34,6 +34,7 @@ export class Probe extends AutobiographicalStrategy {
   pin(value: number) { this.config.witnessedBeforeSequence = value; }
   compress(chunk: Chunk, ctx: StrategyContext) { return this.compressChunkHierarchical(chunk, ctx); }
   seed(s: SummaryEntry) { this.pushSummary(s); }
+  link(child: SummaryEntry, parent: SummaryEntry) { this.setMergedInto(child, parent.id); }
   async merge(ids: string[], ctx: StrategyContext, fallback = false, targetLevel: 2 | 3 = 2) {
     if (!fallback) return this.executeMerge(targetLevel, ids, ctx);
     this.compressionQueue = []; // Isolate the seeded merge from unrelated shard work.
@@ -49,6 +50,7 @@ export class KnowledgeProbe extends KnowledgeStrategy {
   pin(value: number) { this.config.witnessedBeforeSequence = value; }
   compress(chunk: Chunk, ctx: StrategyContext) { return this.compressChunkHierarchical(chunk, ctx); }
   seed(s: SummaryEntry) { this.pushSummary(s); }
+  link(child: SummaryEntry, parent: SummaryEntry) { this.setMergedInto(child, parent.id); }
   async merge(ids: string[], ctx: StrategyContext, fallback = false, targetLevel: 2 | 3 = 2) {
     if (!fallback) return this.executeMerge(targetLevel, ids, ctx);
     this.compressionQueue = []; // Isolate the seeded merge from unrelated shard work.
@@ -108,9 +110,15 @@ export async function run(mode: Mode, pin: 'own' | 'mixed' | 'inherited', config
       }));
       for (const s of sources) strategy.seed(s);
       if (targetLevel === 3) {
-        sources = sources.map((s, i) => ({ ...s, id: `L2-${200 + i}`, level: 2,
+        const children = sources;
+        sources = children.map((s, i) => ({ ...s, id: `L2-${200 + i}`, level: 2,
           sourceLevel: 1, sourceIds: [s.id] }));
-        for (const s of sources) strategy.seed(s);
+        for (const [i, parent] of sources.entries()) {
+          strategy.seed(parent);
+          // A native L2 owns its L1 through both sourceIds and the durable
+          // child pointer. This does not change the prose or request shape.
+          strategy.link(children[i]!, parent);
+        }
       }
       assert.equal(await strategy.merge(sources.map(s => s.id), ctx, mode.toLowerCase().includes('fallback'), targetLevel), true);
       const merged = strategy.summariesNow().find(s => s.level === targetLevel)!;

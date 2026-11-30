@@ -43,6 +43,9 @@ export interface ProduceRequest {
   level: number;
   /** Range of chunks the produced summary should cover. */
   range: ChunkRange;
+  /** An exact merge group, when relief was measured for these sources.
+   * Do not substitute another group that merely overlaps the range. */
+  sourceIds?: readonly SummaryId[];
 }
 
 /**

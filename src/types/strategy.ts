@@ -1842,14 +1842,15 @@ export interface KvUnifiedConfig {
    */
   engine?: 'auto' | 'subtree' | 'dag';
   /**
-   * How producible merges are measured against the live cut (see
-   * `KvUnifiedOptions.latentDemand.mode`). `joint` unless set to
-   * `individual`: one what-if solve with every candidate present, instead of
-   * two solves per candidate. The gain gating a demand is then the set's,
-   * measured once, and a compile with a merge backlog pays one extra solve.
-   * In either mode a merge in the merge quarantine is not a candidate: its
-   * request would be refused, and a joint cut that used it would hide the
-   * merge it would otherwise demand.
+   * How producible merges are measured for feasible-cut welfare (see
+   * `KvUnifiedOptions.latentDemand.mode`). `joint` (default) evaluates the
+   * candidate set in one what-if forest; `individual` evaluates candidates
+   * separately. A quarantined merge is not a welfare candidate.
+   * When the minimum cut exceeds the nominal budget, pressure ignores this
+   * setting and evaluates up to 16 individual minimum-token what-ifs per
+   * picker run. This bounds comparisons, not discovery, cut cost or the
+   * number of picker runs. Pressure can reoffer a now-legal topology-only
+   * quarantine, but cannot override provider quarantine or source holds.
    */
   latentDemandMode?: 'individual' | 'joint';
   /**

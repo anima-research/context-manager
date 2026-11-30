@@ -1,9 +1,10 @@
 import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy, OverBudgetError, PassthroughStrategy } from '../src/index.js';
-import type { ContentBlock } from '@animalabs/membrane';
+import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
+import type { SummaryEntry } from '../src/types/strategy.js';
 import type { ContextEntry, StoredMessage } from '../src/types/index.js';
 import type { KvUnifiedReceiptChain } from '../src/adaptive/kv-unified-receipts.js';
 import { ParetoKvUnifiedPolicySolver, type ParetoSolveOptions } from '../src/adaptive/kv-unified-pareto.js';
@@ -1310,4 +1311,924 @@ test("each leaf's presentation count since it last changed survives the receipt 
   const reopened = await ContextManager.open({ path: STORE, strategy: second });
   assert.deepEqual(await handed(second, reopened), before);
   reopened.close();
+});
+
+class PressureStrategy extends AutobiographicalStrategy {
+  seedL1(id: string, leaf: string | string[], parentId?: string, responseContent?: ContentBlock[]): void {
+    const ids = typeof leaf === 'string' ? [leaf] : leaf;
+    this.pushSummary({
+      id, level: 1, content: 'memory '.repeat(70), tokens: 70, sourceLevel: 0,
+      sourceIds: ids, sourceRange: { first: ids[0]!, last: ids.at(-1)! }, created: 0, parentId, responseContent,
+    });
+  }
+
+  seedWall(first: string | string[], last: string, carrier?: ContentBlock[], name = 'wall'): void {
+    const id = `L2-${name}`;
+    const children = [`L1-${name}-a`, `L1-${name}-b`];
+    this.seedL1(children[0]!, first, id, carrier);
+    this.seedL1(children[1]!, last, id);
+    this.pushSummary({
+      id, level: 2, content: 'short older memory', tokens: 5, sourceLevel: 1,
+      sourceIds: children, sourceRange: { first: typeof first === 'string' ? first : first[0]!, last }, created: 0,
+    });
+  }
+
+  queueFixtureL3(left = 'L2-left', right = 'L2-right'): void {
+    this.enqueueMerge({ level: 3, sourceIds: [left, right] });
+  }
+
+  queued() {
+    return this.mergeQueue.map(({ level, sourceIds }) => ({ level, sourceIds: [...sourceIds] }));
+  }
+
+  liveQueue() {
+    return structuredClone(this.mergeQueue);
+  }
+
+  persistedQueue(): unknown {
+    return this.store!.getStateJson(this.mergeQueueStateId);
+  }
+
+  writeFixtureQueue(queue: unknown): void {
+    this.store!.setStateJson(this.mergeQueueStateId, queue);
+  }
+
+  persistedQuarantine(): unknown {
+    return this.store!.getStateJson(this.mergeQuarantineStateId);
+  }
+
+  writeFixtureQuarantine(records: unknown): void {
+    this.store!.setStateJson(this.mergeQuarantineStateId, records);
+  }
+
+  editFixtureSummary(id: string, patch: Partial<SummaryEntry>, durableOnly = false): void {
+    const saved = this.store!.getStateJson(this.summariesStateId) as SummaryEntry[];
+    this.store!.setStateJson(this.summariesStateId, saved.map(s => s.id === id ? { ...s, ...patch } : s));
+    if (!durableOnly) this.summaries = this.summaries.map(s => s.id === id ? { ...s, ...patch } : s);
+  }
+
+  persistedSummaries(): unknown {
+    return this.store!.getStateJson(this.summariesStateId);
+  }
+}
+
+// The boxed pair is the last L1 run, bracketed by the start of the listing
+// and a higher root. Resident threshold production waits for six; nominal
+// pressure's existing remainder grammar can already take this exact pair.
+for (const shape of ['adjacent', 'disconnected', 'held', 'boxed', 'boxed-disconnected'] as const) {
+  test(`nominal budget pressure: ${shape} L1 sources at the compile-to-queue boundary`, async (t) => {
+    const selected = new PressureStrategy({
+      adaptiveResolution: true, foldingStrategy: 'kv-unified', kvUnified: KV_UNIFIED,
+      hierarchical: true, speculativeProduction: false, autoTickOnNewMessage: false,
+      headWindowTokens: 0, recentWindowTokens: 35, mergeThreshold: 6, summaryTargetTokens: 20,
+      compressionModel: 'mock', overBudgetGraceRatio: 0.1,
+      ...(shape === 'held' ? { mergeHoldSummaryIds: ['L1-a'] } : {}),
+    });
+    let calls = 0;
+    const membrane = {
+      complete: async () => {
+        calls++;
+        return {
+          stopReason: 'end_turn',
+          content: [{ type: 'text', text: 'synthetic consolidated memory' }],
+          usage: { inputTokens: 100, outputTokens: 8 },
+        };
+      },
+    };
+    const dir = mkdtempSync('./test-kv-pressure-');
+    const manager = await ContextManager.open({ path: `${dir}/store`, strategy: selected, membrane: membrane as never });
+    t.after(() => {
+      manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const add = (name: string) => manager.addMessage('user', [{ type: 'text', text: name + ' raw '.repeat(500) }]);
+    const boxed = shape === 'boxed' || shape === 'boxed-disconnected';
+    const first = boxed ? manager.addMessage('assistant', [
+      { type: 'thinking', thinking: 'fixture reasoning', signature: 'fixture-signature' },
+      { type: 'text', text: 'first' + ' raw '.repeat(500) },
+    ]) : add('first');
+    const gap = shape === 'disconnected' || shape === 'boxed-disconnected' ? add('protected gap') : null;
+    const last = add('last');
+    const wall = boxed ? [add('wall first'), add('wall last')] as const : null;
+    manager.addMessage('user', [{ type: 'text', text: 'current turn' }]);
+    if (wall) selected.seedWall(...wall);
+    selected.seedL1('L1-a', first);
+    selected.seedL1('L1-b', last);
+    if (gap) manager.pinRange(gap, gap);
+    const raw = structuredClone(manager.getAllMessages());
+    const eligible = shape === 'adjacent' || shape === 'boxed';
+    const budget = (maxTokens: number) => ({ maxTokens, reserveForResponse: 0 });
+    if (boxed) {
+      const roomy = budget(10_000);
+      const feasible = manager.previewContext(roomy);
+      assert.ok(feasible?.fits && !feasible.exhausted);
+      assert.equal(feasible.producedCount, 0);
+      await manager.compile(roomy);
+      assert.deepEqual(selected.queued(), [], 'ordinary compile does not request the underfull group');
+    }
+    const probe = manager.previewContext(budget(gap ? 600 : 100));
+    assert.ok(probe?.exhausted && !probe.fits, JSON.stringify(probe));
+    assert.equal(probe.producedCount, eligible ? 1 : 0);
+    if (gap) assert.equal(probe.resolutions[gap], 0);
+    if (wall) for (const leaf of wall) {
+      assert.equal(probe.resolutions[leaf], 2, 'the higher wall is a real selectable summary');
+    }
+    assert.deepEqual(probe.clearedBy, []);
+    assert.deepEqual(selected.queued(), []);
+    const before = selected.persistedQueue();
+
+    // Begin in the grace band, where selection can succeed without a new
+    // summary. Demand must still be handed to the real queue.
+    const grace = budget(Math.ceil(probe.finalTokens / 1.05));
+    const preview = manager.previewContext(grace);
+    assert.ok(preview?.exhausted && preview.fits, JSON.stringify(preview));
+    assert.deepEqual(selected.persistedQueue(), before, 'preview does not persist demand');
+    assert.deepEqual(selected.queued(), [], 'preview does not enqueue demand');
+    await manager.compile(grace);
+    const expected = eligible ? [{ level: 2, sourceIds: ['L1-a', 'L1-b'] }] : [];
+    assert.deepEqual(selected.queued(), expected);
+    if (expected.length) assert.deepEqual(selected.persistedQueue(), expected);
+    await manager.compile(grace);
+    assert.deepEqual(selected.queued(), expected, 'fixed budget does not duplicate pending work');
+
+    // Descend below grace: a request can advertise real background work but
+    // must not make the rejected current layout admissible.
+    const descent = budget(Math.floor(probe.finalTokens * 0.9));
+    await assert.rejects(manager.compile(descent), (error: unknown) => {
+      assert.ok(error instanceof OverBudgetError);
+      assert.equal(error.diagnostics?.pickerExhausted, true);
+      assert.deepEqual(error.clearedBy, expected.length ? ['compression'] : []);
+      return true;
+    });
+    assert.deepEqual(selected.queued(), expected);
+    assert.equal(calls, 0, 'compile/preview never run the merge');
+    if (expected.length) {
+      await manager.tick();
+      assert.equal(calls, 1);
+      assert.deepEqual(selected.queued(), []);
+      assert.deepEqual(selected.persistedQueue(), [], 'landing clears persistent intent');
+      const fresh = manager.previewContext(descent);
+      assert.ok(fresh?.fits && !fresh.exhausted, JSON.stringify(fresh));
+      assert.ok(fresh.finalTokens < probe.finalTokens, 'fresh plan is smaller after landing');
+      assert.equal(fresh.resolutions[first], 2);
+      assert.equal(fresh.resolutions[last], 2);
+      await manager.compile(descent);
+      assert.equal(calls, 1, 'explicit later compile can use the landed merge without replay');
+    }
+    assert.deepEqual(manager.getAllMessages(), raw, 'raw rows and any signed thinking remain unchanged');
+  });
+}
+
+const pressureBudget = (maxTokens: number) => ({ maxTokens, reserveForResponse: 0 });
+const exactPair = [{ level: 2, sourceIds: ['L1-a', 'L1-b'] }];
+const acceptedMerge = {
+  stopReason: 'end_turn',
+  content: [{ type: 'text', text: 'synthetic consolidated memory' }],
+  usage: { inputTokens: 100, outputTokens: 8 },
+};
+
+async function pressureRaceFixture(
+  t: TestContext,
+  options: { gap?: boolean | 'inside'; retiredInterior?: boolean; carrier?: boolean; attemptLimit?: number; secondWall?: boolean },
+  complete: (request: NormalizedRequest) => Promise<unknown>,
+) {
+  const dir = mkdtempSync('./test-kv-pressure-');
+  const path = `${dir}/store`;
+  const makeStrategy = () => new PressureStrategy({
+    adaptiveResolution: true, foldingStrategy: 'kv-unified', kvUnified: KV_UNIFIED,
+    hierarchical: true, speculativeProduction: false, autoTickOnNewMessage: false,
+    headWindowTokens: 0, recentWindowTokens: 35, mergeThreshold: 6, summaryTargetTokens: 20,
+    compressionModel: 'mock', overBudgetGraceRatio: 0.1, mergeAttemptLimit: options.attemptLimit,
+  });
+  const open = (strategy: PressureStrategy) => ContextManager.open({
+    path, strategy, membrane: { complete } as never,
+    viewFilter: (message) => !message.content.some((block) => block.type === 'text' && block.text === 'HIDDEN'),
+  });
+  const selected = makeStrategy();
+  const manager = await open(selected);
+  t.after(() => {
+    manager.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const add = (name: string) => manager.addMessage('user', [{ type: 'text', text: name + ' raw '.repeat(500) }]);
+  // Put a signed L1 in the prefix under a higher root, not in the offered pair.
+  const prefix = options.carrier ? [add('prefix first'), add('prefix last')] as const : null;
+  const first = add('first');
+  const gap = options.gap ? manager.addMessage('user', [{ type: 'text', text: 'HIDDEN' }]) : null;
+  const retired = options.retiredInterior ? add('historical interior member') : null;
+  const inside = options.gap === 'inside' || retired ? add('first continuation') : null;
+  const last = add('last');
+  const wall = prefix ?? [add('wall first'), add('wall last')] as const;
+  if (options.secondWall) selected.seedWall(add('wall2 first'), add('wall2 last'), undefined, 'wall2');
+  const tail = manager.addMessage('user', [{ type: 'text', text: 'current turn' }]);
+  selected.seedWall(...wall, prefix ? [
+    { type: 'thinking', thinking: 'fixture reasoning', signature: 'fixture-signature' },
+    { type: 'text', text: 'memory '.repeat(70) },
+  ] : undefined);
+  selected.seedL1('L1-a', [first, ...(retired ? [retired] : []), ...(inside ? [inside] : [])]);
+  selected.seedL1('L1-b', last);
+  if (retired) manager.removeMessage(retired);
+  const probe = manager.previewContext(pressureBudget(100));
+  assert.ok(probe?.exhausted && !probe.fits);
+  assert.equal(probe.producedCount, 1, 'premise: pressure offers the exact pair');
+  const grace = pressureBudget(Math.ceil(probe.finalTokens / 1.05));
+  const queue = async () => {
+    await manager.compile(grace);
+    assert.deepEqual(selected.queued(), exactPair);
+    assert.deepEqual(selected.persistedQueue(), exactPair);
+  };
+  return { manager, selected, first, last, wall, tail, gap, grace, queue, makeStrategy, open, add };
+}
+
+test('repeated pressure compiles do not undo transient merge rotation before the next landing', async (t) => {
+  let calls = 0;
+  const failure = new Error('synthetic transient');
+  const fx = await pressureRaceFixture(t, { secondWall: true }, async () => {
+    if (++calls === 1) throw failure;
+    return acceptedMerge;
+  });
+  const fresh = { level: 3, sourceIds: ['L2-wall', 'L2-wall2'] };
+  await fx.queue();
+  fx.selected.queueFixtureL3('L2-wall', 'L2-wall2');
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await assert.rejects(fx.manager.tick(), failure);
+  assert.deepEqual(fx.selected.queued(), [fresh, ...exactPair], 'tick rotates behind fresh work');
+  for (let i = 0; i < 2; i++) {
+    assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1, 'the duplicate is offered again');
+    await fx.manager.compile(fx.grace);
+    assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, fresh], 'rotation is not written');
+  }
+
+  await fx.manager.tick();
+  assert.equal(calls, 1, 'the lane is still in backoff');
+  t.mock.timers.setTime(Date.now() + AutobiographicalStrategy.COMPRESSION_PAUSE_BASE_MS + 1);
+  await fx.manager.tick();
+  assert.equal(calls, 2);
+  const summaries = fx.selected.persistedSummaries() as Array<{ level: number; sourceIds: string[] }>;
+  assert.deepEqual(summaries.find((summary) => summary.level === 3)?.sourceIds, fresh.sourceIds,
+    'the next tick lands the fresh L3, not the failed L2');
+  assert.deepEqual(fx.selected.queued(), exactPair);
+  assert.deepEqual(fx.selected.persistedQueue(), exactPair);
+});
+
+test('rotated merge reconciliation keeps durable changes and does not persist the rotation on append', async (t) => {
+  const transient = new Error('synthetic transient');
+  const fx = await pressureRaceFixture(t, { secondWall: true }, async () => { throw transient; });
+  const fresh = { level: 3, sourceIds: ['L2-wall', 'L2-wall2'] };
+  const added = { level: 3, sourceIds: ['L2-wall3', 'L2-wall4'] };
+  await fx.queue();
+  fx.selected.queueFixtureL3('L2-wall', 'L2-wall2');
+  await assert.rejects(fx.manager.tick(), transient);
+  fx.selected.seedWall(fx.add('wall3 first'), fx.add('wall3 last'), undefined, 'wall3');
+  fx.selected.seedWall(fx.add('wall4 first'), fx.add('wall4 last'), undefined, 'wall4');
+
+  const store = fx.manager.getStore();
+  const set = store.setStateJson.bind(store);
+  const failure = new Error('synthetic post-append failure');
+  const write = t.mock.method(store, 'setStateJson', (id: string, value: unknown) => {
+    set(id, value);
+    if (id.endsWith('/autobio:mergeQueue')) throw failure;
+  });
+  assert.throws(() => fx.selected.queueFixtureL3('L2-wall3', 'L2-wall4'), failure);
+  write.mock.restore();
+  assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, fresh, added]);
+  assert.deepEqual(fx.selected.liveQueue(), [fresh, ...exactPair, added], 'confirmed append preserves live order');
+
+  // Model a sibling removing the third group and updating the failed pair.
+  const retry = { ...exactPair[0]!, attempts: 1, lastStopReason: 'max_tokens', hadNonRefusal: true };
+  fx.selected.writeFixtureQueue([retry, fresh]);
+  fx.selected.queueFixtureL3('L2-wall', 'L2-wall2');
+  assert.deepEqual(fx.selected.liveQueue(), [fresh, retry]);
+
+  fx.selected.writeFixtureQueue([added, retry, fresh]);
+  fx.selected.queueFixtureL3('L2-wall', 'L2-wall2');
+  assert.deepEqual(fx.selected.liveQueue(), [fresh, retry, added], 'durable-only members follow retained work');
+  assert.deepEqual(fx.selected.persistedQueue(), [added, retry, fresh]);
+});
+
+for (const timing of ['before tick', 'during call', 'during call on a sibling handle'] as const) {
+  test(`pressure merge refuses a gap made visible ${timing}`, async (t) => {
+    let calls = 0;
+    let sibling: ContextManager | undefined;
+    const reveal = () => (sibling ?? fx.manager).editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+    const fx = await pressureRaceFixture(t, { gap: true }, async () => {
+      calls++;
+      if (timing !== 'before tick') reveal();
+      return acceptedMerge;
+    });
+    if (timing === 'during call on a sibling handle') {
+      const store = fx.manager.getStore();
+      const view = store.view(store.currentBranch().name);
+      sibling = await ContextManager.open({ store: view, strategy: new PassthroughStrategy() });
+      t.after(() => { sibling!.close(); view.close(); });
+    }
+    await fx.queue();
+    const summaries = fx.selected.persistedSummaries();
+    if (timing === 'before tick') reveal();
+    await fx.manager.tick();
+    assert.equal(calls, timing === 'before tick' ? 0 : 1);
+    for (const id of exactPair[0]!.sourceIds) {
+      assert.ok(!fx.selected.getSummary(id)?.mergedInto && !fx.selected.getSummary(id)?.parentId, `${id} stays unparented`);
+    }
+    assert.deepEqual(fx.selected.persistedSummaries(), summaries, 'no parent or edges written');
+    assert.deepEqual(fx.selected.persistedQueue(), []);
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+    assert.ok(fx.manager.previewContext(fx.grace), 'strict preview still accepts the stored forest');
+  });
+}
+
+test('pressure offers a valid pair again after its topology-only quarantine resolves', async (t) => {
+  let calls = 0;
+  const fx = await pressureRaceFixture(t, { gap: true }, async () => { calls++; return acceptedMerge; });
+  await fx.queue();
+  fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+  await fx.manager.tick();
+  assert.equal(calls, 0);
+  assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+  fx.manager.removeMessage(fx.gap!);
+  assert.equal(fx.selected.getMergeQuarantineStatus().count, 1, 'removal did not clear the record');
+  assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1);
+  assert.equal(fx.selected.getMergeQuarantineStatus().count, 1, 'preview does not clear it');
+  await fx.queue();
+  assert.equal(fx.selected.getMergeQuarantineStatus().count, 0);
+  await fx.manager.tick();
+  assert.equal(calls, 1);
+});
+
+test('pressure does not reoffer a pair under provider-failure quarantine', async (t) => {
+  let calls = 0;
+  const fx = await pressureRaceFixture(t, { attemptLimit: 1 }, async () => {
+    calls++;
+    return { ...acceptedMerge, stopReason: 'max_tokens' };
+  });
+  await fx.queue();
+  await fx.manager.tick();
+  assert.equal(calls, 1);
+  assert.equal(fx.selected.getMergeQuarantineStatus().count, 1);
+  assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 0);
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual(fx.selected.queued(), []);
+  await fx.manager.tick();
+  assert.equal(calls, 1);
+});
+
+test('resolved topology reoffer preserves unrelated durable quarantine and queue entries', async (t) => {
+  const fx = await pressureRaceFixture(t, { gap: true }, async () => acceptedMerge);
+  await fx.queue();
+  fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+  await fx.manager.tick();
+  fx.manager.removeMessage(fx.gap!);
+  const [topology] = fx.selected.getMergeQuarantineStatus().records;
+  assert.equal(topology?.lastOutcome, 'topology_violation');
+
+  // Model a sibling's intervening slot changes, not in A's mirrors.
+  const sourceIds = ['L2-wall', 'L2-other'];
+  const unrelatedRecord = {
+    level: 3, sourceIds, attempts: 1, lastOutcome: 'incomplete', lastStopReason: 'max_tokens',
+    quarantinedAt: 1,
+    key: createHash('sha256').update(JSON.stringify(sourceIds)).digest('hex'),
+  };
+  const unrelatedQueue = { level: 2, sourceIds: ['L1-other-a', 'L1-other-b'], attempts: 1 };
+  fx.selected.writeFixtureQuarantine([topology, unrelatedRecord]);
+  fx.selected.writeFixtureQueue([unrelatedQueue]);
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual({
+    quarantine: fx.selected.persistedQuarantine(), queue: fx.selected.persistedQueue(),
+  }, { quarantine: [unrelatedRecord], queue: [unrelatedQueue, ...exactPair] });
+});
+
+test('repeated pressure compiles preserve a sibling retry after a topology refusal resolves', async (t) => {
+  const fx = await pressureRaceFixture(t, { gap: true }, async () => acceptedMerge);
+  await fx.queue();
+  fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+  await fx.manager.tick();
+  assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+  fx.manager.removeMessage(fx.gap!);
+
+  const store = fx.manager.getStore();
+  const view = store.view(store.currentBranch().name);
+  const other = fx.makeStrategy();
+  const sibling = await ContextManager.open({
+    store: view, strategy: other,
+    membrane: { complete: async () => ({ ...acceptedMerge, stopReason: 'max_tokens' }) } as never,
+  });
+  t.after(() => { sibling.close(); view.close(); });
+  await sibling.compile(fx.grace);
+  await sibling.tick();
+  const retry = [{
+    ...exactPair[0]!, attempts: 1, lastOutcome: 'incomplete',
+    lastStopReason: 'max_tokens', hadNonRefusal: true,
+  }];
+  assert.deepEqual(other.persistedQueue(), retry);
+  assert.deepEqual(other.persistedQuarantine(), []);
+
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual(fx.selected.persistedQueue(), retry, 'first compile');
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual(fx.selected.persistedQueue(), retry, 'second compile');
+  assert.deepEqual(fx.selected.queued(), exactPair, 'durable overlap also reconciles the live queue');
+});
+
+test('pressure retry after a failed topology reoffer append preserves unrelated durable work', async (t) => {
+  const fx = await pressureRaceFixture(t, { gap: true }, async () => acceptedMerge);
+  await fx.queue();
+  fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+  await fx.manager.tick();
+  assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+  fx.manager.removeMessage(fx.gap!);
+
+  const other = { level: 2, sourceIds: ['L1-other-a', 'L1-other-b'], attempts: 2 };
+  fx.selected.writeFixtureQueue([other]);
+  const store = fx.manager.getStore();
+  const set = store.setStateJson.bind(store);
+  const failure = new Error('fixture pre-append failure');
+  const write = t.mock.method(store, 'setStateJson', (id: string, value: unknown) => {
+    if (id.endsWith('/autobio:mergeQueue')) throw failure;
+    return set(id, value);
+  });
+  await assert.rejects(fx.manager.compile(fx.grace), failure);
+  write.mock.restore();
+  assert.deepEqual(fx.selected.persistedQuarantine(), [], 'the topology clear landed');
+  assert.deepEqual(fx.selected.persistedQueue(), [other], 'the append did not land');
+  const afterFailure = fx.selected.queued();
+
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual(fx.selected.persistedQueue(), [other, ...exactPair]);
+  assert.deepEqual(afterFailure, [{ level: other.level, sourceIds: other.sourceIds }]);
+});
+
+test('an exact pressure offer does not deduplicate against a stale local queue item', async (t) => {
+  const fx = await pressureRaceFixture(t, {}, async () => acceptedMerge);
+  await fx.queue();
+  const other = { level: 2, sourceIds: ['L1-other-a', 'L1-other-b'], attempts: 2 };
+  fx.selected.writeFixtureQueue([other]);
+  assert.deepEqual(fx.selected.queued(), exactPair, 'A still mirrors the removed pair');
+  assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1, 'pressure still offers the pair');
+
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual(fx.selected.persistedQueue(), [other, ...exactPair]);
+  assert.deepEqual(fx.selected.queued(), [{ level: other.level, sourceIds: other.sourceIds }, ...exactPair]);
+});
+
+test('pressure compile cannot clear a sibling provider veto with a stale topology record', async (t) => {
+  let calls = 0;
+  let siblingCalls = 0;
+  const fx = await pressureRaceFixture(t, { gap: true, attemptLimit: 1 }, async () => {
+    calls++;
+    return acceptedMerge;
+  });
+  await fx.queue();
+  fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+  await fx.manager.tick();
+  assert.equal(calls, 0);
+  fx.manager.removeMessage(fx.gap!);
+  const stale = fx.selected.getMergeQuarantineStatus().records;
+  assert.equal(stale[0]?.lastOutcome, 'topology_violation');
+
+  const store = fx.manager.getStore();
+  const view = store.view(store.currentBranch().name);
+  const other = fx.makeStrategy();
+  const sibling = await ContextManager.open({
+    store: view, strategy: other, membrane: { complete: async () => {
+      siblingCalls++;
+      return { ...acceptedMerge, stopReason: 'max_tokens' };
+    } } as never,
+  });
+  t.after(() => { sibling.close(); view.close(); });
+  await sibling.compile(fx.grace);
+  assert.deepEqual(other.persistedQueue(), exactPair);
+  await sibling.tick();
+  const records = other.getMergeQuarantineStatus().records;
+  assert.equal(siblingCalls, 1);
+  assert.equal(records.length, 1);
+  assert.equal(records[0]?.lastStopReason, 'max_tokens');
+  assert.equal(records[0]?.key, stale[0]?.key);
+  assert.deepEqual(fx.selected.persistedQuarantine(), records);
+  assert.deepEqual(fx.selected.getMergeQuarantineStatus().records, stale, 'A still mirrors the old record');
+
+  const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-other'], attempts: 1 }];
+  other.writeFixtureQueue(unrelated);
+  const before = fx.selected.persistedSummaries();
+  await fx.manager.compile(fx.grace);
+  const afterCompile = {
+    queue: fx.selected.persistedQueue(),
+    quarantine: fx.selected.persistedQuarantine(),
+  };
+  await fx.manager.tick();
+  assert.deepEqual({
+    afterCompile,
+    calls,
+    queue: fx.selected.persistedQueue(),
+    quarantine: fx.selected.persistedQuarantine(),
+    summaries: fx.selected.persistedSummaries(),
+  }, {
+    afterCompile: { queue: unrelated, quarantine: records },
+    calls: 0, queue: unrelated, quarantine: records, summaries: before,
+  });
+});
+
+test('strict pressure merge lands across an absent historical interior member', async (t) => {
+  let calls = 0;
+  const fx = await pressureRaceFixture(t, { retiredInterior: true }, async () => { calls++; return acceptedMerge; });
+  await fx.queue();
+  await fx.manager.tick();
+  assert.equal(calls, 1);
+  assert.deepEqual(fx.selected.persistedQueue(), []);
+  assert.deepEqual(fx.selected.persistedQuarantine() ?? [], []);
+  assert.equal(fx.manager.previewContext(fx.grace)?.resolutions[fx.first], 2);
+});
+
+test('pressure merge skips the carrier retry while a newly held source waits for release', async (t) => {
+  let calls = 0;
+  const fx = await pressureRaceFixture(t, { carrier: true }, async (request) => {
+    if (++calls === 1) {
+      assert.ok(request.messages.some((message) => Array.isArray(message.content) &&
+        message.content.some((block) => block.type === 'thinking')), 'premise: first send carries signed recall');
+      fx.manager.holdCompression(fx.first);
+      throw Object.assign(new Error('invalid_request: thinking blocks cannot be modified'), {
+        type: 'invalid_request', retryable: false, httpStatus: 400,
+      });
+    }
+    return acceptedMerge;
+  });
+  await fx.queue();
+  await fx.manager.tick();
+  assert.equal(calls, 1, 'no stripped retry over held input');
+  assert.deepEqual(fx.selected.persistedQueue(), exactPair, 'no attempt counted, exact work still durable');
+  assert.equal(fx.selected.getMergeQuarantineStatus().count, 0);
+  await fx.manager.tick();
+  assert.equal(calls, 1, 'still held at the next tick');
+  fx.manager.releaseCompression(fx.first);
+  await fx.manager.tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(fx.selected.persistedQueue(), []);
+  assert.equal(fx.manager.previewContext(fx.grace)?.resolutions[fx.first], 2, 'merge landed after release');
+});
+
+for (const timing of ['before', 'after'] as const) {
+  test(`pressure merge enqueue recovers after a writer throws ${timing} the write and survives reopen`, async (t) => {
+    let calls = 0;
+    const fx = await pressureRaceFixture(t, {}, async () => { calls++; return acceptedMerge; });
+    const store = fx.manager.getStore();
+    const set = store.setStateJson.bind(store);
+    const failure = new Error('fixture merge queue write failure');
+    const write = t.mock.method(store, 'setStateJson', (id: string, value: unknown) => {
+      if (!id.endsWith('/autobio:mergeQueue')) return set(id, value);
+      if (timing === 'after') set(id, value);
+      throw failure;
+    });
+    const before = fx.selected.persistedQueue();
+    await assert.rejects(fx.manager.compile(fx.grace), failure);
+    assert.deepEqual(fx.selected.persistedQueue(), timing === 'before' ? before : exactPair);
+    assert.deepEqual(fx.selected.queued(), timing === 'before' ? [] : exactPair);
+    write.mock.restore();
+    await fx.queue();
+    fx.manager.close();
+    const selected = fx.makeStrategy();
+    const reopened = await fx.open(selected);
+    try {
+      assert.deepEqual(selected.queued(), exactPair, 'ordered sources reopen from durable intent');
+      await reopened.tick();
+      assert.equal(calls, 1);
+      assert.deepEqual(selected.persistedQueue(), []);
+    } finally {
+      reopened.close();
+    }
+  });
+}
+
+const carrierRejection = () => Object.assign(new Error('invalid_request: thinking blocks cannot be modified'), {
+  type: 'invalid_request', retryable: false, httpStatus: 400,
+});
+
+for (const timing of ['hidden throughout', 'before tick', 'during call', 'at carrier rejection'] as const) {
+  test(`pressure merge validates an inside-source row: ${timing}`, async (t) => {
+    let calls = 0;
+    const reveal = () => fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+    const fx = await pressureRaceFixture(t, { gap: 'inside', carrier: timing === 'at carrier rejection' }, async () => {
+      if (++calls === 1 && (timing === 'during call' || timing === 'at carrier rejection')) reveal();
+      if (calls === 1 && timing === 'at carrier rejection') throw carrierRejection();
+      return acceptedMerge;
+    });
+    await fx.queue();
+    const before = fx.selected.persistedSummaries();
+    if (timing === 'before tick') reveal();
+    await fx.manager.tick();
+    assert.equal(calls, timing === 'before tick' ? 0 : 1);
+    assert.deepEqual(fx.selected.persistedQueue(), []);
+    if (timing === 'hidden throughout') {
+      assert.equal(fx.manager.previewContext(fx.grace)?.resolutions[fx.first], 2);
+    } else {
+      assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
+      assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+    }
+  });
+}
+
+for (const tail of ['visible', 'hidden'] as const) {
+  test(`pressure merge cannot land with filtered-out sources and a ${tail} tail`, async (t) => {
+    let calls = 0;
+    const fx = await pressureRaceFixture(t, {}, async () => {
+      calls++;
+      for (const id of [fx.first, fx.last, ...fx.wall, ...(tail === 'hidden' ? [fx.tail] : [])]) {
+        fx.manager.editMessage(id, [{ type: 'text', text: 'HIDDEN' }]);
+      }
+      return acceptedMerge;
+    });
+    await fx.queue();
+    const before = fx.selected.persistedSummaries();
+    await fx.manager.tick();
+    assert.equal(calls, 1);
+    assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
+    assert.deepEqual(fx.selected.persistedQueue(), []);
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+  });
+}
+
+for (const timing of ['no quarantine', 'before tick', 'before carrier retry', 'before landing'] as const) {
+  test(`pressure merge consults sibling provider quarantine: ${timing}`, async (t) => {
+    let calls = 0;
+    let siblingCalls = 0;
+    const fx = await pressureRaceFixture(t, { carrier: true, attemptLimit: 1 }, async (request) => {
+      if (++calls === 1) {
+        assert.ok(request.messages.some((message) => Array.isArray(message.content) &&
+          message.content.some((block) => block.type === 'thinking')), 'premise: signed recall');
+        if (timing === 'before carrier retry' || timing === 'before landing') await quarantine();
+        if (timing !== 'before landing') throw carrierRejection();
+      }
+      return acceptedMerge;
+    });
+    await fx.queue();
+    const store = fx.manager.getStore();
+    const view = store.view(store.currentBranch().name);
+    const other = fx.makeStrategy();
+    const sibling = await ContextManager.open({
+      store: view, strategy: other, membrane: { complete: async () => {
+        siblingCalls++;
+        return { ...acceptedMerge, stopReason: 'max_tokens' };
+      } } as never,
+    });
+    t.after(() => { sibling.close(); view.close(); });
+    const before = fx.selected.persistedSummaries();
+    const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-other'], attempts: 1 }];
+    const quarantine = async () => {
+      assert.deepEqual(other.persistedQueue(), exactPair);
+      await sibling.tick();
+      assert.equal(siblingCalls, 1);
+      assert.deepEqual(other.persistedQueue(), []);
+      const records = other.getMergeQuarantineStatus().records;
+      assert.equal(records.length, 1);
+      assert.deepEqual(records[0]!.sourceIds, exactPair[0]!.sourceIds);
+      assert.equal(records[0]!.lastStopReason, 'max_tokens');
+      assert.deepEqual(fx.selected.persistedQuarantine(), records);
+      // Stand in for a sibling queue update on the same durable slot. The
+      // stale A head must not write its old queue back over this new tail.
+      // Also exercise removing the stale group if it is still in the
+      // durable queue, but behind the sibling's newer work.
+      other.writeFixtureQueue(timing === 'before landing' ? [...unrelated, ...exactPair] : unrelated);
+    };
+    if (timing === 'before tick') await quarantine();
+    await fx.manager.tick();
+    if (timing === 'no quarantine') {
+      assert.equal(calls, 2, 'unheld stripped retry lands');
+      assert.equal(siblingCalls, 0);
+      assert.deepEqual(fx.selected.persistedQueue(), []);
+      assert.equal(fx.manager.previewContext(fx.grace)?.resolutions[fx.first], 2);
+    } else {
+      assert.equal(calls, timing === 'before tick' ? 0 : 1);
+      assert.equal(siblingCalls, 1);
+      assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
+      assert.deepEqual(fx.selected.persistedQueue(), unrelated, 'keep the sibling queue and retry metadata');
+      assert.deepEqual(fx.selected.persistedQuarantine(), other.getMergeQuarantineStatus().records);
+    }
+  });
+}
+
+for (const reveal of [false, true]) {
+  test(`L3 merge checks leaves of L1 descendants: gap ${reveal ? 'revealed' : 'hidden'}`, async (t) => {
+    const dir = mkdtempSync('./test-kv-pressure-');
+    const selected = new PressureStrategy({
+      hierarchical: true, speculativeProduction: false, autoTickOnNewMessage: false,
+      mergeThreshold: 6, compressionModel: 'mock',
+    });
+    let calls = 0;
+    const manager = await ContextManager.open({
+      path: `${dir}/store`, strategy: selected, membrane: { complete: async () => {
+        calls++;
+        if (reveal) manager.editMessage(gap, [{ type: 'text', text: 'VISIBLE' }]);
+        return acceptedMerge;
+      } } as never,
+      viewFilter: (message) => !message.content.some((block) => block.type === 'text' && block.text === 'HIDDEN'),
+    });
+    t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
+    const add = (value: string) => manager.addMessage('user', [{ type: 'text', text: value }]);
+    const first = add('first');
+    const gap = add('HIDDEN');
+    selected.seedWall([first, add('continuation')], add('second child'), undefined, 'left');
+    selected.seedWall(add('third child'), add('last'), undefined, 'right');
+    selected.queueFixtureL3();
+    assert.deepEqual(selected.persistedQueue(), [{ level: 3, sourceIds: ['L2-left', 'L2-right'] }]);
+    const before = selected.persistedSummaries();
+    await manager.tick();
+    assert.equal(calls, 1);
+    assert.deepEqual(selected.persistedQueue(), []);
+    if (reveal) {
+      assert.deepEqual(selected.persistedSummaries(), before, 'no new L3 or rewritten older edges');
+      assert.equal(selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+    } else {
+      const parent = selected.getSummary('L2-left')?.mergedInto;
+      assert.ok(parent);
+      assert.deepEqual(selected.getSummary(parent)?.sourceIds, ['L2-left', 'L2-right']);
+    }
+  });
+}
+test('nested merge retains live coverage after an interior child endpoint is filtered out', async (t) => {
+  const dir = mkdtempSync('./test-kv-nested-');
+  const selected = new PressureStrategy({ hierarchical: true, speculativeProduction: false,
+    autoTickOnNewMessage: false, mergeThreshold: 6, compressionModel: 'mock' });
+  let calls = 0;
+  const manager = await ContextManager.open({ path: `${dir}/store`, strategy: selected,
+    membrane: { complete: async () => { calls++; return acceptedMerge; } } as never,
+    viewFilter: message => !message.content.some(block => block.type === 'text' && block.text === 'HIDDEN'),
+  });
+  t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
+  const add = (text: string) => manager.addMessage('user', [{ type: 'text', text }]);
+  const a = add('a'), b = add('b'), c = add('c'), d = add('d'), e = add('e');
+  selected.seedWall([a, b], c, undefined, 'left');
+  selected.seedWall(d, e, undefined, 'right');
+  selected.queueFixtureL3();
+  manager.editMessage(b, [{ type: 'text', text: 'HIDDEN' }]);
+  await manager.tick();
+  assert.equal(calls, 1, 'surviving leaves exhaust both outer source spans; native merge should run');
+  const parent = selected.getSummary('L2-left')?.mergedInto;
+  assert.ok(parent, 'L3 landed');
+  assert.deepEqual(selected.getSummary(parent)?.sourceIds, ['L2-left', 'L2-right']);
+});
+
+// Adjudication controls use the native exact L3 offer, no pressure-demand
+// helper. All stores and provider answers are synthetic.
+async function nestedDeletionFixture(t: TestContext, options: {
+  carrier?: boolean;
+  extraLeaves?: boolean;
+  complete?: (request: NormalizedRequest) => Promise<typeof acceptedMerge>;
+} = {}) {
+  const dir = mkdtempSync('./test-kv-nested-');
+  const selected = new PressureStrategy({ hierarchical: true, speculativeProduction: false,
+    autoTickOnNewMessage: false, mergeThreshold: 6, compressionModel: 'mock', mergeAttemptLimit: 1 });
+  let calls = 0;
+  const manager = await ContextManager.open({ path: `${dir}/store`, strategy: selected,
+    membrane: { complete: async (request: NormalizedRequest) => { calls++; return options.complete ? options.complete(request) : acceptedMerge; } } as never,
+    viewFilter: message => !message.content.some(block => block.type === 'text' && block.text === 'HIDDEN'),
+  });
+  t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
+  const add = (text: string) => manager.addMessage('user', [{ type: 'text', text }]);
+  const a = add('a');
+  const extra = options.extraLeaves ? [add('interior one'), add('interior two')] : [];
+  const b = add('b'), gap = add('HIDDEN'), c = add('c'), d = add('d'), e = add('e');
+  selected.seedWall([a, ...extra, b], c, options.carrier ? [
+    { type: 'thinking', thinking: 'synthetic reasoning', signature: 'synthetic-signature' },
+    { type: 'text', text: 'synthetic recall' },
+  ] : undefined, 'left');
+  selected.seedWall(d, e, undefined, 'right');
+  selected.queueFixtureL3();
+  manager.editMessage(b, [{ type: 'text', text: 'HIDDEN' }]);
+  return { selected, manager, a, b, c, d, e, gap, extra, calls: () => calls,
+    hide: (id: string) => manager.editMessage(id, [{ type: 'text', text: 'HIDDEN' }]),
+    landed: () => selected.getSummary('L2-left')?.mergedInto };
+}
+
+for (const shape of ['unchanged', 'deleted first interior endpoint', 'outer first gone', 'outer last gone',
+  'all hidden child', 'all hidden view', 'empty child', 'duplicate live leaf', 'duplicate absent leaf', 'reordered live leaves',
+  'wrong source level', 'wrong child level', 'wrong parent', 'conflicting parent', 'malformed range',
+  'duplicate child', 'reordered children', 'revealed gap'] as const) {
+  test(`nested deletion eligibility: ${shape}`, async t => {
+    const fx = await nestedDeletionFixture(t);
+    const edit = (id: string, patch: Partial<SummaryEntry>) => fx.selected.editFixtureSummary(id, patch);
+    switch (shape) {
+      case 'deleted first interior endpoint':
+        // L1-left-a loses its first endpoint, but outer L2-left still has a.
+        edit('L1-left-a', { sourceIds: [fx.a] , sourceRange: { first: fx.a, last: fx.a } });
+        edit('L1-left-b', { sourceIds: [fx.b, fx.c], sourceRange: { first: fx.b, last: fx.c } });
+        break;
+      case 'outer first gone': fx.hide(fx.a); break;
+      case 'outer last gone': fx.hide(fx.e); break;
+      case 'all hidden child':
+        // A genuinely interior, wholly absent child: neither outer endpoint
+        // is hidden, and its historical ownership/parentage is well formed.
+        edit('L1-left-a', { sourceIds: [fx.a], sourceRange: { first: fx.a, last: fx.a } });
+        fx.selected.seedL1('L1-left-hidden', fx.b, 'L2-left');
+        edit('L2-left', { sourceIds: ['L1-left-a', 'L1-left-hidden', 'L1-left-b'] });
+        break;
+      case 'all hidden view': for (const id of [fx.a, fx.c, fx.d, fx.e]) fx.hide(id); break;
+      case 'empty child': edit('L1-left-a', { sourceIds: [] }); break;
+      case 'duplicate live leaf': edit('L1-left-a', { sourceIds: [fx.a, fx.a, fx.b] }); break;
+      case 'duplicate absent leaf': edit('L1-left-a', { sourceIds: [fx.a, fx.b, fx.b] }); break;
+      case 'reordered live leaves': edit('L1-left-a', { sourceIds: [fx.c, fx.a, fx.b], sourceRange: { first: fx.c, last: fx.b } }); break;
+      case 'wrong source level': edit('L1-left-a', { sourceLevel: 1 }); break;
+      case 'wrong child level': edit('L1-left-a', { level: 2 }); break;
+      case 'wrong parent': edit('L1-left-a', { parentId: 'L2-right' }); break;
+      case 'conflicting parent': edit('L1-left-a', { mergedInto: 'L2-right' }); break;
+      case 'malformed range': edit('L1-left-a', { sourceRange: { first: fx.a, last: fx.c } }); break;
+      case 'duplicate child': edit('L2-left', { sourceIds: ['L1-left-a', 'L1-left-a', 'L1-left-b'] }); break;
+      case 'reordered children': edit('L2-left', { sourceIds: ['L1-left-b', 'L1-left-a'] }); break;
+      case 'revealed gap': fx.manager.editMessage(fx.gap, [{ type: 'text', text: 'VISIBLE' }]); break;
+    }
+    const before = fx.selected.persistedSummaries();
+    await fx.manager.tick();
+    const eligible = shape === 'unchanged' || shape === 'deleted first interior endpoint';
+    assert.equal(fx.calls(), eligible ? 1 : 0);
+    if (eligible) {
+      assert.ok(fx.landed(), 'native L3 lands');
+      assert.deepEqual(fx.selected.getSummary(fx.landed()!)?.sourceIds, ['L2-left', 'L2-right']);
+    } else {
+      assert.equal(fx.landed(), undefined);
+      assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parenting or repair of malformed history');
+    }
+  });
+}
+
+for (const timing of ['before tick', 'before carrier retry', 'before landing'] as const) {
+  for (const change of ['stale descendant', 'provider veto', 'gap', 'outer endpoint'] as const) {
+    test(`nested deletion revalidation: ${change} ${timing}`, async t => {
+      let fx: Awaited<ReturnType<typeof nestedDeletionFixture>>;
+      let sibling: ContextManager | undefined;
+      let siblingStrategy: PressureStrategy | undefined;
+      let siblingCalls = 0;
+      const changeNow = async () => {
+        if (change === 'stale descendant') {
+          // Simulate the durable write of a sibling only. The queued roots
+          // and this instance's in-memory child remain unchanged.
+          fx.selected.editFixtureSummary('L1-left-a', { parentId: 'L2-other' }, true);
+        } else if (change === 'gap') {
+          fx.manager.editMessage(fx.gap, [{ type: 'text', text: 'VISIBLE' }]);
+        } else if (change === 'outer endpoint') {
+          fx.hide(fx.e);
+        } else {
+          await sibling!.tick();
+          assert.equal(siblingCalls, 1, 'sibling really reaches the fake provider');
+          const records = siblingStrategy!.getMergeQuarantineStatus().records;
+          assert.equal(records.length, 1);
+          assert.equal(records[0]!.lastStopReason, 'max_tokens');
+          assert.deepEqual(records[0]!.sourceIds, ['L2-left', 'L2-right']);
+        }
+      };
+      fx = await nestedDeletionFixture(t, { carrier: true, complete: async request => {
+        if (fx.calls() === 1) {
+          assert.ok(request.messages.some(message => Array.isArray(message.content) &&
+            message.content.some(block => block.type === 'thinking')), 'premise: carrier retry is available');
+          if (timing !== 'before tick') await changeNow();
+          if (timing === 'before carrier retry') throw carrierRejection();
+        }
+        return acceptedMerge;
+      } });
+      if (change === 'provider veto') {
+        const store = fx.manager.getStore();
+        const view = store.view(store.currentBranch().name);
+        siblingStrategy = new PressureStrategy({ hierarchical: true, speculativeProduction: false,
+          autoTickOnNewMessage: false, mergeThreshold: 6, compressionModel: 'mock', mergeAttemptLimit: 1 });
+        sibling = await ContextManager.open({ store: view, strategy: siblingStrategy,
+          viewFilter: message => !message.content.some(block => block.type === 'text' && block.text === 'HIDDEN'),
+          membrane: { complete: async () => { siblingCalls++; return { ...acceptedMerge, stopReason: 'max_tokens' }; } } as never });
+        t.after(() => { sibling!.close(); view.close(); });
+      }
+      if (timing === 'before tick') await changeNow();
+      await fx.manager.tick();
+      assert.equal(fx.calls(), timing === 'before tick' ? 0 : 1, 'no obsolete retry or early refusal of eligible send');
+      assert.equal(fx.landed(), undefined, 'no L3 landing');
+      const saved = fx.selected.persistedSummaries() as SummaryEntry[];
+      assert.equal(saved.some(s => s.level === 3), false);
+      assert.equal(saved.find(s => s.id === 'L2-left')?.mergedInto, undefined);
+      if (change === 'provider veto') {
+        assert.deepEqual(fx.selected.persistedQuarantine(), siblingStrategy!.persistedQuarantine(), 'durable provider veto survives');
+      }
+    });
+  }
+}
+
+
+test('nested deletion eligible carrier retry still lands', async t => {
+  let fx: Awaited<ReturnType<typeof nestedDeletionFixture>>;
+  fx = await nestedDeletionFixture(t, { carrier: true, complete: async request => {
+    const thinking = request.messages.some(message => Array.isArray(message.content) &&
+      message.content.some(block => block.type === 'thinking'));
+    assert.equal(thinking, fx.calls() === 1, 'only the retry strips reasoning');
+    if (fx.calls() === 1) throw carrierRejection();
+    return acceptedMerge;
+  } });
+  await fx.manager.tick();
+  assert.equal(fx.calls(), 2);
+  assert.ok(fx.landed());
+  assert.deepEqual(fx.selected.getSummary(fx.landed()!)?.sourceIds, ['L2-left', 'L2-right']);
+});
+
+
+test('nested deletion rejects reordered current interior leaves with outer ranges intact', async t => {
+  const fx = await nestedDeletionFixture(t, { extraLeaves: true });
+  fx.selected.editFixtureSummary('L1-left-a', { sourceIds: [fx.a, fx.extra[1]!, fx.extra[0]!, fx.b] });
+  const before = fx.selected.persistedSummaries();
+  await fx.manager.tick();
+  assert.equal(fx.calls(), 0);
+  assert.equal(fx.landed(), undefined);
+  assert.deepEqual(fx.selected.persistedSummaries(), before);
 });

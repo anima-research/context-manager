@@ -1056,7 +1056,7 @@ describe('AutobiographicalStrategy — persistence', () => {
     } finally { manager.close(); }
   });
 
-  it('keeps the merge the pointers name when two instances merged the same run, so hierarchical mode renders it once', async (t) => {
+  it('vetoes a second instance merge and repairs historical duplicate merges by their pointers', async (t) => {
     const warnings: string[] = [];
     t.mock.method(console, 'warn', (...args: unknown[]) => warnings.push(args.map(String).join(' ')));
     const config = { targetChunkTokens: 300, recentWindowTokens: 40, compressionModel: 'test-model', autoTickOnNewMessage: false, mergeThreshold: 99 };
@@ -1073,18 +1073,30 @@ describe('AutobiographicalStrategy — persistence', () => {
       const groups = [ids.slice(0, 2), ids.slice(2)];
       const run = groups.map((group, g) => first.seedL1(`L1-TEXT-${g}`, group).id);
       first.persistRawChunks(groups.map((group, g) => ({ id: `c-${g}`, sourceIds: group, compressed: true, summaryId: run[g]! })));
-      // A second instance on the store loads the run before either merges it;
-      // merges don't coalesce across instances, so both merge it. A merge now
-      // finds another instance's in the store and writes nothing, so this one
-      // skips the parent checks, as merges did before them: stores they wrote
-      // can hold both merges, which the open repairs.
+      // Both instances load the same unmerged run. A current writer must
+      // refuse the stale second merge, not recreate the historical damage.
+      let secondCalls = 0;
       const second = new TestableStrategy(config);
-      (second as unknown as { parentedMergeSources: () => string[] }).parentedMergeSources = () => [];
-      const secondManager = await ContextManager.open({ store: manager.getStore(), strategy: second, membrane: membrane('MERGED LATER') as never });
+      const secondManager = await ContextManager.open({ store: manager.getStore(), strategy: second,
+        membrane: { complete: async () => { secondCalls++; return membrane('MERGED LATER').complete(); } } as never });
       await first.merge(2, run, manager);
       await second.merge(2, run, secondManager);
-      [earlier, later] = [first, second].map((strategy) => strategy.getSummariesView().find((summary) => summary.level === 2)!.id);
-      assert.deepEqual(first.readPersistedSummaries().filter((s) => s.level === 2).map((s) => s.id), [earlier, later], 'the store holds both merges');
+      assert.equal(secondCalls, 0, 'durable parent pointers veto stale provider work');
+      const stored = first.readPersistedSummaries();
+      const parent = stored.find((s) => s.level === 2)!;
+      earlier = parent.id;
+      assert.deepEqual(stored.filter((s) => s.level === 2).map((s) => s.id), [earlier]);
+
+      // Model the old writer at the persistence boundary, without disabling
+      // today's ancestry/send/landing safeguards. Its later merge overwrote
+      // both child pointers but left the earlier parent in the archive.
+      later = `L2-${second.mintId()}`;
+      assert.notEqual(later, earlier);
+      second.persistRawSummaries([
+        ...stored.map((s) => s.level === 1 ? { ...s, mergedInto: later } : s),
+        { ...parent, id: later, content: 'MERGED LATER' },
+      ]);
+      assert.deepEqual(first.readPersistedSummaries().filter((s) => s.level === 2).map((s) => s.id), [earlier, later], 'historical store holds both merges');
       manager.sync();
       secondManager.close();
       manager.close();
