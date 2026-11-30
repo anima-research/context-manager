@@ -5158,7 +5158,7 @@ export class ContextManager {
         mismatches.push(...readerReadBackMismatches(plan, share, readerSource, readerWritten, stamp, stillInWindow));
         broken.push(...introducedAnomalies(readerBaseline, historyAnomalies(readerWritten)).map((a) => `reader ${namespace}: ${a.message}`));
       }
-      const unswitched = `: the apply deletes ${targetBranch} and doesn't switch, so ${plan.sourceBranch} holds what it held`;
+      const unswitched = `: the apply deletes ${targetBranch} and doesn't switch, and it wrote nothing to ${plan.sourceBranch}`;
       if (mismatches.length > 0) refuse('READBACK_MISMATCH', `${targetBranch} reads back other than planned: ${mismatches.join('; ')}${unswitched}`);
       if (broken.length > 0) refuse('INVARIANT_BROKEN', `${targetBranch} breaks rules ${plan.sourceBranch} keeps: ${broken.join('; ')}${unswitched}`);
       const built = this.store.listBranches().find((branch) => branch.name === targetBranch);
@@ -5178,7 +5178,7 @@ export class ContextManager {
       this.deleteBuiltBranch(targetBranch, created.id, plan, error);
       throw onBuiltBranch(error, `the apply's work on branch ${targetBranch}, before the store moved to it,`, plan);
     }
-    let toSequence = builtHead;
+    const toSequence = builtHead;
     const receipt = (): HistoryMutationReceipt => ({
       sourceBranch: plan.sourceBranch,
       targetBranch,
@@ -5192,11 +5192,6 @@ export class ContextManager {
     try {
       await this.selectBranch(targetBranch, false, () => {
         switched = true;
-        try {
-          toSequence = this.store.currentSequence();
-        } catch {
-          // The receipt keeps the built branch's head.
-        }
       });
     } catch (error) {
       if (!switched) {

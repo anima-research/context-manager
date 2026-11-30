@@ -32,7 +32,8 @@
     - a change to a message that keeps a thinking block;
     - a summary that one op edits and another op's policy drops;
     - an edit that the store's own tool-pair check would refuse after the
-      batch's earlier ops;
+      batch's earlier ops, which can be one whose split the record held
+      before the change;
     - the removal of every message;
     - an op of no known kind, or a field of the wrong type or value
       (`MALFORMED_OP`);
@@ -129,7 +130,10 @@
     `derive` does, so that the live strategy's hot settings apply there too.
   - A removal tells the strategy of the rows that it takes out, in a
     legacy window as in a presented one, so that its chunk records let them
-    go and what folds them unfolds. A legacy window hears no retraction of
+    go and what folds them unfolds. The mutation waits for each
+    `onRetracted` it calls, and a hook that throws or rejects fails the
+    mutation, which deletes its branch; elsewhere the hook is fire and
+    forget. A legacy window hears no retraction of
     its own, so without this the records would keep ids that no row has.
   - A mutation changes what agents read, not what the store holds: the
     source branch and the store's log keep the earlier text. So a

@@ -23834,17 +23834,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * The summary whose text answers for `entry`: the entry itself, or, for
-   * one that carries a summary up a level (`carryStrandedSummaries`), the
-   * summary a summarizer wrote under it, through each entry that carries
-   * it. A compile reads that summary in the entry's place (pastCarries), and
-   * a summarizer request that names the entry (a merge over it, a recall
-   * before a chunk or a merge) answers with the same text, as it stands
-   * now: a repair that rewrites a summary in place reaches every entry that
-   * carries it, and the copy an entry was written with stands only where
-   * this instance doesn't hold the summary under it.
-   */
-  /**
    * `summary` as its recall envelope names it: with the writer (`external`)
    * of the summary whose text answers for it (carriedMemory). A carrier that
    * an edit of an earlier release left behind its summary would otherwise
@@ -23857,6 +23846,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return writer ? { ...rest, external: writer } : rest;
   }
 
+  /**
+   * The summary whose text answers for `entry`: the entry itself, or, for
+   * one that carries a summary up a level (`carryStrandedSummaries`), the
+   * summary a summarizer wrote under it, through each entry that carries
+   * it. A compile reads that summary in the entry's place (pastCarries), and
+   * a summarizer request that names the entry (a merge over it, a recall
+   * before a chunk or a merge) answers with the same text, as it stands
+   * now: a repair that rewrites a summary in place reaches every entry that
+   * carries it, and the copy an entry was written with stands only where
+   * this instance doesn't hold the summary under it.
+   */
   private carriedMemory(entry: SummaryEntry): SummaryEntry {
     for (let under: SummaryEntry | undefined; carriesItsSource(entry) && (under = this.summaryById(entry.sourceIds[0]!)); ) entry = under;
     return entry;
