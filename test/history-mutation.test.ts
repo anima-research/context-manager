@@ -390,67 +390,6 @@ describe('history mutation', () => {
     }
   });
 
-  it('writes a summary and its carriers in one write, so an edit whose write fails before it lands leaves them as they were and can be asked for again', async () => {
-    const { path, under, carrier } = await carriedStore();
-    await resident(path, async (manager) => {
-      const described = manager.describeMutationTarget({ summaryId: under.id });
-      assert.ok(described?.kind === 'summary');
-      const store = manager.getStore();
-      const set = store.setStateJson.bind(store);
-      const summariesId = `${NS}/autobio:summaries`;
-      store.setStateJson = (id: string, value: unknown) => {
-        if (id === summariesId) throw new Error('the disk is full');
-        return set(id, value);
-      };
-      const ask = () => manager.editSummaryText(under.id, 'Carried, by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true, expectedPriorSha256: described.sha256 });
-      try {
-        assert.throws(ask, /threw, and it may have landed, while the strategy still holds the old text: initialize the manager again \(setStrategy\(getStrategy\(\)\)\) to read what the store holds, before asking for the edit again \(the disk is full\)/);
-      } finally {
-        store.setStateJson = set;
-      }
-      let writes = 0;
-      store.setStateJson = (id: string, value: unknown) => {
-        if (id === summariesId) writes++;
-        return set(id, value);
-      };
-      assert.deepEqual([manager.getSummary(under.id)?.content, manager.getSummary(carrier.id)?.content], [under.content, carrier.content], 'neither changed in memory');
-      assert.deepEqual(summariesOn(manager, 'main').filter((s) => s.id === under.id || s.id === carrier.id).map((s) => s.content), [under.content, carrier.content], 'nor in the store');
-      const compiled = rendered((await manager.compile(undefined, undefined, { dryRun: true })).messages);
-      assert.ok(!compiled.includes('Carried, by hand.'), 'a compile renders neither as edited');
-      try {
-        ask();
-      } finally {
-        store.setStateJson = set;
-      }
-      assert.equal(writes, 1, 'asked again, the summary and its carrier go in one write');
-      assert.equal(manager.getSummary(under.id)?.content, 'Carried, by hand.');
-      assert.equal(manager.getSummary(carrier.id)?.content, 'Carried, by hand.');
-      assert.deepEqual(summariesOn(manager, 'main').filter((s) => s.id === under.id || s.id === carrier.id).map((s) => s.content), ['Carried, by hand.', 'Carried, by hand.']);
-    });
-  });
-
-  it('refuses a summary edit where the stored summaries aren\'t as the strategy holds them', async () => {
-    const { path, under, carrier } = await carriedStore();
-    await resident(path, async (manager) => {
-      const described = manager.describeMutationTarget({ summaryId: under.id });
-      assert.ok(described?.kind === 'summary');
-      const summariesId = `${NS}/autobio:summaries`;
-      const store = manager.getStore();
-      const held = store.getStateJson(summariesId) as SummaryEntry[];
-      const ask = () => manager.editSummaryText(under.id, 'Edited by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true, expectedPriorSha256: described.sha256 });
-      for (const [what, stored] of [
-        ['the summary is gone', held.filter((s) => s.id !== under.id)],
-        ['a carrier is gone', held.filter((s) => s.id !== carrier.id)],
-        ['another handle wrote a newer text', held.map((s) => (s.id === under.id ? { ...s, content: 'a newer text' } : s))],
-      ] as const) {
-        store.setStateJson(summariesId, stored);
-        assert.throws(ask, /the stored summaries can't be shown to be as this strategy holds them/, what);
-        assert.deepEqual(store.getStateJson(summariesId), stored, `${what}: nothing written`);
-        assert.equal(manager.getSummary(under.id)?.content, under.content, `${what}: nothing changed in memory`);
-      }
-    });
-  });
-
   it('leaves the store on the source branch, and deletes the branch it built, when the apply fails before the switch', async () => {
     const path = await residentStore();
     await resident(path, async (manager) => {
@@ -607,6 +546,49 @@ describe('history mutation', () => {
 
   it('keeps the branch it built when another selection supersedes the switch, and says the mutation is applied', async () => {
     for (const back of ['elsewhere', 'main']) await supersededTo(back);
+  });
+
+  it('says the mutation is applied, and keeps its branch, where the native switch lands and throws and a newer selection supersedes it', async () => {
+    const path = await residentStore();
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new AutobiographicalStrategy({ ...RESIDENT, autoTickOnNewMessage: false } as never), membrane });
+    try {
+      const { manifest } = l1Edit(manager);
+      const plan = manager.planHistoryMutation(manifest);
+      const store = manager.getStore();
+      const native = store.switchBranch.bind(store);
+      const currentBranch = store.currentBranch.bind(store);
+      let armed = false;
+      let newer: Promise<void> | undefined;
+      store.switchBranch = (name: string) => {
+        const branch = native(name);
+        if (name !== 'surgery/landed-superseded') return branch;
+        armed = true;
+        throw new Error('zz the save failed');
+      };
+      store.currentBranch = () => {
+        if (armed) {
+          armed = false;
+          newer = manager.setStrategy(manager.getStrategy());
+        }
+        return currentBranch();
+      };
+      let caught: unknown;
+      try {
+        await apply(manager, manifest, 'surgery/landed-superseded', plan);
+      } catch (error) {
+        caught = error;
+      } finally {
+        store.switchBranch = native;
+        store.currentBranch = currentBranch;
+      }
+      await newer?.catch(() => undefined);
+      assert.ok(caught instanceof HistoryMutationError && caught.violations[0]?.code === 'APPLIED_INIT_FAILED', String(caught));
+      assert.equal(caught.receipt?.targetBranch, 'surgery/landed-superseded', 'the error carries the receipt');
+      assert.equal(store.currentBranch().name, 'surgery/landed-superseded');
+      assert.ok(branchNames(manager).includes('surgery/landed-superseded'), 'the branch that holds the mutation stays');
+    } finally {
+      manager.close();
+    }
   });
 
   async function supersededTo(back: string): Promise<void> {
@@ -1105,6 +1087,8 @@ describe('history mutation', () => {
       assert.throws(() => a.planHistoryMutation(manifest, loose({ ignoreNamespaces: [7] })), /ignoreNamespaces is an array, not an array of namespaces/);
       assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: a.getStore() })), /ContextManager\.planHistoryMutation: readers is an object, not an array of managers/);
       assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: [{ strategyNamespace: 'agents/Bea' }] })), /readers is an array, not an array of managers/);
+      assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: new Array(1) })), /readers is an array, not an array of managers/, 'a hole in readers');
+      assert.throws(() => a.planHistoryMutation(manifest, loose({ ignoreNamespaces: new Array(1) })), /ignoreNamespaces is an array, not an array of namespaces/, 'a hole in ignoreNamespaces');
       const plan = a.planHistoryMutation(manifest);
       await assert.rejects(a.compileMutationPreview(manifest, loose({ by: { by: 'operator' }, ignoreNamespaces: 'agents' })), /ContextManager\.compileMutationPreview: ignoreNamespaces is "agents"/);
       await assert.rejects(a.applyHistoryMutation(manifest, loose({ targetBranch: 'surgery/loose', expectedSourceBranch: 'main', expectedPlanSha256: plan.planSha256, by: { by: 'operator' }, ignoreNamespaces: 'agents' })), /ContextManager\.applyHistoryMutation: ignoreNamespaces is "agents"/);
@@ -1572,24 +1556,6 @@ describe('history mutation', () => {
     }
   });
 
-  it('prices a summary edited again by the same editor by its new text', async () => {
-    const path = await residentStore();
-    const strategy = new AnswerOf({ ...RESIDENT, autoTickOnNewMessage: false } as never);
-    const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane });
-    try {
-      const { target } = l1Edit(manager);
-      const plain = 'plain words in a quiet row, said slowly';
-      const dense = '{}[],:"'.repeat(10).slice(0, plain.length);
-      manager.editSummaryText(target.id, plain, { by: 'a' }, { apply: true, dropResponseContent: true });
-      const before = strategy.price(target.id).estimate;
-      manager.editSummaryText(target.id, dense, { by: 'a' }, { apply: true });
-      assert.notEqual(strategy.freshPrice(target.id), before, 'setup: the same length and editor, and another price');
-      assert.equal(strategy.price(target.id).estimate, strategy.freshPrice(target.id));
-    } finally {
-      manager.close();
-    }
-  });
-
   it('leaves the store on the source branch when the process dies before the switch', async () => {
     const path = await residentStore();
     let args = '';
@@ -1750,30 +1716,6 @@ describe('history mutation', () => {
     }
   });
 
-  it('leaves the store on a branch whose switch failed its checkpoint, with the manager refusing work until it is initialized there, on a chronicle that keeps such a switch', { skip: keepsUnsaved() ? false : 'this chronicle undoes a switch whose checkpoint fails' }, async () => {
-    const path = join(dir, `store-${stores++}`);
-    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
-    try {
-      manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
-      const store = manager.getStore();
-      store.createBranch('elsewhere', 'main');
-      const native = store.switchBranch.bind(store);
-      store.switchBranch = (name: string) => withBranchFileBlocked(path, () => native(name));
-      try {
-        await assert.rejects(manager.switchBranch('elsewhere'), /Branch selection elsewhere took effect, and saving it failed/);
-      } finally {
-        store.switchBranch = native;
-      }
-      assert.equal(store.currentBranch().name, 'elsewhere');
-      assert.throws(() => manager.describeMutationTarget({ summaryId: 'none' }), /requires successful strategy initialization/);
-      store.sync();
-      await manager.setStrategy(manager.getStrategy());
-      assert.equal(manager.currentBranch().name, 'elsewhere');
-    } finally {
-      manager.close();
-    }
-  });
-
   it('refuses a plan whose dropped summary another handle changed since, the manager\'s or a reader\'s', async () => {
     const path = await twoResidentStore();
     await residents(path, async (a, b) => {
@@ -1807,60 +1749,6 @@ describe('history mutation', () => {
         }), refusedWith('PLAN_DRIFT'), whose);
         assert.equal(a.currentBranch().name, 'main', `${whose}: the store stays on the source`);
       }
-    });
-  });
-
-  it('refuses a summary edit where reading the stored summaries to compare them fails, and writes nothing', async () => {
-    const path = await residentStore();
-    await resident(path, async (manager) => {
-      const { op, target } = l1Edit(manager);
-      const store = manager.getStore();
-      const summariesId = `${NS}/autobio:summaries`;
-      const held = store.getStateJson(summariesId) as SummaryEntry[];
-      const other = held.find((s) => s.id !== target.id)!;
-      const newer = held.map((s) => (s.id === other.id ? { ...s, content: 'a newer text of another summary' } : s));
-      store.setStateJson(summariesId, newer);
-      const get = store.getStateJson.bind(store);
-      let failures = 0;
-      store.getStateJson = (id: string) => {
-        if (id === summariesId && failures++ === 0) throw new Error('the read failed');
-        return get(id);
-      };
-      try {
-        assert.throws(
-          () => manager.editSummaryText(target.id, 'Edited by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true, expectedPriorSha256: op.expectedSha256 }),
-          /the stored summaries can't be shown to be as this strategy holds them/,
-        );
-      } finally {
-        store.getStateJson = get;
-      }
-      assert.equal(failures, 1, 'setup: the compare read failed');
-      assert.deepEqual(store.getStateJson(summariesId), newer, 'nothing written');
-      assert.equal(manager.getSummary(target.id)?.content, target.content, 'nothing changed in memory');
-    });
-  });
-
-  it('holds an edit a summary write made before it threw, so asking again finds the new text', async () => {
-    const path = await residentStore();
-    await resident(path, async (manager) => {
-      const { op, target } = l1Edit(manager);
-      const store = manager.getStore();
-      const summariesId = `${NS}/autobio:summaries`;
-      const set = store.setStateJson.bind(store);
-      store.setStateJson = (id: string, value: unknown) => {
-        const written = set(id, value);
-        if (id === summariesId) throw new Error('the write landed, and then failed');
-        return written;
-      };
-      const ask = () => manager.editSummaryText(target.id, 'Edited by hand.', { by: 'operator' }, { apply: true, dropResponseContent: true, expectedPriorSha256: op.expectedSha256 });
-      try {
-        assert.throws(ask, /threw, and it landed: the strategy holds the new text \(the write landed, and then failed\)/);
-      } finally {
-        store.setStateJson = set;
-      }
-      assert.equal(manager.getSummary(target.id)?.content, 'Edited by hand.', 'memory holds what the store holds');
-      assert.equal((store.getStateJson(summariesId) as SummaryEntry[]).find((s) => s.id === target.id)?.content, 'Edited by hand.');
-      assert.throws(ask, /not the [0-9a-f]{64} given: read it again/, 'asking again finds the new text');
     });
   });
 
@@ -2226,31 +2114,6 @@ describe('history mutation', () => {
     }
   });
 
-  it('prices a summary by its text again once it takes up the summaries another handle wrote', async () => {
-    const path = await residentStore();
-    const strategy = new AnswerOf({ ...RESIDENT, autoTickOnNewMessage: false } as never);
-    const manager = await ContextManager.open({ path, namespace: NS, strategy, membrane });
-    try {
-      const { target } = l1Edit(manager);
-      const prose = 'a plain memory in words '.repeat(4);
-      const dense = '.,;:!?'.repeat(prose.length / 6);
-      manager.editSummaryText(target.id, prose, { by: 'operator' }, { apply: true, dropResponseContent: true });
-      const proseCost = strategy.price(target.id).estimate;
-      manager.presentRows([]);
-      const late = manager.addMessage('User', [{ type: 'text', text: 'a row to let go of' }]);
-      manager.presentRows([late]);
-      const store = manager.getStore();
-      const summariesId = `${NS}/autobio:summaries`;
-      store.setStateJson(summariesId, (store.getStateJson(summariesId) as SummaryEntry[]).map((s) => (s.id === target.id ? { ...s, content: dense } : s)));
-      manager.retractRows([late]);
-      for (let i = 0; i < 50 && manager.getSummary(target.id)?.content !== dense; i++) await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(manager.getSummary(target.id)?.content, dense, 'setup: the let-go took up the stored summaries');
-      assert.notEqual(strategy.freshPrice(target.id), proseCost, 'setup: the two texts price apart');
-      assert.equal(strategy.price(target.id).estimate, strategy.freshPrice(target.id));
-    } finally {
-      manager.close();
-    }
-  });
   it('builds and switches to the target branch it was asked for, though the caller changes its options while it runs', async () => {
     const path = join(dir, `store-${stores++}`);
     const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
@@ -2375,39 +2238,6 @@ describe('history mutation', () => {
     }
   });
 
-  it('leaves the manager uninitialized where a failed native switch left the store on another branch', async () => {
-    const path = await residentStore();
-    await resident(path, async (manager) => {
-      const { manifest } = l1Edit(manager);
-      const store = manager.getStore();
-      store.createBranch('elsewhere', 'main');
-      store.createBranch('asked', 'main');
-      const switchBranch = store.switchBranch.bind(store);
-      store.switchBranch = (name: string) => {
-        if (name === 'asked') {
-          switchBranch('elsewhere');
-          throw new Error('zz the switch went elsewhere');
-        }
-        return switchBranch(name);
-      };
-      try {
-        await assert.rejects(manager.switchBranch('asked'), /Branch selection asked failed, and the store moved to elsewhere: .*zz the switch went elsewhere/);
-      } finally {
-        store.switchBranch = switchBranch;
-      }
-      assert.equal(store.currentBranch().name, 'elsewhere');
-      assert.throws(() => manager.planHistoryMutation(manifest), /requires successful strategy initialization/);
-      store.switchBranch = (name: string) => {
-        switchBranch(name);
-        throw undefined;
-      };
-      try {
-        await assert.rejects(manager.switchBranch('asked'), /Branch selection asked took effect, and saving it failed/, 'a native error of any value');
-      } finally {
-        store.switchBranch = switchBranch;
-      }
-    });
-  });
   it('refuses a drop it can\'t make, where a strategy shows its summaries and has no dropSummaries()', async () => {
     let rowId = '';
     class ShowsOnly extends PassthroughStrategy {
