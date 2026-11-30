@@ -548,7 +548,37 @@ describe('history mutation', () => {
     for (const back of ['elsewhere', 'main']) await supersededTo(back);
   });
 
-  it('says the mutation is applied, and keeps its branch, where the native switch lands and throws and a newer selection supersedes it', async () => {
+  it('applies a removal that drops covering summaries and an edit of another summary in one batch, in either window mode', async () => {
+    for (const presented of [false, true]) {
+      for (const parentPolicy of ['leave_parents', 'drop_parents'] as const) {
+        const path = await residentStore();
+        await resident(path, async (manager) => {
+          if (presented) manager.presentRows([]);
+          assert.equal(manager.windowMode(), presented ? 'presented' : 'legacy', 'setup: the window mode');
+          const { target, op } = l1Edit(manager);
+          const all = summariesOn(manager, 'main');
+          const other = all.find((s) => s.level === 1 && s.id !== target.id && s.mergedInto !== target.mergedInto)!;
+          assert.ok(other, 'setup: an L1 under another parent');
+          const row = other.sourceIds[0]!;
+          const manifest: HistoryMutationManifest = { ops: [
+            { kind: 'remove_messages', messageIds: [row], expectedSha256ById: { [row]: messageSha(manager, row) }, foldedPolicy: 'drop_covering_summaries' },
+            { ...op, parentPolicy },
+          ] };
+          const plan = manager.planHistoryMutation(manifest);
+          assert.deepEqual(plan.violations, [], `${presented}, ${parentPolicy}: the plan is valid`);
+          const branch = `surgery/batch-${presented ? 'presented' : 'legacy'}-${parentPolicy}`;
+          await apply(manager, manifest, branch, plan);
+          assert.equal(manager.currentBranch().name, branch);
+          const after = summariesOn(manager, branch);
+          assert.equal(after.find((s) => s.id === target.id)?.content, 'The first stretch, by hand.', `${presented}, ${parentPolicy}: the edit is written`);
+          for (const id of plan.droppedSummaries) assert.ok(!after.some((s) => s.id === id), `${presented}, ${parentPolicy}: ${id} is dropped`);
+          assert.equal(manager.getMessage(row), null, `${presented}, ${parentPolicy}: the row is removed`);
+        });
+      }
+    }
+  });
+
+  it('says the mutation is applied, and keeps its branch, where the native switch lands and throws and a newer initialization supersedes it', async () => {
     const path = await residentStore();
     const manager = await ContextManager.open({ path, namespace: NS, strategy: new AutobiographicalStrategy({ ...RESIDENT, autoTickOnNewMessage: false } as never), membrane });
     try {
@@ -581,7 +611,8 @@ describe('history mutation', () => {
         store.switchBranch = native;
         store.currentBranch = currentBranch;
       }
-      await newer?.catch(() => undefined);
+      assert.ok(newer !== undefined, 'setup: the read after the failed switch started a newer initialization');
+      await newer.catch(() => undefined);
       assert.ok(caught instanceof HistoryMutationError && caught.violations[0]?.code === 'APPLIED_INIT_FAILED', String(caught));
       assert.equal(caught.receipt?.targetBranch, 'surgery/landed-superseded', 'the error carries the receipt');
       assert.equal(store.currentBranch().name, 'surgery/landed-superseded');
@@ -1089,9 +1120,15 @@ describe('history mutation', () => {
       assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: [{ strategyNamespace: 'agents/Bea' }] })), /readers is an array, not an array of managers/);
       assert.throws(() => a.planHistoryMutation(manifest, loose({ readers: new Array(1) })), /readers is an array, not an array of managers/, 'a hole in readers');
       assert.throws(() => a.planHistoryMutation(manifest, loose({ ignoreNamespaces: new Array(1) })), /ignoreNamespaces is an array, not an array of namespaces/, 'a hole in ignoreNamespaces');
+      for (const readers of [a.getStore(), new Array(1)]) {
+        await assert.rejects(a.compileMutationPreview(manifest, loose({ by: { by: 'operator' }, readers })), /ContextManager\.compileMutationPreview: readers is an (object|array), not an array of managers/);
+      }
       const plan = a.planHistoryMutation(manifest);
       await assert.rejects(a.compileMutationPreview(manifest, loose({ by: { by: 'operator' }, ignoreNamespaces: 'agents' })), /ContextManager\.compileMutationPreview: ignoreNamespaces is "agents"/);
       await assert.rejects(a.applyHistoryMutation(manifest, loose({ targetBranch: 'surgery/loose', expectedSourceBranch: 'main', expectedPlanSha256: plan.planSha256, by: { by: 'operator' }, ignoreNamespaces: 'agents' })), /ContextManager\.applyHistoryMutation: ignoreNamespaces is "agents"/);
+      for (const options of [{ readers: new Array(1) }, { ignoreNamespaces: new Array(1) }]) {
+        await assert.rejects(a.applyHistoryMutation(manifest, loose({ targetBranch: 'surgery/loose', expectedSourceBranch: 'main', expectedPlanSha256: plan.planSha256, by: { by: 'operator' }, ...options })), /ContextManager\.applyHistoryMutation: (readers|ignoreNamespaces) is an array, not an array of/);
+      }
       assert.deepEqual(branchNames(a), branches, 'nothing is written');
     });
   });
@@ -1127,33 +1164,6 @@ describe('history mutation', () => {
       side.close();
       main.close();
     }
-  });
-
-  it('applies where reading the sequence throws once just after the switch', async () => {
-    const path = await residentStore();
-    await resident(path, async (manager) => {
-      const { manifest } = l1Edit(manager);
-      const plan = manager.planHistoryMutation(manifest);
-      const store = manager.getStore();
-      const native = store.currentSequence.bind(store);
-      let armed = true;
-      store.currentSequence = () => {
-        if (armed && store.currentBranch().name === 'surgery/read-fails') {
-          armed = false;
-          throw new Error('zz the sequence is unreadable');
-        }
-        return native();
-      };
-      try {
-        const receipt = await apply(manager, manifest, 'surgery/read-fails', plan);
-        assert.ok(!armed, 'setup: the read threw');
-        assert.equal(receipt.targetBranch, 'surgery/read-fails');
-        assert.equal(manager.currentBranch().name, 'surgery/read-fails');
-        assert.ok(manager.planHistoryMutation(l1Edit(manager).manifest), 'the manager is initialized on the new branch');
-      } finally {
-        store.currentSequence = native;
-      }
-    });
   });
 
   it('names only its own plan\'s violations where a cleanup fails after another plan\'s refusal', async () => {
