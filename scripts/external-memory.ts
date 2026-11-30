@@ -66,10 +66,12 @@
  * whose carried summary it holds. It prints the old
  * text's sha256 and length, and the summaries merged over the old text,
  * which it leaves as they are. With --expected-prior-sha256, it refuses the
- * edit where the old text has another sha256: a dry run ends with the apply
- * command, which carries the sha256 of the old text that it read. The store's history keeps the old text: the
- * line printed after an applied edit names the sequence to read the
- * summaries state at (chronicle's getStateJsonAt).
+ * edit where the old text has another sha256: a dry run ends by saying to
+ * run the same command again with --apply, and with --expected-prior-sha256
+ * and the sha256 of the old text that it read in place of any given before.
+ * The store's history keeps the old text: the line printed after an applied
+ * edit names the sequence to read the summaries state at (chronicle's
+ * getStateJsonAt).
  *
  * For both, the text stored is the body file's, less the whitespace that
  * ends it: nothing is read out of it or stripped from it (a model's answer

@@ -16,6 +16,9 @@
   `parents` for every entry that an edit reaches. A strategy that
   implements `ExternalMemoryStrategy` returns `carriedBy` from its
   `editSummaryText` too: the entries that carry the edited summary, or an
-  empty list. Nothing else changes for
-  an edit of any other summary: it keeps the lineage, and stamps tokens
-  from the new text's length.
+  empty list. An edit, dry or not, is also refused where the stored
+  summaries or chunk records aren't the ones that the strategy holds, as
+  after another handle's write: initialize the manager again, or open the
+  store again, and ask again. Nothing else changes for an edit of any other
+  summary: it keeps the lineage, and stamps tokens from the new text's
+  length.
