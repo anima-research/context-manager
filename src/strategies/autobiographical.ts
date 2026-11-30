@@ -7657,7 +7657,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const held = this.mergeHeldSourceIds();
     if (merge.sourceIds.some((id) => held.has(id))) return;
     const record = this.mergeQuarantine.get(key);
-    if (this.mergeOfferBlocked(merge, key)) return;
+    if (record && (!mergeRecordStands(merge, (id) => this.summaryById(id)) ||
+        this.mergeOfferBlocked(merge.level, merge.sourceIds.map((id) => this.summaryById(id)!), key))) return;
 
     const durable = this.reconcileMergeQueue();
     const overlap = durable.find((item) => item.sourceIds.some((id) => merge.sourceIds.includes(id)));
@@ -7681,20 +7682,33 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       isIdList(entry.sourceIds) && entry.sourceIds.every((id) => summaryIds.has(id)));
   }
 
+  private adoptMergeRetry(item: (typeof this.mergeQueue)[number], saved: typeof item): void {
+    if (item === saved) return;
+    const sourceIds = item.sourceIds;
+    for (const key of Object.keys(item) as (keyof typeof item)[]) {
+      if (!(key in saved)) delete item[key];
+    }
+    Object.assign(item, saved, { sourceIds });
+  }
+
+  private refreshHeadMergeRetry(): void {
+    const head = this.mergeQueue[0];
+    if (!head || !this.store) return;
+    const stored = this.store.getStateJson(this.mergeQueueStateId);
+    const key = mergeFailureKey(head);
+    const saved = Array.isArray(stored) && stored.find((entry) =>
+      entry?.level === head.level && isIdList(entry.sourceIds) && mergeFailureKey(entry) === key);
+    // Match the chosen work without replacing the locally rotated queue.
+    if (saved) this.adoptMergeRetry(head, saved);
+  }
+
   private installMergeQueue(durable: typeof this.mergeQueue): void {
     // Keep in-flight items (and their sourceIds arrays) alive across retry
     // updates. Membership and fields come from disk; only rotation is local.
     const local = new Map(this.mergeQueue.map((item, index) => [mergeFailureKey(item), { item, index }]));
     const entries = durable.map((saved, durableIndex) => {
       const previous = local.get(mergeFailureKey(saved));
-      if (previous && previous.item !== saved) {
-        const item = previous.item;
-        const sourceIds = item.sourceIds;
-        for (const key of Object.keys(item) as (keyof typeof item)[]) {
-          if (!(key in saved)) delete item[key];
-        }
-        Object.assign(item, saved, { sourceIds });
-      }
+      if (previous) this.adoptMergeRetry(previous.item, saved);
       return { item: previous?.item ?? saved, liveIndex: previous?.index ?? local.size, durableIndex };
     });
     if (this.rotatedMergeQueues.has(this.mergeQueue)) entries.sort((a, b) => a.liveIndex - b.liveIndex);
@@ -8136,14 +8150,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return null;
   }
 
-  /** Execution uses the actual listing, not inferred chunk positions. */
+  /** Use the actual listing, not inferred chunk positions. Execution and
+   * clearing a topology record also confirm the durable lineage. */
   private liveMergeTopologyProblem(
     targetLevel: number, sources: readonly SummaryEntry[], payloads?: Map<string, string>,
+    checkDurable = true,
   ): string | null {
     const hasListing = this._storeOrderSource !== undefined;
     const position = hasListing ? this._storeOrder : this.mergePositionIndex();
-    const stored = this.store?.getStateJson(this.summariesStateId);
-    if (this.store && !Array.isArray(stored)) return 'durable summary lineage is unavailable';
+    const stored = checkDurable ? this.store?.getStateJson(this.summariesStateId) : undefined;
+    if (checkDurable && this.store && !Array.isArray(stored)) return 'durable summary lineage is unavailable';
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : undefined;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -8152,12 +8168,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return this.mergeTopologyProblem(targetLevel, sources, position, true, hasListing, byId, payloads);
   }
 
-  private mergeOfferBlocked(merge: { level: SummaryLevel; sourceIds: string[] }, key?: string): boolean {
-    if (this.mergeQuarantine.size === 0) return false;
-    const record = this.mergeQuarantine.get(key ?? sha256Json(merge.sourceIds));
-    if (!record) return false;
-    return record.lastOutcome !== 'topology_violation' || !mergeRecordStands(merge, (id) => this.summaryById(id)) ||
-      this.liveMergeTopologyProblem(merge.level, merge.sourceIds.map((id) => this.summaryById(id)!)) !== null;
+  private mergeOfferBlocked(level: number, sources: readonly SummaryEntry[], key?: string): boolean {
+    const record = this.mergeQuarantine.size > 0
+      ? this.mergeQuarantine.get(key ?? sha256Json(sources.map((s) => s.id))) : undefined;
+    if (record && record.lastOutcome !== 'topology_violation') return true;
+    return this.liveMergeTopologyProblem(level, sources, undefined, record !== undefined) !== null;
   }
 
   /** The merge never lands: the group stays unmerged, the entry moves
@@ -8860,7 +8875,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     });
     for (const merge of this.mergeQueue) {
       if (queuedMergeRuns(merge, byId, getSummaryParentId, input.position, input.held) &&
-          available(merge.sourceIds) && !this.mergeOfferBlocked(merge)) {
+          available(merge.sourceIds) && !this.mergeOfferBlocked(merge.level, merge.sourceIds.map((id) => byId.get(id)!))) {
         yield merge.sourceIds;
       }
     }
@@ -8869,7 +8884,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       for (const run of runsAtLevel(input, level).runs) {
         for (const group of runGroups(run, threshold, true)) {
           const ids = group.map((s) => s.id);
-          if (available(ids) && !this.mergeOfferBlocked({ level: level + 1, sourceIds: ids })) yield ids;
+          if (available(ids) && !this.mergeOfferBlocked(level + 1, group)) yield ids;
         }
       }
     }
@@ -8879,6 +8894,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const position = this.mergePositionIndex();
     const merge = { level: level as SummaryLevel, sourceIds: [...sourceIds] };
     if (!queuedMergeRuns(merge, (id) => this.summaryById(id), getSummaryParentId, position)) return;
+    if (this.liveMergeTopologyProblem(level, sourceIds.map((id) => this.summaryById(id)!), undefined, false)) return;
     // The enqueue gate checks current holds, quarantine and queue overlap.
     this.enqueueMerge(merge);
   }
@@ -8933,7 +8949,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let best: SummaryEntry[] | undefined;
       for (const run of runs) {
         for (const group of runGroups(run, N, true)) {
-          if (group.length >= 2 && group.length > (best?.length ?? 1) && group.some(reaches)) best = group;
+          if (group.length >= 2 && group.length > (best?.length ?? 1) && group.some(reaches) &&
+              !this.mergeOfferBlocked(targetLevel, group)) best = group;
         }
       }
       if (best) {
@@ -10004,6 +10021,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // only after the merge succeeds; on failure, the queue keeps its entry
     // and the next tick() retries it.
     if (this.config.hierarchical && this.mergeQueue.length > 0) {
+      this.refreshHeadMergeRetry();
       const merge = this.mergeQueue[0]!;
       // A late hold (placed on a message some L1 already covers) pauses
       // merges reaching it: the merge prompt replays raw sources. No progress
@@ -14860,7 +14878,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // the cap or no L1 merge is left queued.
     for (const run of runs) {
       for (const group of runGroups(run, threshold)) {
-        if (!this.mergeOfferBlocked({ level: level + 1, sourceIds: group.map((s) => s.id) })) return group;
+        if (!this.mergeOfferBlocked(level + 1, group)) return group;
       }
     }
     return null;
@@ -16187,7 +16205,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const runnable = (ids: readonly string[]): SummaryEntry[] | null => {
       const sources = ids.map((id) => this.summaryById(id));
       if (sources.some((s) => !s || getSummaryParentId(s) || held.has(s.id))) return null;
-      return this.mergeTopologyProblem(level, sources as SummaryEntry[], position) === null ? sources as SummaryEntry[] : null;
+      return this.liveMergeTopologyProblem(level, sources as SummaryEntry[], undefined, false) === null ? sources as SummaryEntry[] : null;
     };
     const queued = record ? undefined : this.mergeQueue.find((m) => m.level === level && runnable(m.sourceIds));
     let sources: SummaryEntry[] | null | undefined;

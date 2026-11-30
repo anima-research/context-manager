@@ -91,6 +91,13 @@ interface RawPause { backoffUntil: number; statedUntil: number | null; statedBy:
 
 class ProbeStrategy extends AutobiographicalStrategy {
   seed(entry: SummaryEntry): void { this.pushSummary(entry); }
+  seedL2Over(id: string, leaf: SummaryEntry): SummaryEntry {
+    const childId = `${id}-child`;
+    this.seed({ ...leaf, id: childId, mergedInto: id });
+    const root = { ...leaf, id, level: 2, sourceLevel: 1, sourceIds: [childId] };
+    this.seed(root);
+    return root;
+  }
   run(chunk: Chunk, ctx: StrategyContext): Promise<void> { return this.compressChunkHierarchical(chunk, ctx); }
   summariesView(): SummaryEntry[] { return [...this.summaries]; }
   chunksView(): Chunk[] { return [...this.chunks]; }
@@ -1814,8 +1821,7 @@ describe('compression lane: failures are evidence only by the company they keep'
     assert.equal(fx.strategy.mergeCandidates(unmerged, 4), null, 'the run waits for the retry, as the newest run does');
     l1Runs.clear();
     // One level up: a queued merge with a run will fill the hole with its parent.
-    const level2 = [summary('L2-a', 2, 0, 1), summary('L2-b', 2, 2, 3), summary('L2-c', 2, 8, 8), summary('L2-d', 2, 9, 9)];
-    for (const entry of level2) fx.strategy.seed(entry);
+    const level2 = unmerged.map((leaf, i) => fx.strategy.seedL2Over(`L2-${'abcd'[i]}`, leaf));
     fx.strategy.seed(summary('L1-x', 1, 4, 5));
     fx.strategy.seed(summary('L1-y', 1, 6, 7));
     assert.deepEqual(fx.strategy.mergeCandidates(level2, 4)?.map((s) => s.id), ['L2-a', 'L2-b']);
@@ -1935,14 +1941,10 @@ describe('compression lane: failures are evidence only by the company they keep'
       sourceIds: ids.slice(first, last + 1), sourceRange: { first: ids[first]!, last: ids[last]! }, created: 1,
     });
     // L2s with a hole over messages 4-7, which a failing merge of two L1s will fill with its parent.
-    const level2 = [summary('L2-a', 2, 0, 1), summary('L2-b', 2, 2, 3), summary('L2-c', 2, 8, 8), summary('L2-d', 2, 9, 9)];
-    for (const entry of level2) fx.strategy.seed(entry);
+    const level2 = [[0, 1], [2, 3], [8, 8], [9, 9]].map(([first, last], i) =>
+      fx.strategy.seedL2Over(`L2-${'abcd'[i]}`, summary('child', 1, first, last)));
     fx.strategy.seed(summary('L1-x', 1, 4, 5));
     fx.strategy.seed(summary('L1-y', 1, 6, 7));
-    // Messages 8 and 9 joined no chunk, so the merge positions know them only through the merged L1s
-    // under the L2s after the hole.
-    fx.strategy.seed({ ...summary('L1-p', 1, 8, 8), mergedInto: 'L2-c' });
-    fx.strategy.seed({ ...summary('L1-q', 1, 9, 9), mergedInto: 'L2-d' });
     assert.deepEqual(fx.strategy.mergeCandidates(level2, 4)?.map((s) => s.id), ['L2-a', 'L2-b'],
       'premise: with nothing to fill the hole, the interior L2 run merges at two');
     const run = { key: 'zz-request', domain: 'zz', failures: 1, atLanded: 0 };

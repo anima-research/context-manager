@@ -1341,6 +1341,10 @@ class PressureStrategy extends AutobiographicalStrategy {
     this.enqueueMerge({ level, sourceIds });
   }
 
+  offerExact(level: number, sourceIds: string[], first: string, last: string): void {
+    this.handleProducedOps([{ level, sourceIds, range: { firstChunkId: first, lastChunkId: last } }]);
+  }
+
   pickAtThreshold(threshold: number): void {
     this.config.mergeThreshold = threshold;
     this.checkMergeThreshold();
@@ -2265,6 +2269,38 @@ const visibleRows = (manager: ContextManager) =>
 const rejectedMerge = { ...acceptedMerge, stopReason: 'max_tokens' };
 const refusalMerge = { ...acceptedMerge, stopReason: 'refusal' };
 
+test('tick sends the fallback rung advanced by a sibling', async t => {
+  const sent: NormalizedRequest[] = [];
+  const fx = await pressureRaceFixture(t, { fallback: true, attemptLimit: 1 }, async request => {
+    sent.push(structuredClone(request));
+    return acceptedMerge;
+  });
+  await fx.queue();
+  const store = fx.manager.getStore();
+  const view = store.view(store.currentBranch().name);
+  const other = fx.makeStrategy();
+  const primary: NormalizedRequest[] = [];
+  const sibling = await ContextManager.open({
+    store: view, strategy: other,
+    membrane: { complete: async (request: NormalizedRequest) => {
+      primary.push(structuredClone(request));
+      return refusalMerge;
+    } } as never,
+  });
+  t.after(() => { sibling.close(); view.close(); });
+  await sibling.tick();
+  assert.equal(primary.length, 1);
+  assert.equal(primary[0]!.config.model, 'mock');
+  assert.deepEqual(fx.selected.liveQueue(), exactPair, 'A still has the first-attempt entry');
+  assert.equal(other.liveQueue()[0]?.fallbackModel, true, 'B advanced the durable rung');
+
+  await fx.manager.tick();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], { ...primary[0], config: { ...primary[0]!.config, model: 'mock-fallback' } });
+  assert.ok(fx.selected.getSummary('L1-a')?.mergedInto);
+  assert.deepEqual(fx.selected.persistedQueue(), []);
+});
+
 function providerRecord(level: number, sourceIds: string[]) {
   return { key: createHash('sha256').update(JSON.stringify(sourceIds)).digest('hex'),
     level, sourceIds, lastOutcome: 'incomplete', attempts: 1, quarantinedAt: 1 };
@@ -2415,23 +2451,25 @@ test('discarding a refused head preserves the rotation of surviving merges', asy
   assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, later]);
 });
 
-test('threshold production advances past a known topology refusal in the same run', async t => {
+test('threshold production skips a live-leaf gap and merges the legal group in the same run', async t => {
   const fx = await nestedDeletionFixture(t);
   fx.selected.writeFixtureQueue([]);
-  const ids = ['bad', 'second', 'third', 'fourth'];
-  const rows = ids.map(id => fx.manager.addMessage('user', [{ type: 'text', text: id }]));
-  for (const [i, id] of ids.entries()) fx.selected.seedL1(id, rows[i]!);
-  fx.selected.editFixtureSummary('bad', { sourceIds: [rows[0]!, rows[0]!] });
+  const [a, , c, d, e, f] = ['a', 'gap', 'c', 'd', 'e', 'f'].map(text =>
+    fx.manager.addMessage('user', [{ type: 'text', text }]));
+  fx.selected.seedL1('bad', [a!, c!]);
+  fx.selected.seedL1('second', d!);
+  fx.selected.seedL1('third', e!);
+  fx.selected.seedL1('fourth', f!);
   // Refresh the run geometry without arranging or authorizing the group by hand.
   fx.selected.auditStoreTopology(visibleRows(fx.manager));
   fx.selected.pickAtThreshold(2);
-  assert.deepEqual(fx.selected.queued().find(q => q.level === 2)?.sourceIds, ['bad', 'second']);
-  await fx.manager.tick();
-  assert.equal(fx.calls(), 0);
   assert.deepEqual(fx.selected.queued().find(q => q.level === 2)?.sourceIds, ['third', 'fourth']);
+  fx.selected.offerExact(2, ['bad', 'second'], a!, d!);
+  assert.deepEqual(fx.selected.persistedQueue(), [{ level: 2, sourceIds: ['third', 'fourth'] }]);
   await fx.manager.tick();
   assert.equal(fx.calls(), 1);
   assert.ok(fx.selected.getSummary('third')?.mergedInto);
+  assert.deepEqual(fx.selected.getMergeQuarantineStatus().records, []);
 });
 
 for (const mode of ['legacy', 'presented'] as const) {
