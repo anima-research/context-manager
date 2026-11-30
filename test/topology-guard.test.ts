@@ -23,6 +23,7 @@ class Probe extends AutobiographicalStrategy {
   }
   setSummaries(summaries: SummaryEntry[]): void {
     (this as unknown as { summaries: SummaryEntry[] }).summaries = summaries;
+    this.store?.setStateJson(this.summariesStateId, summaries);
   }
   allSummaries(): SummaryEntry[] {
     return (this as unknown as { summaries: SummaryEntry[] }).summaries;

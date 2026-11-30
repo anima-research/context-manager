@@ -72,8 +72,10 @@ class Probe extends AutobiographicalStrategy {
     super({ adaptiveResolution: true, hierarchical: true, speculativeProduction: true, autoTickOnNewMessage: false, ...config } as never);
     (this as unknown as { requireBranchMutation: () => void }).requireBranchMutation = () => {};
     (this as unknown as { requireLoadedBranch: () => void }).requireLoadedBranch = () => {};
+    const state = new Map<string, unknown>();
     (this as unknown as { store: unknown }).store = {
-      getStateJson: () => null, setStateJson: () => {}, appendToStateJson: () => {}, editStateItem: () => {}, currentBranch: () => ({ name: 'main' }),
+      getStateJson: (id: string) => state.get(id) ?? null,
+      setStateJson: (id: string, value: unknown) => state.set(id, structuredClone(value)), appendToStateJson: () => {}, editStateItem: () => {}, currentBranch: () => ({ name: 'main' }),
     };
   }
   /** One compressed chunk over every message, or the chunks given. */
@@ -106,8 +108,9 @@ class Probe extends AutobiographicalStrategy {
       () => new Map([['k-hole', { record: { chunkSourceHash: hash } }]]);
   }
   holdGroup(sourceIds: string[], level: number): void {
-    (this as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine
-      .set('qq', { key: 'qq', level, sourceIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1 });
+    const fixture = this as unknown as { mergeQuarantine: Map<string, unknown>; persistMergeQuarantine(): void };
+    fixture.mergeQuarantine.set('qq', { key: 'qq', level, sourceIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1 });
+    fixture.persistMergeQuarantine();
   }
 }
 

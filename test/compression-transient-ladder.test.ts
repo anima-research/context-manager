@@ -1846,9 +1846,11 @@ describe('compression lane: failures are evidence only by the company they keep'
       }));
       for (const entry of unmerged) fx.strategy.seed(entry);
       // A merge of the held pair, refused at the provider until its attempts ran out.
-      (fx.strategy as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set('held-pair', {
+      const ledger = fx.strategy as unknown as { mergeQuarantine: Map<string, unknown>; persistMergeQuarantine(): void };
+      ledger.mergeQuarantine.set('held-pair', {
         key: 'held-pair', level: 2, sourceIds: holdIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1,
       });
+      ledger.persistMergeQuarantine();
       const retry = () => {
         const run = { key: 'zz-request', domain: 'zz', failures: 1, atLanded: 0 };
         (fx.strategy as unknown as { compressionFailureRuns: Map<string, { run: typeof run; chunkKey: string }> }).compressionFailureRuns

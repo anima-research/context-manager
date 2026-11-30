@@ -2516,8 +2516,10 @@ export interface AutobiographicalConfig {
    * A kv-unified config that explicitly opts into gap handling
    * (`preserveGapBearingSummaries` or `treeifyNonContiguousSummaries`)
    * defaults to `'report'`: those stores are known to carry gaps.
-   * Independent of this policy, a merge that WOULD mint a crossed node is
-   * never executed: it is refused into the merge quarantine.
+   * Independent of this policy, topology is checked before dispatch and
+   * again before landing. Invalid groups enter merge quarantine. If the
+   * topology changes during a call, the provider may already have run, but
+   * the crossed parent is not written.
    */
   topologyPolicy?: 'reject' | 'report';
   /**

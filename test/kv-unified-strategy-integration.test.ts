@@ -1,10 +1,10 @@
 import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy, OverBudgetError, PassthroughStrategy } from '../src/index.js';
 import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
-import type { SummaryEntry } from '../src/types/strategy.js';
+import type { StrategyContext, SummaryEntry } from '../src/types/strategy.js';
 import type { ContextEntry, StoredMessage } from '../src/types/index.js';
 import type { KvUnifiedReceiptChain } from '../src/adaptive/kv-unified-receipts.js';
 import { ParetoKvUnifiedPolicySolver, type ParetoSolveOptions } from '../src/adaptive/kv-unified-pareto.js';
@@ -1091,9 +1091,9 @@ test('a quarantined merge is blocked for latent demand by its source-set key', a
   manager.addMessage('user', [{ type: 'text', text: 'hello' }]);
   const sourceIds = ['L1-a', 'L1-b'];
   const key = createHash('sha256').update(JSON.stringify(sourceIds), 'utf8').digest('hex');
-  (selected as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set(key, {
-    key, level: 2, sourceIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1,
-  });
+  manager.getStore().setStateJson('default/autobio:merge-quarantine', [
+    { key, level: 2, sourceIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1 },
+  ]);
   await manager.compile({ maxTokens: 10_000, reserveForResponse: 0 });
   const solver = (selected as unknown as {
     _lastKvUnified: { options: { latentDemand?: { blocked?: (sourceIds: readonly string[]) => boolean } } };
@@ -1337,6 +1337,29 @@ class PressureStrategy extends AutobiographicalStrategy {
     this.enqueueMerge({ level: 3, sourceIds: [left, right] });
   }
 
+  offer(level: number, ...sourceIds: string[]): void {
+    this.enqueueMerge({ level, sourceIds });
+  }
+
+  pickAtThreshold(threshold: number): void {
+    this.config.mergeThreshold = threshold;
+    this.checkMergeThreshold();
+  }
+
+  sweepFixtureQuarantine(): void {
+    this.sweepPaidOffMergeQuarantine();
+  }
+
+  heldFixtureSources(): Set<string> {
+    return this.mergeHeldSourceIds();
+  }
+
+  prepareHook?: () => void;
+  protected override prepareCompressionRequest(request: NormalizedRequest) {
+    this.prepareHook?.();
+    return super.prepareCompressionRequest(request);
+  }
+
   queued() {
     return this.mergeQueue.map(({ level, sourceIds }) => ({ level, sourceIds: [...sourceIds] }));
   }
@@ -1489,7 +1512,7 @@ const acceptedMerge = {
 
 async function pressureRaceFixture(
   t: TestContext,
-  options: { gap?: boolean | 'inside'; retiredInterior?: boolean; carrier?: boolean; attemptLimit?: number; secondWall?: boolean },
+  options: { gap?: boolean | 'inside'; retiredInterior?: boolean; carrier?: boolean; attemptLimit?: number; secondWall?: boolean; fallback?: boolean },
   complete: (request: NormalizedRequest) => Promise<unknown>,
 ) {
   const dir = mkdtempSync('./test-kv-pressure-');
@@ -1499,6 +1522,7 @@ async function pressureRaceFixture(
     hierarchical: true, speculativeProduction: false, autoTickOnNewMessage: false,
     headWindowTokens: 0, recentWindowTokens: 35, mergeThreshold: 6, summaryTargetTokens: 20,
     compressionModel: 'mock', overBudgetGraceRatio: 0.1, mergeAttemptLimit: options.attemptLimit,
+    compressionFallbackModel: options.fallback ? 'mock-fallback' : undefined,
   });
   const open = (strategy: PressureStrategy) => ContextManager.open({
     path, strategy, membrane: { complete } as never,
@@ -1674,7 +1698,7 @@ test('pressure does not reoffer a pair under provider-failure quarantine', async
 });
 
 test('resolved topology reoffer preserves unrelated durable quarantine and queue entries', async (t) => {
-  const fx = await pressureRaceFixture(t, { gap: true }, async () => acceptedMerge);
+  const fx = await pressureRaceFixture(t, { gap: true, secondWall: true }, async () => acceptedMerge);
   await fx.queue();
   fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
   await fx.manager.tick();
@@ -1683,13 +1707,13 @@ test('resolved topology reoffer preserves unrelated durable quarantine and queue
   assert.equal(topology?.lastOutcome, 'topology_violation');
 
   // Model a sibling's intervening slot changes, not in A's mirrors.
-  const sourceIds = ['L2-wall', 'L2-other'];
+  const sourceIds = ['L2-wall', 'L2-wall2'];
   const unrelatedRecord = {
     level: 3, sourceIds, attempts: 1, lastOutcome: 'incomplete', lastStopReason: 'max_tokens',
     quarantinedAt: 1,
     key: createHash('sha256').update(JSON.stringify(sourceIds)).digest('hex'),
   };
-  const unrelatedQueue = { level: 2, sourceIds: ['L1-other-a', 'L1-other-b'], attempts: 1 };
+  const unrelatedQueue = { level: 2, sourceIds: ['L1-wall-a', 'L1-wall-b'], attempts: 1 };
   fx.selected.writeFixtureQuarantine([topology, unrelatedRecord]);
   fx.selected.writeFixtureQueue([unrelatedQueue]);
   await fx.manager.compile(fx.grace);
@@ -1737,8 +1761,9 @@ test('pressure retry after a failed topology reoffer append preserves unrelated 
   await fx.manager.tick();
   assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
   fx.manager.removeMessage(fx.gap!);
+  const record = fx.selected.persistedQuarantine();
 
-  const other = { level: 2, sourceIds: ['L1-other-a', 'L1-other-b'], attempts: 2 };
+  const other = { level: 2, sourceIds: ['L1-wall-a', 'L1-wall-b'], attempts: 2 };
   fx.selected.writeFixtureQueue([other]);
   const store = fx.manager.getStore();
   const set = store.setStateJson.bind(store);
@@ -1749,7 +1774,7 @@ test('pressure retry after a failed topology reoffer append preserves unrelated 
   });
   await assert.rejects(fx.manager.compile(fx.grace), failure);
   write.mock.restore();
-  assert.deepEqual(fx.selected.persistedQuarantine(), [], 'the topology clear landed');
+  assert.deepEqual(fx.selected.persistedQuarantine(), record, 'the refusal survives a failed append');
   assert.deepEqual(fx.selected.persistedQueue(), [other], 'the append did not land');
   const afterFailure = fx.selected.queued();
 
@@ -1761,7 +1786,7 @@ test('pressure retry after a failed topology reoffer append preserves unrelated 
 test('an exact pressure offer does not deduplicate against a stale local queue item', async (t) => {
   const fx = await pressureRaceFixture(t, {}, async () => acceptedMerge);
   await fx.queue();
-  const other = { level: 2, sourceIds: ['L1-other-a', 'L1-other-b'], attempts: 2 };
+  const other = { level: 2, sourceIds: ['L1-wall-a', 'L1-wall-b'], attempts: 2 };
   fx.selected.writeFixtureQueue([other]);
   assert.deepEqual(fx.selected.queued(), exactPair, 'A still mirrors the removed pair');
   assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1, 'pressure still offers the pair');
@@ -1774,7 +1799,7 @@ test('an exact pressure offer does not deduplicate against a stale local queue i
 test('pressure compile cannot clear a sibling provider veto with a stale topology record', async (t) => {
   let calls = 0;
   let siblingCalls = 0;
-  const fx = await pressureRaceFixture(t, { gap: true, attemptLimit: 1 }, async () => {
+  const fx = await pressureRaceFixture(t, { gap: true, attemptLimit: 1, secondWall: true }, async () => {
     calls++;
     return acceptedMerge;
   });
@@ -1805,9 +1830,10 @@ test('pressure compile cannot clear a sibling provider veto with a stale topolog
   assert.equal(records[0]?.lastStopReason, 'max_tokens');
   assert.equal(records[0]?.key, stale[0]?.key);
   assert.deepEqual(fx.selected.persistedQuarantine(), records);
-  assert.deepEqual(fx.selected.getMergeQuarantineStatus().records, stale, 'A still mirrors the old record');
+  assert.deepEqual(fx.selected.getMergeQuarantineStatus().records, records, 'A observes the durable veto');
+  assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 0, 'the veto reaches the picker, not just enqueue');
 
-  const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-other'], attempts: 1 }];
+  const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-wall2'], attempts: 1 }];
   other.writeFixtureQueue(unrelated);
   const before = fx.selected.persistedSummaries();
   await fx.manager.compile(fx.grace);
@@ -1950,7 +1976,7 @@ for (const timing of ['no quarantine', 'before tick', 'before carrier retry', 'b
   test(`pressure merge consults sibling provider quarantine: ${timing}`, async (t) => {
     let calls = 0;
     let siblingCalls = 0;
-    const fx = await pressureRaceFixture(t, { carrier: true, attemptLimit: 1 }, async (request) => {
+    const fx = await pressureRaceFixture(t, { carrier: true, attemptLimit: 1, secondWall: true }, async (request) => {
       if (++calls === 1) {
         assert.ok(request.messages.some((message) => Array.isArray(message.content) &&
           message.content.some((block) => block.type === 'thinking')), 'premise: signed recall');
@@ -1971,7 +1997,7 @@ for (const timing of ['no quarantine', 'before tick', 'before carrier retry', 'b
     });
     t.after(() => { sibling.close(); view.close(); });
     const before = fx.selected.persistedSummaries();
-    const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-other'], attempts: 1 }];
+    const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-wall2'], attempts: 1 }];
     const quarantine = async () => {
       assert.deepEqual(other.persistedQueue(), exactPair);
       await sibling.tick();
@@ -2136,7 +2162,7 @@ for (const shape of ['unchanged', 'deleted first interior endpoint', 'outer firs
     }
     const before = fx.selected.persistedSummaries();
     await fx.manager.tick();
-    const eligible = shape === 'unchanged' || shape === 'deleted first interior endpoint';
+    const eligible = shape === 'unchanged' || shape === 'deleted first interior endpoint' || shape === 'reordered children';
     assert.equal(fx.calls(), eligible ? 1 : 0);
     if (eligible) {
       assert.ok(fx.landed(), 'native L3 lands');
@@ -2232,3 +2258,337 @@ test('nested deletion rejects reordered current interior leaves with outer range
   assert.equal(fx.landed(), undefined);
   assert.deepEqual(fx.selected.persistedSummaries(), before);
 });
+
+const wallPair = { level: 3, sourceIds: ['L2-wall', 'L2-wall2'] as [string, string] };
+const visibleRows = (manager: ContextManager) =>
+  (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext().messageStore.getAll();
+const rejectedMerge = { ...acceptedMerge, stopReason: 'max_tokens' };
+const refusalMerge = { ...acceptedMerge, stopReason: 'refusal' };
+
+function providerRecord(level: number, sourceIds: string[]) {
+  return { key: createHash('sha256').update(JSON.stringify(sourceIds)).digest('hex'),
+    level, sourceIds, lastOutcome: 'incomplete', attempts: 1, quarantinedAt: 1 };
+}
+
+for (const outcome of ['landing', 'rejection'] as const) {
+  test(`enqueue keeps ownership of an in-flight merge through a durable retry update: ${outcome}`, async t => {
+    const fx = await pressureRaceFixture(t, { secondWall: true }, async () => {
+      fx.selected.writeFixtureQueue([{ ...exactPair[0], attempts: 1, hadRefusal: true }]);
+      fx.selected.queueFixtureL3(...wallPair.sourceIds);
+      return outcome === 'landing' ? acceptedMerge : rejectedMerge;
+    });
+    await fx.queue();
+    await fx.manager.tick();
+    assert.deepEqual(fx.selected.persistedQueue(), outcome === 'landing' ? [wallPair] : [{
+      ...exactPair[0], attempts: 2, hadRefusal: true, hadNonRefusal: true,
+      lastOutcome: 'incomplete', lastStopReason: 'max_tokens',
+    }, wallPair]);
+    assert.deepEqual(fx.selected.liveQueue(), fx.selected.persistedQueue());
+    assert.equal(Boolean(fx.selected.getSummary('L1-a')?.mergedInto), outcome === 'landing');
+  });
+}
+
+test('external landing removes its queued entry after retry fields are reconciled', async t => {
+  const fx = await pressureRaceFixture(t, { secondWall: true }, async () => assert.fail('no provider'));
+  await fx.queue();
+  const { item } = await fx.manager.exportMemoryRequest({ level: 2 });
+  // Import's local answer still crosses an await. Interleave a durable
+  // retry change and an offer at the compression response boundary.
+  const importing = fx.manager.importExternalMemory(item, 'operator memory', { by: 'operator' }, { apply: true });
+  fx.selected.writeFixtureQueue([{ ...exactPair[0], attempts: 1 }]);
+  fx.selected.queueFixtureL3(...wallPair.sourceIds);
+  const result = await importing;
+  assert.ok(result.summaryId);
+  assert.deepEqual(fx.selected.persistedQueue(), [wallPair]);
+});
+
+for (const outcome of ['landing', 'rejection', 'fallback', 'removed'] as const) {
+  test(`native queue mutation preserves a sibling's durable tail and retry state: ${outcome}`, async t => {
+    const fx = await pressureRaceFixture(t, { secondWall: true, fallback: true, attemptLimit: outcome === 'fallback' ? 2 : 5 }, async () => {
+      fx.selected.writeFixtureQueue([
+        ...(outcome === 'removed' ? [] : [{ ...exactPair[0], attempts: 1 }]), wallPair,
+      ]);
+      return outcome === 'landing' ? acceptedMerge : outcome === 'fallback' ? refusalMerge : rejectedMerge;
+    });
+    await fx.queue();
+    await fx.manager.tick();
+    const next = outcome === 'fallback'
+      ? { ...exactPair[0], attempts: 2, lastOutcome: 'refusal', lastStopReason: 'refusal', hadRefusal: true, fallbackModel: true }
+      : { ...exactPair[0], attempts: 2, lastOutcome: 'incomplete', lastStopReason: 'max_tokens', hadNonRefusal: true };
+    assert.deepEqual(fx.selected.persistedQueue(), outcome === 'landing' || outcome === 'removed' ? [wallPair] : [next, wallPair]);
+    assert.deepEqual(fx.selected.liveQueue(), fx.selected.persistedQueue());
+  });
+}
+
+test('clearing a quarantine by key preserves sibling additions and deletions', async t => {
+  const fx = await pressureRaceFixture(t, { secondWall: true }, async () => assert.fail('no provider'));
+  const clear = { ...providerRecord(2, exactPair[0]!.sourceIds), lastOutcome: 'topology_violation' };
+  const removed = providerRecord(2, ['older-a', 'older-b']);
+  const sibling = providerRecord(3, wallPair.sourceIds);
+  fx.selected.writeFixtureQuarantine([clear, removed]);
+  fx.selected.getMergeQuarantineStatus();
+  fx.selected.writeFixtureQuarantine([clear, sibling]);
+  fx.selected.clearMergeQuarantine(clear.key);
+  assert.deepEqual(fx.selected.persistedQuarantine(), [sibling]);
+  assert.deepEqual(fx.selected.getMergeQuarantineStatus().records, [sibling]);
+  fx.selected.clearMergeQuarantine(sibling.key);
+  assert.deepEqual(fx.selected.persistedQuarantine(), []);
+  assert.deepEqual(fx.selected.persistedQueue(), [wallPair], 'an unseen provider record is explicitly retried');
+});
+
+test('quarantine sweep preserves a sibling record over summaries not yet loaded', async t => {
+  const fx = await pressureRaceFixture(t, {}, async () => assert.fail('no provider'));
+  const old = providerRecord(2, ['missing-a', 'missing-b']);
+  const sibling = providerRecord(2, ['new-a', 'new-b']);
+  fx.selected.writeFixtureQuarantine([old]);
+  fx.selected.getMergeQuarantineStatus();
+  const saved = fx.selected.persistedSummaries() as SummaryEntry[];
+  const store = fx.manager.getStore();
+  const slot = (fx.selected as unknown as { summariesStateId: string }).summariesStateId;
+  store.setStateJson(slot, [...saved, ...sibling.sourceIds.map(id => ({ ...saved.at(-1), id }))]);
+  fx.selected.writeFixtureQuarantine([old, sibling]);
+  fx.selected.sweepFixtureQuarantine();
+  assert.deepEqual(fx.selected.persistedQuarantine(), [sibling]);
+});
+
+test('quarantine after exhaustion preserves a sibling write since landing authorization', async t => {
+  const fx = await pressureRaceFixture(t, { secondWall: true, attemptLimit: 1 }, async () => rejectedMerge);
+  await fx.queue();
+  const sibling = providerRecord(3, wallPair.sourceIds);
+  const warn = console.warn.bind(console);
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    if (String(args[0]).includes('merge response rejected')) fx.selected.writeFixtureQuarantine([sibling]);
+    warn(...args);
+  });
+  await fx.manager.tick();
+  assert.deepEqual(fx.selected.getMergeQuarantineStatus().records.map(r => r.key), [
+    sibling.key, providerRecord(2, exactPair[0]!.sourceIds).key,
+  ]);
+});
+
+for (const field of ['text', 'provenance', 'local edit', 'missing slot'] as const) {
+  test(`merge cannot land after its durable lineage changes: ${field}`, async t => {
+    const fx = await pressureRaceFixture(t, {}, async () => {
+      if (field === 'text') {
+        fx.selected.editFixtureSummary('L1-a', { content: 'sibling correction' }, true);
+      } else if (field === 'provenance') {
+        fx.selected.editFixtureSummary('L1-a', { provenance: { stopReason: 'end_turn', requestHash: 'new-provenance' } }, true);
+      } else if (field === 'local edit') {
+        fx.manager.editSummaryText('L1-a', 'local correction', { by: 'operator' }, { apply: true });
+      } else {
+        const slot = (fx.selected as unknown as { summariesStateId: string }).summariesStateId;
+        fx.manager.getStore().setStateJson(slot, null);
+      }
+      return acceptedMerge;
+    });
+    await fx.queue();
+    await fx.manager.tick();
+    assert.equal(fx.selected.getSummary('L1-a')?.mergedInto, undefined);
+    if (field === 'missing slot') assert.equal(fx.selected.persistedSummaries(), null);
+    else {
+      const summary = (fx.selected.persistedSummaries() as SummaryEntry[]).find(s => s.id === 'L1-a')!;
+      if (field === 'text') assert.equal(summary.content, 'sibling correction');
+      if (field === 'provenance') assert.equal(summary.provenance?.requestHash, 'new-provenance');
+      if (field === 'local edit') assert.equal(summary.content, 'local correction');
+    }
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+  });
+}
+
+test('discarding a refused head preserves the rotation of surviving merges', async t => {
+  const transient = new Error('rotate fixture');
+  const fx = await pressureRaceFixture(t, { secondWall: true }, async () => { throw transient; });
+  await fx.queue();
+  fx.selected.queueFixtureL3(...wallPair.sourceIds);
+  const add = (text: string) => fx.manager.addMessage('user', [{ type: 'text', text }]);
+  fx.selected.seedWall(add('f'), add('g'), undefined, 'third');
+  fx.selected.seedWall(add('h'), add('i'), undefined, 'fourth');
+  const later = { level: 3, sourceIds: ['L2-third', 'L2-fourth'] };
+  fx.selected.queueFixtureL3('L2-third', 'L2-fourth');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await assert.rejects(fx.manager.tick(), transient);
+  assert.deepEqual(fx.selected.queued(), [wallPair, later, ...exactPair]);
+  fx.selected.writeFixtureQuarantine([providerRecord(3, wallPair.sourceIds)]);
+  t.mock.timers.setTime(Date.now() + AutobiographicalStrategy.COMPRESSION_PAUSE_BASE_MS + 1);
+  await fx.manager.tick();
+  assert.deepEqual(fx.selected.queued(), [later, ...exactPair]);
+  assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, later]);
+});
+
+test('threshold production advances past a known topology refusal in the same run', async t => {
+  const fx = await nestedDeletionFixture(t);
+  fx.selected.writeFixtureQueue([]);
+  const ids = ['bad', 'second', 'third', 'fourth'];
+  const rows = ids.map(id => fx.manager.addMessage('user', [{ type: 'text', text: id }]));
+  for (const [i, id] of ids.entries()) fx.selected.seedL1(id, rows[i]!);
+  fx.selected.editFixtureSummary('bad', { sourceIds: [rows[0]!, rows[0]!] });
+  // Refresh the run geometry without arranging or authorizing the group by hand.
+  fx.selected.auditStoreTopology(visibleRows(fx.manager));
+  fx.selected.pickAtThreshold(2);
+  assert.deepEqual(fx.selected.queued().find(q => q.level === 2)?.sourceIds, ['bad', 'second']);
+  await fx.manager.tick();
+  assert.equal(fx.calls(), 0);
+  assert.deepEqual(fx.selected.queued().find(q => q.level === 2)?.sourceIds, ['third', 'fourth']);
+  await fx.manager.tick();
+  assert.equal(fx.calls(), 1);
+  assert.ok(fx.selected.getSummary('third')?.mergedInto);
+});
+
+for (const mode of ['legacy', 'presented'] as const) {
+  test(`historical interior child order preserves provable ownership in the ${mode} view`, async t => {
+    const fx = await nestedDeletionFixture(t, { extraLeaves: true });
+    const [x, y] = fx.extra as [string, string];
+    fx.selected.editFixtureSummary('L1-left-a', { sourceIds: [fx.a], sourceRange: { first: fx.a, last: fx.a } });
+    fx.selected.seedL1('L1-left-x', x, 'L2-left');
+    fx.selected.seedL1('L1-left-y', [y, fx.b], 'L2-left');
+    const archivedOrder = ['L1-left-a', 'L1-left-y', 'L1-left-x', 'L1-left-b'];
+    fx.selected.editFixtureSummary('L2-left', { sourceIds: archivedOrder });
+    if (mode === 'presented') fx.manager.presentRows([]);
+    await fx.manager.tick();
+    assert.equal(fx.calls(), 1);
+    assert.ok(fx.landed());
+    assert.deepEqual(fx.selected.getSummary('L2-left')?.sourceIds, archivedOrder, 'the archive is not reordered');
+  });
+}
+
+test('the loader repairs a null historical alias without blocking a subsequent merge', async t => {
+  const fx = await nestedDeletionFixture(t);
+  fx.selected.editFixtureSummary('L1-left-a', { parentId: null } as unknown as Partial<SummaryEntry>);
+  const store = fx.manager.getStore();
+  const view = store.view(store.currentBranch().name);
+  const other = new PressureStrategy({ hierarchical: true, mergeThreshold: 6, autoTickOnNewMessage: false, compressionModel: 'mock' });
+  let calls = 0;
+  const sibling = await ContextManager.open({ store: view, strategy: other,
+    viewFilter: message => !message.content.some(block => block.type === 'text' && block.text === 'HIDDEN'),
+    membrane: { complete: async () => { calls++; return acceptedMerge; } } as never });
+  t.after(() => { sibling.close(); view.close(); });
+  assert.equal(other.getSummary('L1-left-a')?.parentId, null);
+  assert.equal(other.getSummary('L1-left-a')?.mergedInto, 'L2-left');
+  await sibling.tick();
+  assert.equal(calls, 1);
+  assert.ok(other.getSummary('L2-left')?.mergedInto);
+});
+
+test('enqueue reconciliation does not import unreadable or missing-source entries', async t => {
+  const fx = await pressureRaceFixture(t, { secondWall: true }, async () => acceptedMerge);
+  fx.selected.writeFixtureQueue([null, { level: 2, sourceIds: 1 }, { level: 2, sourceIds: ['absent'] }, wallPair]);
+  await fx.manager.compile(fx.grace);
+  assert.deepEqual(fx.selected.queued(), [wallPair, ...exactPair]);
+  assert.deepEqual(fx.selected.persistedQueue(), [wallPair, ...exactPair]);
+});
+
+for (const outcome of ['response', 'request error'] as const) {
+  test(`terminal merge rejection is counted despite a late compression hold: ${outcome}`, async t => {
+    let calls = 0;
+    const fx = await pressureRaceFixture(t, { attemptLimit: 1 }, async () => {
+      calls++;
+      fx.manager.holdCompression(fx.first);
+      if (outcome === 'request error') throw carrierRejection(); // this prompt has no carrier fallback
+      return rejectedMerge;
+    });
+    await fx.queue();
+    await fx.manager.tick();
+    assert.equal(calls, 1);
+    assert.deepEqual(fx.selected.persistedQueue(), []);
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.attempts, 1);
+    assert.equal(fx.selected.getSummary('L1-a')?.mergedInto, undefined);
+  });
+}
+
+for (const timing of ['not sent', 'answer discarded', 'retry refused'] as const) {
+  test(`merge receipt distinguishes authorization exits: ${timing}`, async t => {
+    let calls = 0;
+    const fx = await pressureRaceFixture(t, { carrier: true, gap: true }, async () => {
+      calls++;
+      if (timing === 'retry refused') throw carrierRejection();
+      if (timing === 'answer discarded') reveal();
+      return acceptedMerge;
+    });
+    const reveal = () => fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+    const dir = mkdtempSync('./test-kv-merge-receipt-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = `${dir}/calls.jsonl`;
+    const previous = process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+    process.env.CONTEXT_MANAGER_COMPRESSION_LOG = path;
+    t.after(() => {
+      if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
+      else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
+    });
+    await fx.queue();
+    if (timing === 'not sent') fx.selected.prepareHook = reveal;
+    if (timing === 'retry refused') {
+      const error = console.error.bind(console);
+      let atRetry = false;
+      t.mock.method(console, 'error', (...args: unknown[]) => {
+        if (String(args[0]).includes('transport rejected reasoning carriers')) {
+          atRetry = true;
+          reveal(); // after the first rejection recheck, before retry dispatch
+        }
+        error(...args);
+      });
+      await fx.manager.tick();
+      assert.equal(atRetry, true);
+    } else await fx.manager.tick();
+    assert.equal(calls, timing === 'not sent' ? 0 : 1);
+    assert.equal(fx.selected.getSummary('L1-a')?.mergedInto, undefined);
+    const receipt = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      .find(line => line.operation === 'merge_l2' && line.event === undefined);
+    assert.equal(receipt?.metadata.sends, calls);
+    assert.equal(receipt?.metadata.discard_reason, 'topology_violation');
+  });
+}
+
+test('provider quarantine holds only when the normalized group still has valid ownership', async t => {
+  const fx = await nestedDeletionFixture(t);
+  const record = providerRecord(3, ['L2-right', 'L2-left']);
+  fx.selected.writeFixtureQuarantine([record]);
+  fx.selected.auditStoreTopology(visibleRows(fx.manager));
+  // The valid historical record must hold even if its order is reversed.
+  assert.deepEqual([...fx.selected.heldFixtureSources()], record.sourceIds);
+  fx.selected.editFixtureSummary('L1-left-a', { mergedInto: 'L2-right' });
+  assert.deepEqual([...fx.selected.heldFixtureSources()], [], 'an ambiguous subtree cannot veto other groups');
+  assert.deepEqual(fx.selected.persistedQuarantine(), [record], 'provider record remains inspectable');
+});
+
+test('an explicitly empty topology audit never uses chunk order for hidden rows', async t => {
+  const fx = await nestedDeletionFixture(t);
+  fx.selected.editFixtureSummary('L1-left-a', { sourceIds: [fx.a, fx.c], sourceRange: { first: fx.a, last: fx.c } });
+  const listing = [{ id: fx.a }, { id: fx.b }, { id: fx.c }, { id: fx.d }, { id: fx.e }];
+  // Control the chunk order independently of the filtered listing.
+  const internals = fx.selected as unknown as { chunks: Array<{ messages: { id: string }[]; summaryId?: string }> };
+  internals.chunks = [{ messages: listing }];
+  assert.ok(fx.selected.auditStoreTopology(listing).length > 0, 'premise: there is a hole in the full listing');
+  assert.deepEqual(fx.selected.auditStoreTopology([]), []);
+});
+
+for (const forest of ['strict', 'preserve', 'treeify'] as const) {
+  test(`next compile selects the merged parent after interior endpoint deletion: ${forest}`, async t => {
+    const dir = mkdtempSync('./test-kv-deleted-endpoint-');
+    const selected = new PressureStrategy({ hierarchical: true, autoTickOnNewMessage: false,
+      adaptiveResolution: true, speculativeProduction: false, foldingStrategy: 'kv-unified',
+      kvUnified: { ...KV_UNIFIED, preserveGapBearingSummaries: forest === 'preserve',
+        treeifyNonContiguousSummaries: forest === 'treeify' },
+      mergeThreshold: 6, compressionModel: 'mock', headWindowTokens: 0, recentWindowTokens: 35,
+    });
+    const manager = await ContextManager.open({ path: `${dir}/store`, strategy: selected,
+      membrane: { complete: async () => acceptedMerge } as never,
+      viewFilter: message => !message.content.some(block => block.type === 'text' && block.text === 'HIDDEN'),
+    });
+    t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
+    const add = (text: string) => manager.addMessage('user', [{ type: 'text', text: text + ' raw '.repeat(300) }]);
+    const a = add('a'), b = add('b'), c = add('c'), d = add('d'), e = add('e');
+    manager.addMessage('user', [{ type: 'text', text: 'recent turn' }]);
+    selected.seedWall([a, b], c, undefined, 'left');
+    selected.seedWall(d, e, undefined, 'right');
+    for (const id of ['L2-left', 'L2-right']) selected.editFixtureSummary(id, { content: 'memory '.repeat(150), tokens: 150 });
+    selected.queueFixtureL3();
+    manager.editMessage(b, [{ type: 'text', text: 'HIDDEN' }]);
+    await manager.tick();
+    const parent = selected.getSummary('L2-left')?.mergedInto;
+    assert.ok(parent);
+    const plan = manager.previewContext(pressureBudget(75));
+    assert.ok(plan?.fits, JSON.stringify(plan));
+    for (const leaf of [a, c, d, e]) assert.equal(plan.resolutions[leaf], 3);
+    await manager.compile(pressureBudget(75));
+  });
+}
