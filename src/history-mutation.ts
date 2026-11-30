@@ -1002,10 +1002,10 @@ export class HistoryMutationError extends Error {
 
 /**
  * What an apply did: the branch it built and moved the store to, from what,
- * and what it dropped. To undo an apply, switch the store to `sourceBranch`
- * and re-initialize every other manager on it: the apply wrote nothing to
- * the source branch, and what the agents wrote on the target since stays on
- * the target.
+ * and what it dropped. To undo an apply, call `switchBranch(sourceBranch)`
+ * on the manager that applied it, and re-initialize every other manager on
+ * the store: the apply wrote nothing to the source branch, and what the
+ * agents wrote on the target since stays on the target.
  */
 export interface HistoryMutationReceipt {
   sourceBranch: string;

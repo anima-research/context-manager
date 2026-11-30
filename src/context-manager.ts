@@ -2981,13 +2981,6 @@ export class ContextManager {
         { cause },
       );
     }
-    if (unsaved !== undefined) {
-      throw new Error(
-        `Branch selection ${name}${created ? ' (created)' : ''} took effect, and saving it failed: getStore().sync() saves it, ` +
-        `and setStrategy(getStrategy()) initializes this manager on it: ${unsaved.error instanceof Error ? unsaved.error.message : String(unsaved.error)}`,
-        { cause: unsaved.error },
-      );
-    }
     if (attempt !== this.initializationAttempt) {
       throw new InitializationSupersededError({ branch: name, created, ...(unsaved !== undefined ? { failed: unsaved } : {}) });
     }
@@ -4876,7 +4869,7 @@ export class ContextManager {
     const out: Array<{ manager: ContextManager; namespace: string; state: HistoryState; strategy: () => ContextStrategy }> = [];
     const namespaces = new Set([this.strategyNamespace]);
     const given: unknown = readers ?? [];
-    if (!Array.isArray(given) || given.some((reader) => !(reader instanceof ContextManager))) {
+    if (!Array.isArray(given) || Array.from(given).some((reader) => !(reader instanceof ContextManager))) {
       throw new Error(`ContextManager.${operation}: readers is ${describeGiven(given)}, not an array of managers, so nothing is written: give an array of ContextManager instances`);
     }
     for (const reader of readers ?? []) {
@@ -4915,7 +4908,7 @@ export class ContextManager {
     operation: 'planHistoryMutation' | 'compileMutationPreview' | 'applyHistoryMutation',
   ): { namespaces: UnlistedNamespace[]; ignore: readonly string[] } {
     const given: unknown = ignore ?? [];
-    const isNamespaces = (value: unknown): value is readonly string[] => Array.isArray(value) && value.every((namespace) => typeof namespace === 'string');
+    const isNamespaces = (value: unknown): value is readonly string[] => Array.isArray(value) && Array.from(value).every((namespace) => typeof namespace === 'string');
     if (!isNamespaces(given)) {
       throw new Error(`ContextManager.${operation}: ignoreNamespaces is ${describeGiven(given)}, not an array of namespaces, so nothing is written: give an array of strings`);
     }
