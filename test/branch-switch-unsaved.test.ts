@@ -61,7 +61,7 @@ const KEEPS_UNSAVED = ((): boolean => {
     store.close();
   }
 })();
-const ON_KEEPING = { skip: KEEPS_UNSAVED ? false : 'this chronicle undoes a selection whose checkpoint fails' };
+const ON_KEEPING = { skip: KEEPS_UNSAVED ? false : 'this chronicle keeps the open store on its branch where a selection\'s checkpoint fails' };
 const ON_UNDOING = { skip: KEEPS_UNSAVED ? 'this chronicle keeps a selection whose checkpoint fails' : false };
 
 describe('a branch selection that the store makes and does not save', () => {
@@ -129,7 +129,7 @@ describe('a branch selection that the store makes and does not save', () => {
     }
   });
 
-  it('takes a switch whose checkpoint fails for a refusal where the store undoes it, and names the branch that a fork created', ON_UNDOING, async () => {
+  it('takes a switch whose checkpoint fails for a refusal where the store keeps the open store on its branch, and names the branch that a fork created', ON_UNDOING, async () => {
     const path = join(dir, `store-${stores++}`);
     const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
     try {
@@ -427,7 +427,7 @@ describe('a branch selection that the store makes and does not save', () => {
         assert.ok(error instanceof Error, `${operation} rejects`);
         if (store.listBranches().some((branch) => branch.name === name)) {
           kept.push(name);
-          assert.match(error.message, new RegExp(`^ContextManager\\.${operation}: branch ${name} was created, and then saving it failed, so the store holds it unsaved: sync\\(\\) saves it`), operation);
+          assert.match(error.message, new RegExp(`^ContextManager\\.${operation}: branch ${name} was created, and then saving it failed, so the store holds it unsaved: once the store can write, sync\\(\\) saves it or the store's deleteBranch\\(\\) removes it`), operation);
           assert.ok(error.cause instanceof Error && !/was created/.test(error.cause.message), `${operation}: the native error is the cause`);
         } else {
           assert.doesNotMatch(error.message, /was created, and then saving it failed/, `${operation}: the store holds no such branch`);
@@ -464,6 +464,50 @@ describe('a branch selection that the store makes and does not save', () => {
       await newer;
       assert.equal(manager.currentBranch().name, 'elsewhere');
       assert.doesNotThrow(() => manager.editMessage(id, [{ type: 'text', text: 'an edit' }]), 'the newer initialization stands');
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('fences a newer initialization that finished before the failed switch moved the store', async () => {
+    const path = join(dir, `store-${stores++}`);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+    try {
+      const id = manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+      const store = manager.getStore();
+      store.createBranch('elsewhere', 'main');
+      const native = store.switchBranch.bind(store);
+      let newer: Promise<void> | undefined;
+      store.switchBranch = (name: string) => {
+        if (name !== 'elsewhere') return native(name);
+        newer = manager.setStrategy(manager.getStrategy());
+        native(name);
+        throw new Error('zz the save failed');
+      };
+      try {
+        await assert.rejects(manager.switchBranch('elsewhere'), (error: unknown) => error instanceof InitializationSupersededError);
+      } finally {
+        store.switchBranch = native;
+      }
+      await newer;
+      assert.equal(store.currentBranch().name, 'elsewhere', 'setup: the store moved after the newer initialization');
+      assert.throws(() => manager.editMessage(id, [{ type: 'text', text: 'an edit' }]), /requires successful strategy initialization/, 'the manager refuses work on the branch that nothing initialized it on');
+      await manager.setStrategy(manager.getStrategy());
+      manager.editMessage(id, [{ type: 'text', text: 'an edit' }]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('gives the store\'s own error where fork() names a branch that exists', async () => {
+    const path = join(dir, `store-${stores++}`);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+    try {
+      manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+      manager.getStore().createBranch('taken', 'main');
+      for (const name of ['taken', 'main']) {
+        await assert.rejects(manager.fork(name), (error: unknown) => error instanceof Error && !/was created/.test(error.message), name);
+      }
     } finally {
       manager.close();
     }
