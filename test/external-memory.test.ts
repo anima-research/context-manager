@@ -576,7 +576,7 @@ describe('external-memory', () => {
     });
   });
 
-  it('keeps an edit of a merge\'s source made while the merge\'s call is out, and lands no merge written from the old text', async () => {
+  it('keeps an edit of a merge\'s source made while the merge\'s call is out, and the merge lands over the edited sources', async () => {
     const path = await residentStore();
     let release!: () => void;
     let entered!: () => void;
@@ -612,7 +612,12 @@ describe('external-memory', () => {
         assert.equal(held().find((s) => s.id === id)?.content, `EDITED ${id}`, `${id} keeps its edit in memory`);
         assert.equal(stored.get(id), `EDITED ${id}`, `${id} keeps its edit in the store`);
       }
-      assert.ok(!held().some((s) => s.content === heldAnswer), 'the merge written from the old text is not written');
+      const landed = held().find((s) => s.content === heldAnswer);
+      assert.ok(landed && landed.level === 2, 'the held merge lands: an L2 is written from the raw rows, which the edit left as they were');
+      for (const id of landed.sourceIds) {
+        assert.equal(held().find((s) => s.id === id)?.mergedInto, landed.id, `${id} as held is merged into ${landed.id}`);
+        assert.equal(held().find((s) => s.id === id)?.content, `EDITED ${id}`, `${id} keeps its edit under the merge`);
+      }
     } finally {
       manager.close();
     }
