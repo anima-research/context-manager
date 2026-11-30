@@ -2372,6 +2372,11 @@ export interface StrandedSummary {
   beside: Array<{ kind: 'compression-quarantine' | 'merge-quarantine' | 'hold'; id: string; side: 'before' | 'after'; level: number }>;
 }
 
+/** The text a merge reads of a source: its content and the response blocks that render in its place. */
+function mergeSourceText(summary: SummaryEntry): string {
+  return canonicalJson([summary.content, summary.responseContent ?? null]);
+}
+
 /**
  * Autobiographical chunking strategy.
  * Compresses old conversation chunks into summaries in the model's own words.
@@ -9948,6 +9953,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private mergeOvertakenDuringCall(
     sources: readonly SummaryEntry[],
+    sourceTexts: ReadonlyMap<string, string>,
     targetLevel: number,
     leafOrdinals: ReadonlyMap<MessageId, number> | undefined,
     ctx: StrategyContext,
@@ -9972,6 +9978,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           `(${droppedSince.map((source) => source.id).join(', ')}); ${outcome}`,
       );
       if (tookUpStore) this.rebuildChunks(ctx.messageStore);
+      return true;
+    }
+    const editedSince = sources.filter((source) => {
+      const now = this.summaryById(source.id);
+      return now != null && mergeSourceText(now) !== sourceTexts.get(source.id);
+    });
+    if (editedSince.length > 0) {
+      this.diag.warn(
+        `executeMerge: ${editedSince.length}/${sources.length} source(s) edited while the L${targetLevel} ` +
+          `merge's call was out (${editedSince.map((source) => source.id).join(', ')}), so the merge was ` +
+          `written from text they no longer hold; ${outcome}`,
+      );
       return true;
     }
     const leafRowsSince = this.leafRowsOf(sources);
@@ -14919,6 +14937,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.diag.warn('executeMerge: some source summaries not found, skipping');
       return false;
     }
+    // What the merge is written from, so that an edit of a source while the
+    // call is out overtakes it (mergeOvertakenDuringCall).
+    const sourceTexts = new Map(sources.map((source) => [source.id, mergeSourceText(source)]));
 
     // A queued merge may become stale after another worker/earlier queue item
     // parents only SOME of its sources. Reparenting the whole list in that
@@ -15549,7 +15570,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       !isCompressionWithdrawn(error) && !this.isCompressionBranchCurrent(sourceBranch);
     const rejectedObsolete = (error: unknown): boolean =>
       compressionFailureKind(error) === 'rejection' &&
-      this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, 'its rejection is not counted, and nothing is written');
+      this.mergeOvertakenDuringCall(sources, sourceTexts, targetLevel, leafOrdinals, ctx, 'its rejection is not counted, and nothing is written');
     // Preparing the request can run a subclass's prepareCompressionRequest(),
     // so the currency is checked again just before the call, as each L1
     // attempt checks it: a generation ended there makes no call.
@@ -15620,7 +15641,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // window with is dropped, so the checks at entry are made again here,
       // after the call (mergeOvertakenDuringCall). Nothing below awaits
       // before the writes.
-      if (this.mergeOvertakenDuringCall(sources, targetLevel, leafOrdinals, ctx, 'its summary is not written')) return false;
+      if (this.mergeOvertakenDuringCall(sources, sourceTexts, targetLevel, leafOrdinals, ctx, 'its summary is not written')) return false;
 
       // Terminal-disposition gate (2026-08-01): a consolidation may become
       // canonical only after a COMPLETE accepted disposition — `end_turn` +
@@ -15750,7 +15771,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
 
       for (const source of sources) {
-        this.setMergedInto(source, newEntry.id);
+        this.setMergedInto(this.summaryById(source.id) ?? source, newEntry.id);
       }
 
       // Check if this merge triggers a further merge
@@ -16023,19 +16044,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * reported and left alone. The store's history keeps each entry as it was.
    * The summary and its carriers are written in one write of the summaries,
    * so they never part: each holds the old text, or each the new. A write
-   * that throws may still have landed: the error says so, and this strategy
-   * holds the new text where it could read the store back and found it
-   * there. Read the summary before asking for the edit again. Without `apply`
-   * nothing is written. Refused as SummaryTextEditOptions says, and, before
-   * anything is written, where the stored summaries can't be shown to be as
-   * this strategy holds them (another handle wrote them, or reading them
-   * failed).
+   * that throws says whether it landed, as the store reads back: this
+   * strategy then holds what the store holds. Where the read back fails, it
+   * refuses work until it is initialized again. Without `apply` nothing is
+   * written, and the answer is the one that `apply` would give. Refused as
+   * SummaryTextEditOptions says, and, before anything is written, where the
+   * stored summaries or chunk records can't be shown to be as this strategy
+   * holds them (another handle wrote them, or reading them failed).
    */
   editSummaryText(id: string, body: string, by: Omit<ExternalMemoryProvenance, 'at'>, options: SummaryTextEditOptions = {}): SummaryTextEdit {
     this.requireLoadedBranch('editSummaryText');
     const plan = planSummaryEdit(this.summaries, id, body, options);
-    if (!plan) throw new Error(`no summary ${id}`);
-    if (plan.refusals.length > 0) throw new Error(plan.refusals.map((refusal) => describeSummaryEditRefusal(id, refusal)).join('; '));
+    if (!plan) throw new Error(`the edit of summary ${id} is refused, and nothing was written: there is no summary ${id}`);
+    if (plan.refusals.length > 0) {
+      throw new Error(`the edit of summary ${id} is refused, and nothing was written: ${plan.refusals.map((refusal) => describeSummaryEditRefusal(id, refusal)).join('; ')}`);
+    }
     const { entry } = plan;
     const edit: SummaryTextEdit = {
       id,
@@ -16047,10 +16070,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       carriedBy: plan.carriedBy,
       parents: plan.parents,
     };
-    if (!options.apply) return edit;
     if (this.store && this.storeWrittenElsewhere(true)) {
-      throw new Error('the stored summaries can\'t be shown to be as this strategy holds them: another handle changed them since this strategy read them, or reading them failed; nothing was written: open the store again');
+      throw new Error(`the edit of summary ${id} is refused, and nothing was written: the stored summaries or chunk records can't be shown to be as this strategy holds them, since another handle changed them after this strategy read them, or reading them failed: initialize the manager again (setStrategy(getStrategy())), or open the store again`);
     }
+    if (!options.apply) return edit;
     const external = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
     const rewritten = new Set([id, ...plan.carriedBy.map((carrier) => carrier.id)]);
     const summaries = this.summaries.map((summary) => {
@@ -16064,19 +16087,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         try {
           this.writeHeldState(this.summariesStateId, () => store.setStateJson(this.summariesStateId, summaries));
         } catch (error) {
-          let landed = false;
+          let landed: boolean | undefined;
           try {
-            landed = canonicalJson(store.getStateJson(this.summariesStateId) ?? null) === storedCanonicalJson(summaries);
+            const now = canonicalJson(store.getStateJson(this.summariesStateId) ?? null);
+            landed = now === storedCanonicalJson(summaries) ? true : now === storedCanonicalJson(this.summaries) ? false : undefined;
           } catch {
-            landed = false;
+            landed = undefined;
           }
-          if (landed) this.summaries = summaries;
-          throw new Error(
-            `the write of summary ${id}'s edit threw, and it ${landed
-              ? 'landed: the strategy holds the new text'
-              : 'may have landed, while the strategy still holds the old text: initialize the manager again (setStrategy(getStrategy())) to read what the store holds, before asking for the edit again'} (${error instanceof Error ? error.message : String(error)})`,
-            { cause: error },
-          );
+          if (landed === true) this.summaries = summaries;
+          // Memory may be unlike the store: refuse work until it is read again.
+          if (landed === undefined) this.loadedBranchIdentity = null;
+          const outcome = landed === true
+            ? 'landed: the strategy holds the new text'
+            : landed === false
+              ? "didn't land: the store and the strategy hold the old text, and the edit can be asked for again"
+              : 'may have landed: the store reads back as neither the old summaries nor the new, or reading it failed, so the strategy refuses work until it is initialized again (setStrategy(getStrategy())), or the store is opened again';
+          throw new Error(`the write of summary ${id}'s edit threw, and it ${outcome} (${error instanceof Error ? error.message : String(error)})`, { cause: error });
         }
       }
       this.summaries = summaries;

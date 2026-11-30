@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { carriesItsSource } from './strategies/merge-runs.js';
 import type { MessageId } from './types/message.js';
+import { carriesItsSource } from './strategies/merge-runs.js';
 import { getSummaryParentId, type SummaryEntry, type SummaryTextEdit, type SummaryTextEditOptions } from './types/strategy.js';
 
 /** sha256 (hex) of a text as UTF-8: how a summary's text is named in an edit's compare-and-swap. */
@@ -48,7 +48,7 @@ export function planSummaryEdit(
     if (memory !== entry) refusals.push({ code: 'CARRIED_SUMMARY_TARGET', authoritativeSummaryId: memory.id });
   }
   const sha256 = textSha256(entry.content);
-  if (options.expectedPriorSha256 !== undefined && options.expectedPriorSha256 !== sha256) {
+  if (refusals.length === 0 && options.expectedPriorSha256 !== undefined && options.expectedPriorSha256 !== sha256) {
     refusals.push({ code: 'CAS_MISMATCH', expectedSha256: options.expectedPriorSha256, actualSha256: sha256 });
   }
   const responseBlocks = Math.max(...[entry, ...carriedBy.flatMap((carrier) => byId.get(carrier.id) ?? [])].map((s) => s.responseContent?.length ?? 0));
@@ -73,9 +73,9 @@ export function describeSummaryEditRefusal(id: string, refusal: SummaryEditRefus
     case 'CAS_MISMATCH':
       return `summary ${id}'s text has sha256 ${refusal.actualSha256}, not the ${refusal.expectedSha256} given: read it again`;
     case 'RESPONSE_CONTENT_SHADOW':
-      return `summary ${id}, or an entry that carries it, holds ${refusal.responseBlocks} verbatim response block(s), which render in place of the text; dropResponseContent (or the CLI's --drop-response-content) deletes them from the summary and each carrier, with the text they matched`;
+      return `summary ${id}, or an entry that carries it, holds ${refusal.responseBlocks} verbatim response block(s) of the old text; dropResponseContent (or the CLI's --drop-response-content) deletes them from the summary and each carrier`;
     case 'EMPTY_CONTENT':
-      return 'the memory text is empty';
+      return 'the memory text is empty: give a text that isn\'t blank';
     default: {
       const _exhaustive: never = refusal;
       return _exhaustive;
