@@ -615,6 +615,8 @@ export class ContextManager {
   private membrane?: Membrane;
   private initializationAttempt = 0;
   private initializedAttempt: number | null = null;
+  /** The id of the branch the store was on when `initializedAttempt` was marked ready. */
+  private initializedBranchId: string | null = null;
   /** Whether we own the store (created it) vs app owns it (passed in) */
   private ownsStore: boolean;
   /** close() has run: the strategy is detached, and the manager refuses its operations (requireOpen). */
@@ -2705,6 +2707,11 @@ export class ContextManager {
    * record then holds only the shards stored so far, so no cut could hold
    * the whole body.
    *
+   * Where saving the new branch fails and the store keeps it, as chronicle
+   * 0.6 and 0.7 keep a branch whose creation checkpoint fails, the call
+   * rejects with an error that names the branch, with the store's error as
+   * its `cause`. Elsewhere the store's error stands.
+   *
    * Returns the new branch *name*, which is what `switchBranch` and `forkAt`
    * expect. (Chronicle's branch APIs are name-keyed; the numeric `id` field
    * on JsBranch is an internal identifier and isn't accepted by switchBranch.)
@@ -2844,7 +2851,7 @@ export class ContextManager {
       if (before !== false || holds() !== true) throw error;
       throw new Error(
         `ContextManager.${operation}: branch ${name} was created, and then saving it failed, so the store holds it unsaved: ` +
-          `sync() saves it once the store can write, and the store's deleteBranch() removes it: ${error instanceof Error ? error.message : String(error)}`,
+          `once the store can write, sync() saves it or the store's deleteBranch() removes it; a store that lost durability saves nothing until it is opened again, and the store opened again doesn't hold the branch: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       );
     }
@@ -2880,7 +2887,12 @@ export class ContextManager {
       } catch {
         now = undefined;
       }
-      if (this.initializationAttempt !== before) throw new InitializationSupersededError({ branch: name, created, failed: { error } });
+      if (this.initializationAttempt !== before) {
+        // A newer initialization that finished before this call's switch
+        // moved the store is ready on a branch that the store has left.
+        if (this.initializedAttempt === this.initializationAttempt && this.initializedBranchId !== now?.id) this.initializedAttempt = null;
+        throw new InitializationSupersededError({ branch: name, created, failed: { error } });
+      }
       if (now !== undefined && now.id === from) {
         this.initializedAttempt = ready;
         if (!created) throw error;
@@ -2960,7 +2972,10 @@ export class ContextManager {
    * InitializationSupersededError naming the branch it created, so a caller
    * never retries a fork to learn whether it happened. Where the store
    * refuses the switch and stays on its branch, the call rejects and names
-   * the branch that it created, and the loaded branch stays usable.
+   * the branch that it created, and the loaded branch stays usable. Where
+   * saving the new branch fails and the store keeps it (chronicle 0.6 and
+   * 0.7), the call rejects before any switch, with an error that names the
+   * branch and holds the store's error as its `cause`.
    *
    * A fork made while a sharded addMessage of this manager stores its
    * shards (from an onMessage listener of a shard's add) is refused before
@@ -3041,7 +3056,9 @@ export class ContextManager {
    * A derive made while a sharded addMessage of this manager stores its
    * shards (from an onMessage listener of a shard's add) is refused before
    * it makes a branch, as branchAt is: the checkpoint would hold only the
-   * shards stored so far.
+   * shards stored so far. Where saving the new branch fails and the store
+   * keeps it (chronicle 0.6 and 0.7), the call rejects with an error that
+   * names the branch and holds the store's error as its `cause`.
    */
   async derive(options: DeriveContextOptions): Promise<ContextManager> {
     this.refuseCutWhileWritingShards('derive');
@@ -4814,6 +4831,7 @@ export class ContextManager {
       );
     }
     this.initializedAttempt = attempt;
+    this.initializedBranchId = currentBranchId;
     if (this.holdReleaseNotifyPending) this.notifyHoldsReleased();
     // Rows that left first: what the strategy kept of a row that left and
     // was presented again is at its old place, and goes before the row is
