@@ -3291,9 +3291,9 @@ export interface SummaryTextEdit {
  * `editSummaryText`'s options. Without `apply` nothing is written. The edit is
  * refused, dry or not, where the entry carries up a level another summary
  * that the strategy holds (a compile reads that summary's text), where
- * `expectedPriorSha256` isn't its text's, where it renders verbatim response
- * blocks and `dropResponseContent` isn't set, and where the new text is
- * empty.
+ * `expectedPriorSha256` isn't its text's, where it or an entry that carries
+ * it holds verbatim response blocks and `dropResponseContent` isn't set, and
+ * where the new text is empty.
  */
 export interface SummaryTextEditOptions {
   apply?: boolean;
