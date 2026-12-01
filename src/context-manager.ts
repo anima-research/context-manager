@@ -5069,11 +5069,15 @@ export class ContextManager {
    * there or deleted with its deletion not yet saved; a process that stops
    * leaves it, as a preview leaves its scratch branch. The switch moves every manager on
    * the store: once this returns, the host re-initializes each other one
-   * (setStrategy(getStrategy())), as after switchBranch. Where the store
-   * moves to the branch and the switch then doesn't complete (its checkpoint
+   * (setStrategy(getStrategy())), as after switchBranch. Where the store is
+   * seen on the branch and the switch then doesn't complete (its checkpoint
    * fails, the strategy fails to initialize, or another selection supersedes
-   * it), the mutation is applied: the error is APPLIED_INIT_FAILED, it
-   * carries the receipt, and the message says how to recover.
+   * it with the store on the branch), the mutation is applied: the error is
+   * APPLIED_INIT_FAILED, it carries the receipt, and the message says how to
+   * recover. Where the switch fails and the store isn't on the branch after
+   * it, as where a newer selection has already taken it elsewhere, the
+   * mutation isn't applied: the apply deletes the branch, and the error says
+   * so, with the switch's error as its cause.
    *
    * `readers` are planned as planHistoryMutation plans them, and each is
    * reconciled on the branch before `beforeSwitch`, by a manager bound to it
@@ -5186,12 +5190,17 @@ export class ContextManager {
       if (mismatches.length > 0) refuse('READBACK_MISMATCH', `${targetBranch} reads back other than planned: ${mismatches.join('; ')}${unswitched}`);
       if (broken.length > 0) refuse('INVARIANT_BROKEN', `${targetBranch} breaks rules ${plan.sourceBranch} keeps: ${broken.join('; ')}${unswitched}`);
       const built = this.store.listBranches().find((branch) => branch.name === targetBranch);
-      if (this.store.currentBranch().id !== sourceId || this.store.currentSequence() !== fromSequence || built?.id !== created.id) {
+      const again = '; plan again once nothing else writes the history';
+      const on = this.store.currentBranch();
+      if (on.id !== sourceId || this.store.currentSequence() !== fromSequence) {
         refuse('SOURCE_MOVED', `the store moved while the apply built ${targetBranch}: ` + (
-          this.store.currentBranch().id !== sourceId ? `it is on ${this.store.currentBranch().name}, not ${plan.sourceBranch}`
-            : this.store.currentSequence() !== fromSequence ? `${plan.sourceBranch} took records after sequence ${fromSequence}, which the branch doesn't hold`
-              : `${targetBranch} is not the branch the apply built`
-        ) + `: the apply deletes ${targetBranch} and doesn't switch; plan again once nothing else writes the history`);
+          on.id !== sourceId ? `it is on ${on.name}, not ${plan.sourceBranch}` : `${plan.sourceBranch} took records after sequence ${fromSequence}, which the branch doesn't hold`
+        ) + `: the apply deletes ${targetBranch} and doesn't switch${again}`);
+      }
+      if (built?.id !== created.id) {
+        // deleteBuiltBranch deletes only the branch that the apply built.
+        refuse('SOURCE_MOVED', `${targetBranch} was replaced or deleted while the apply built it, so the branch that the apply built is gone: ` +
+          `the apply doesn't switch, and it leaves any branch now named ${targetBranch}${again}`);
       }
       builtHead = view.currentSequence();
       this.store.sync();
@@ -5220,7 +5229,7 @@ export class ContextManager {
     } catch (error) {
       if (!switched) {
         this.deleteBuiltBranch(targetBranch, created.id, plan, error);
-        throw error;
+        throw onBuiltBranch(error, `the apply's switch to branch ${targetBranch}, after which the store isn't on that branch,`, plan);
       }
       let now: string;
       try {

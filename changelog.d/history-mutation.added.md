@@ -78,19 +78,20 @@
   - A failure before that switch, or a process that stops, leaves the store
     where it was, and every manager on it with it. That is the source
     branch, unless something else moved the store meanwhile. A failure in
-    the process also deletes the
-    branch built. Where that deletion fails, the error (`BRANCH_LEFT`) names
-    the branch. It says whether the branch is still there, or deleted with
-    the deletion not saved yet. Where the work on the built branch threw,
-    the error says so, that the branch is deleted, and that the mutation
-    wrote nothing to the source branch. A process that stops leaves the
-    branch, as a
-    preview leaves its scratch branch (`preview-mutation/<uuid>`), and an
-    apply can't build on that name until it is deleted. The switch can fail
-    after the store has moved to the branch, such as where the store can't
-    save the switch, or move the store to the branch and lose it to another
-    selection. The mutation is then applied, and the error
-    (`APPLIED_INIT_FAILED`) carries the receipt.
+    the process also deletes the branch built. Where that deletion fails,
+    the error (`BRANCH_LEFT`) names the branch. It says whether the branch
+    is still there, or deleted with the deletion not saved yet. Where the
+    work on the built branch threw, the error says so, that the branch is
+    deleted, and that the mutation wrote nothing to the source branch. A
+    process that stops leaves the branch, as a preview leaves its scratch
+    branch (`preview-mutation/<uuid>`), and an apply can't build on that
+    name until it is deleted. The switch can fail after the store is seen on
+    the branch, such as where the store can't save the switch, or where
+    another selection supersedes the switch with the store on the branch.
+    The mutation is then applied, and the error (`APPLIED_INIT_FAILED`)
+    carries the receipt. A switch that fails with the store no longer on the
+    branch, as where a newer selection has already taken it elsewhere,
+    applies nothing: the apply deletes the branch, and the error says so.
   - Nothing else should write the history while an apply runs. After it, the
     host re-initializes each other manager on the store, as after
     `switchBranch`.
