@@ -75,7 +75,7 @@ describe('a branch selection that the store makes and does not save', () => {
       const native = store.switchBranch.bind(store);
       store.switchBranch = (name: string) => withBranchFileBlocked(path, () => native(name));
       try {
-        await assert.rejects(manager.switchBranch('elsewhere'), /Branch selection elsewhere took effect, and then the switch failed, so the selection may not be saved: sync\(\) saves it once the store can write/);
+        await assert.rejects(manager.switchBranch('elsewhere'), /Branch selection elsewhere took effect, and then the switch failed, so the selection may not be saved: sync\(\) saves it once the store can write, and setStrategy\(getStrategy\(\)\) initializes this manager on it; on chronicle 0\.6 and 0\.7, a store that lost durability saves nothing until it is opened again, and the store opened again is on the branch that it last saved: /);
       } finally {
         store.switchBranch = native;
       }
@@ -171,7 +171,7 @@ describe('a branch selection that the store makes and does not save', () => {
         return switchBranch(name);
       };
       try {
-        await assert.rejects(manager.switchBranch('asked'), /Branch selection asked failed, and the store is on elsewhere: the manager is uninitialized; setStrategy\(getStrategy\(\)\) initializes it where the store is, and sync\(\) saves the store's selection once the store can write: zz the switch went elsewhere/);
+        await assert.rejects(manager.switchBranch('asked'), /Branch selection asked failed, and the store is on elsewhere: the manager is uninitialized; setStrategy\(getStrategy\(\)\) initializes it where the store is, and sync\(\) saves the store's selection once the store can write; on chronicle 0\.6 and 0\.7, a store that lost durability saves nothing until it is opened again, and the store opened again is on the branch that it last saved: zz the switch went elsewhere/);
       } finally {
         store.switchBranch = switchBranch;
       }
@@ -457,7 +457,7 @@ describe('a branch selection that the store makes and does not save', () => {
         throw new Error('zz the save failed');
       };
       try {
-        await assert.rejects(manager.switchBranch('elsewhere'), (error: unknown) => error instanceof InitializationSupersededError && (error.cause as Error).message === 'zz the save failed');
+        await assert.rejects(manager.switchBranch('elsewhere'), (error: unknown) => error instanceof InitializationSupersededError && (error.cause as Error).message === 'zz the save failed' && !/uninitialized/.test(error.message));
       } finally {
         store.switchBranch = native;
       }
@@ -485,7 +485,12 @@ describe('a branch selection that the store makes and does not save', () => {
         throw new Error('zz the save failed');
       };
       try {
-        await assert.rejects(manager.switchBranch('elsewhere'), (error: unknown) => error instanceof InitializationSupersededError);
+        await assert.rejects(
+          manager.switchBranch('elsewhere'),
+          (error: unknown) =>
+            error instanceof InitializationSupersededError &&
+            /^ContextManager\.switchBranch to branch "elsewhere" threw, and a newer initialization superseded it, but that initialization ran on a branch other than the one that the store reads as on, or the store can't say which branch it is on, so the manager is uninitialized, and setStrategy\(getStrategy\(\)\) initializes it where the store is: zz the save failed$/.test(error.message),
+        );
       } finally {
         store.switchBranch = native;
       }
@@ -575,7 +580,7 @@ describe('a branch selection that the store makes and does not save', () => {
         return currentBranch();
       };
       try {
-        await assert.rejects(manager.switchBranch('elsewhere'), /uncertain: .*; the native switch had failed with the store on elsewhere, so the selection may not be saved, and sync\(\) saves it once the store can write: zz the save failed$/);
+        await assert.rejects(manager.switchBranch('elsewhere'), /uncertain: .*; the native switch had failed with the store on elsewhere, so the selection may not be saved, and sync\(\) saves it once the store can write; on chronicle 0\.6 and 0\.7, a store that lost durability saves nothing until it is opened again, and the store opened again is on the branch that it last saved: zz the save failed$/);
       } finally {
         store.switchBranch = native;
         store.currentBranch = currentBranch;
