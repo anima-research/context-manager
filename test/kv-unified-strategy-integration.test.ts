@@ -1345,6 +1345,10 @@ class PressureStrategy extends AutobiographicalStrategy {
     this.handleProducedOps([{ level, sourceIds, range: { firstChunkId: first, lastChunkId: last } }]);
   }
 
+  offerRange(level: number, first: string, last: string): void {
+    this.handleProducedOps([{ level, range: { firstChunkId: first, lastChunkId: last } }]);
+  }
+
   pickAtThreshold(threshold: number): void {
     this.config.mergeThreshold = threshold;
     this.checkMergeThreshold();
@@ -1514,19 +1518,119 @@ const acceptedMerge = {
   usage: { inputTokens: 100, outputTokens: 8 },
 };
 
+async function pressureRunFixture(t: TestContext, options: { gap?: boolean; pressureMergeMaxCandidates?: number } = {}) {
+  const dir = mkdtempSync('./test-kv-pressure-');
+  const kvUnified = {
+    ...KV_UNIFIED,
+    preserveGapBearingSummaries: options.gap ?? false,
+    pressureMergeMaxCandidates: options.pressureMergeMaxCandidates,
+  };
+  const selected = new PressureStrategy({
+    adaptiveResolution: true, foldingStrategy: 'kv-unified', kvUnified,
+    hierarchical: true, speculativeProduction: false, autoTickOnNewMessage: false,
+    headWindowTokens: 0, recentWindowTokens: 35, mergeThreshold: 3, summaryTargetTokens: 20,
+    compressionModel: 'mock', overBudgetGraceRatio: 0.1,
+  });
+  const manager = await ContextManager.open({
+    path: `${dir}/store`, strategy: selected, membrane: { complete: async () => acceptedMerge } as never,
+  });
+  t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
+  const add = (name: string) => manager.addMessage('user', [{ type: 'text', text: name + ' raw '.repeat(500) }]);
+  const rows: string[] = [];
+  for (let i = 0; i < 9; i++) {
+    const row = add(`row ${i}`);
+    rows.push(row);
+    if (i === 2 && options.gap) {
+      add('unowned gap');
+      selected.seedL1('L1-2', [row, add('second leaf')]);
+    } else {
+      selected.seedL1(`L1-${i}`, row);
+    }
+  }
+  manager.addMessage('user', [{ type: 'text', text: 'current turn' }]);
+  assert.deepEqual(selected.queued(), []);
+  const graceBudget = () => {
+    const probe = manager.previewContext(pressureBudget(100));
+    assert.ok(probe?.exhausted && !probe.fits, JSON.stringify(probe));
+    return pressureBudget(Math.ceil(probe.finalTokens / 1.05));
+  };
+  return { manager, selected, rows, graceBudget };
+}
+
+for (const path of ['threshold', 'pressure', 'range'] as const) {
+  test(`${path} regroups healthy neighbours of a source with unprovable live leaves`, async t => {
+    const fx = await pressureRunFixture(t, { gap: true });
+    const warn = t.mock.method(console, 'warn');
+    const left = ['L1-0', 'L1-1'];
+    const right = [['L1-3', 'L1-4', 'L1-5'], ['L1-6', 'L1-7', 'L1-8']];
+    if (path === 'pressure') {
+      await fx.manager.compile(fx.graceBudget());
+      const offered = fx.selected.queued().map(q => q.sourceIds);
+      assert.deepEqual(offered.sort(), [left, ...right]);
+    } else {
+      // Refresh listing geometry, not the queue.
+      fx.selected.auditStoreTopology(visibleRows(fx.manager));
+      if (path === 'threshold') fx.selected.pickAtThreshold(3);
+      else fx.selected.offerRange(2, fx.rows[0]!, fx.rows[1]!);
+      assert.deepEqual(fx.selected.queued().map(q => q.sourceIds), [left]);
+    }
+    assert.equal(warn.mock.calls.filter(({ arguments: args }) =>
+      String(args[0]).includes('L1-2: lineage_unverifiable')).length, 1, 'excluded root is named once');
+
+    // Pressure can rank both right-hand groups first, and the lane can
+    // inspect leftover raw work before dispatching its next merge.
+    for (let i = 0; i < 6 && !fx.selected.getSummary('L1-0')?.mergedInto; i++) await fx.manager.tick();
+    const parent = fx.selected.getSummary('L1-0')?.mergedInto;
+    assert.ok(parent, 'healthy neighbours actually consolidate');
+    assert.equal(fx.selected.getSummary('L1-1')?.mergedInto, parent);
+    assert.deepEqual(fx.selected.getSummary(parent)?.sourceIds, left);
+    assert.equal(fx.selected.getSummary('L1-2')?.mergedInto, undefined);
+  });
+}
+
+test('one pressure compile shares the archive across new offers and skips it for queued groups', async t => {
+  const fx = await pressureRunFixture(t);
+  const grace = fx.graceBudget();
+  const store = fx.manager.getStore();
+  const get = t.mock.method(store, 'getStateJson');
+  const archiveReads = () => get.mock.calls.filter(({ arguments: [id] }) => id.endsWith('/autobio:summaries')).length;
+  await fx.manager.compile(grace);
+  assert.equal(fx.selected.queued().length, 3, 'three exact groups actually append');
+  const appendReads = archiveReads();
+  get.mock.resetCalls();
+  await fx.manager.compile(grace);
+  assert.equal(fx.selected.queued().length, 3);
+  assert.deepEqual({ appendReads, reofferReads: archiveReads() }, { appendReads: 1, reofferReads: 0 });
+});
+
+for (const cap of [0, 1]) {
+  test(`kvUnified.pressureMergeMaxCandidates=${cap} caps real pressure offers`, async t => {
+    const fx = await pressureRunFixture(t, { pressureMergeMaxCandidates: cap });
+    const grace = fx.graceBudget();
+    assert.equal(fx.manager.previewContext(grace)?.producedCount, cap);
+    await fx.manager.compile(grace);
+    assert.equal(fx.selected.queued().length, cap);
+  });
+}
+
 async function pressureRaceFixture(
   t: TestContext,
-  options: { gap?: boolean | 'inside'; retiredInterior?: boolean; carrier?: boolean; attemptLimit?: number; secondWall?: boolean; fallback?: boolean },
+  options: {
+    gap?: boolean | 'inside'; retiredInterior?: boolean; carrier?: boolean; attemptLimit?: number; secondWall?: boolean; fallback?: boolean;
+    productionBudgetTokens?: number; pressureMergeMaxCandidates?: number;
+  },
   complete: (request: NormalizedRequest) => Promise<unknown>,
 ) {
   const dir = mkdtempSync('./test-kv-pressure-');
   const path = `${dir}/store`;
+  const kvUnified = { ...KV_UNIFIED, pressureMergeMaxCandidates: options.pressureMergeMaxCandidates };
   const makeStrategy = () => new PressureStrategy({
-    adaptiveResolution: true, foldingStrategy: 'kv-unified', kvUnified: KV_UNIFIED,
+    adaptiveResolution: true, foldingStrategy: 'kv-unified', kvUnified,
     hierarchical: true, speculativeProduction: false, autoTickOnNewMessage: false,
     headWindowTokens: 0, recentWindowTokens: 35, mergeThreshold: 6, summaryTargetTokens: 20,
     compressionModel: 'mock', overBudgetGraceRatio: 0.1, mergeAttemptLimit: options.attemptLimit,
     compressionFallbackModel: options.fallback ? 'mock-fallback' : undefined,
+    productionBudgetTokens: options.productionBudgetTokens,
   });
   const open = (strategy: PressureStrategy) => ContextManager.open({
     path, strategy, membrane: { complete } as never,
@@ -1558,7 +1662,9 @@ async function pressureRaceFixture(
   if (retired) manager.removeMessage(retired);
   const probe = manager.previewContext(pressureBudget(100));
   assert.ok(probe?.exhausted && !probe.fits);
-  assert.equal(probe.producedCount, 1, 'premise: pressure offers the exact pair');
+  if (options.pressureMergeMaxCandidates !== 0) {
+    assert.equal(probe.producedCount, 1, 'premise: pressure offers the exact pair');
+  }
   const grace = pressureBudget(Math.ceil(probe.finalTokens / 1.05));
   const queue = async () => {
     await manager.compile(grace);
@@ -1567,6 +1673,19 @@ async function pressureRaceFixture(
   };
   return { manager, selected, first, last, wall, tail, gap, grace, queue, makeStrategy, open, add };
 }
+
+test('pressure off also disables shadow-demanded merges when the live pick fits', async t => {
+  for (const pressureMergeMaxCandidates of [undefined, 0]) {
+    const fx = await pressureRaceFixture(t, { productionBudgetTokens: 100, pressureMergeMaxCandidates },
+      async () => assert.fail('compile does not dispatch'));
+    const roomy = pressureBudget(10_000);
+    const live = fx.manager.previewContext(roomy);
+    assert.ok(live?.fits && !live.exhausted);
+    assert.equal(live.producedCount, 0, 'the under-threshold pair is not welfare demand');
+    await fx.manager.compile(roomy);
+    assert.deepEqual(fx.selected.persistedQueue() ?? [], pressureMergeMaxCandidates === 0 ? [] : exactPair);
+  }
+});
 
 test('repeated pressure compiles do not undo transient merge rotation before the next landing', async (t) => {
   let calls = 0;
@@ -1666,23 +1785,29 @@ for (const timing of ['before tick', 'during call', 'during call on a sibling ha
   });
 }
 
-test('pressure offers a valid pair again after its topology-only quarantine resolves', async (t) => {
-  let calls = 0;
-  const fx = await pressureRaceFixture(t, { gap: true }, async () => { calls++; return acceptedMerge; });
-  await fx.queue();
-  fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
-  await fx.manager.tick();
-  assert.equal(calls, 0);
-  assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
-  fx.manager.removeMessage(fx.gap!);
-  assert.equal(fx.selected.getMergeQuarantineStatus().count, 1, 'removal did not clear the record');
-  assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1);
-  assert.equal(fx.selected.getMergeQuarantineStatus().count, 1, 'preview does not clear it');
-  await fx.queue();
-  assert.equal(fx.selected.getMergeQuarantineStatus().count, 0);
-  await fx.manager.tick();
-  assert.equal(calls, 1);
-});
+for (const gap of [true, 'inside'] as const) {
+  test(`pressure reoffers a valid pair after authorization quarantine resolves: ${gap === 'inside' ? 'lineage' : 'topology'}`, async t => {
+    let calls = 0;
+    const fx = await pressureRaceFixture(t, { gap }, async () => { calls++; return acceptedMerge; });
+    await fx.queue();
+    fx.manager.editMessage(fx.gap!, [{ type: 'text', text: 'VISIBLE' }]);
+    await fx.manager.tick();
+    assert.equal(calls, 0);
+    const lineage = gap === 'inside';
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome,
+      lineage ? 'lineage_unverifiable' : 'topology_violation');
+    assert.equal(fx.selected.getCompressionDebt().topologyRefusals, lineage ? 0 : 1);
+    assert.equal(fx.selected.getCompressionDebt().state, lineage ? 'degraded' : 'critical');
+    fx.manager.removeMessage(fx.gap!);
+    assert.equal(fx.selected.getMergeQuarantineStatus().count, 1, 'removal did not clear the record');
+    assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1);
+    assert.equal(fx.selected.getMergeQuarantineStatus().count, 1, 'preview does not clear it');
+    await fx.queue();
+    assert.equal(fx.selected.getMergeQuarantineStatus().count, 0);
+    await fx.manager.tick();
+    assert.equal(calls, 1);
+  });
+}
 
 test('pressure does not reoffer a pair under provider-failure quarantine', async (t) => {
   let calls = 0;
@@ -1798,6 +1923,31 @@ test('an exact pressure offer does not deduplicate against a stale local queue i
   await fx.manager.compile(fx.grace);
   assert.deepEqual(fx.selected.persistedQueue(), [other, ...exactPair]);
   assert.deepEqual(fx.selected.queued(), [{ level: other.level, sourceIds: other.sourceIds }, ...exactPair]);
+});
+
+test('pressure cannot reappend or advertise a pair already landed by a sibling', async t => {
+  const fx = await pressureRaceFixture(t, {}, async () => assert.fail('A does not dispatch'));
+  await fx.queue();
+  const view = fx.manager.getStore().view(fx.manager.getStore().currentBranch().name);
+  const other = fx.makeStrategy();
+  const sibling = await ContextManager.open({
+    store: view, strategy: other, membrane: { complete: async () => acceptedMerge } as never,
+  });
+  t.after(() => { sibling.close(); view.close(); });
+  await sibling.tick();
+  assert.ok(other.getSummary('L1-a')?.mergedInto);
+  assert.deepEqual(fx.selected.persistedQueue(), []);
+  assert.deepEqual(fx.selected.queued(), exactPair, 'A mirrors the old queue');
+  assert.equal(fx.selected.getSummary('L1-a')?.mergedInto, undefined, 'A has not adopted B’s lineage');
+  const descent = pressureBudget(Math.floor(fx.grace.maxTokens * 0.9));
+  assert.equal(fx.manager.previewContext(descent)?.producedCount, 1, 'A still offers the pair');
+  await assert.rejects(fx.manager.compile(descent), (error: unknown) => {
+    assert.ok(error instanceof OverBudgetError);
+    assert.deepEqual(error.clearedBy, [], 'an overtaken pair is not pending relief');
+    return true;
+  });
+  assert.deepEqual(fx.selected.persistedQueue(), []);
+  assert.deepEqual(fx.selected.queued(), []);
 });
 
 test('pressure compile cannot clear a sibling provider veto with a stale topology record', async (t) => {
@@ -1951,7 +2101,7 @@ for (const timing of ['hidden throughout', 'before tick', 'during call', 'at car
       assert.equal(fx.manager.previewContext(fx.grace)?.resolutions[fx.first], 2);
     } else {
       assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
-      assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+      assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
     }
   });
 }
@@ -1972,7 +2122,7 @@ for (const tail of ['visible', 'hidden'] as const) {
     assert.equal(calls, 1);
     assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
     assert.deepEqual(fx.selected.persistedQueue(), []);
-    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, tail === 'hidden' ? 'lineage_unverifiable' : 'topology_violation');
   });
 }
 
@@ -2065,7 +2215,7 @@ for (const reveal of [false, true]) {
     assert.deepEqual(selected.persistedQueue(), []);
     if (reveal) {
       assert.deepEqual(selected.persistedSummaries(), before, 'no new L3 or rewritten older edges');
-      assert.equal(selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+      assert.equal(selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
     } else {
       const parent = selected.getSummary('L2-left')?.mergedInto;
       assert.ok(parent);
@@ -2427,7 +2577,7 @@ for (const field of ['text', 'provenance', 'local edit', 'missing slot'] as cons
       if (field === 'provenance') assert.equal(summary.provenance?.requestHash, 'new-provenance');
       if (field === 'local edit') assert.equal(summary.content, 'local correction');
     }
-    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'topology_violation');
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
   });
 }
 
@@ -2463,12 +2613,14 @@ test('threshold production skips a live-leaf gap and merges the legal group in t
   // Refresh the run geometry without arranging or authorizing the group by hand.
   fx.selected.auditStoreTopology(visibleRows(fx.manager));
   fx.selected.pickAtThreshold(2);
-  assert.deepEqual(fx.selected.queued().find(q => q.level === 2)?.sourceIds, ['third', 'fourth']);
+  assert.deepEqual(fx.selected.queued().find(q => q.level === 2)?.sourceIds, ['second', 'third', 'fourth']);
   fx.selected.offerExact(2, ['bad', 'second'], a!, d!);
-  assert.deepEqual(fx.selected.persistedQueue(), [{ level: 2, sourceIds: ['third', 'fourth'] }]);
+  assert.deepEqual(fx.selected.persistedQueue(), [{ level: 2, sourceIds: ['second', 'third', 'fourth'] }]);
   await fx.manager.tick();
   assert.equal(fx.calls(), 1);
-  assert.ok(fx.selected.getSummary('third')?.mergedInto);
+  const parent = fx.selected.getSummary('third')?.mergedInto;
+  assert.ok(parent);
+  assert.equal(fx.selected.getSummary('second')?.mergedInto, parent);
   assert.deepEqual(fx.selected.getMergeQuarantineStatus().records, []);
 });
 

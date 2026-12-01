@@ -398,6 +398,14 @@ export function mergeGroupProblem<S extends RunSummary>(
   return null;
 }
 
+/** A refused group has incompatible outer geometry, or the live/durable
+ * proof of lineage is unavailable or fails. Neither is a provider failure. */
+export type MergeAuthorizationOutcome = 'topology_violation' | 'lineage_unverifiable';
+
+export function isMergeAuthorizationRefusal(outcome: string | undefined): outcome is MergeAuthorizationOutcome {
+  return outcome === 'topology_violation' || outcome === 'lineage_unverifiable';
+}
+
 export function mergeRecordHoldsIn<S extends RunSummary>(
   record: { level: number; sourceIds: readonly string[]; lastOutcome?: string },
   byId: (id: string) => S | undefined,
@@ -405,7 +413,7 @@ export function mergeRecordHoldsIn<S extends RunSummary>(
   position: ReadonlyMap<string, number>,
   problem: (level: number, sources: readonly S[], position: ReadonlyMap<string, number>) => string | null = mergeGroupProblem,
 ): boolean {
-  if (record.lastOutcome === 'topology_violation') return false;
+  if (isMergeAuthorizationRefusal(record.lastOutcome)) return false;
   const sources: S[] = [];
   for (const id of record.sourceIds ?? []) {
     const s = byId(id);

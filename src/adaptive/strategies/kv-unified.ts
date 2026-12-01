@@ -28,6 +28,8 @@ export interface KvUnifiedOptions extends Omit<ParetoSolveOptions, 'maxTokens'> 
     mergeThreshold: number;
     fallbackRecallTokens: number;
     maxCandidates: number;
+    /** Pressure-only what-if cap; 0 disables pressure, absent uses maxCandidates. */
+    pressureMaxCandidates?: number;
     /** How producible merges are priced for feasible-cut welfare.
      * `individual` (absent): one conservative what-if solve per candidate,
      * each gain measured on its own, plus an expected-cost solve to order
@@ -41,7 +43,7 @@ export interface KvUnifiedOptions extends Omit<ParetoSolveOptions, 'maxTokens'> 
      * per-candidate differences at the approximation's noise floor. A
      * certificate can require a re-solve. A recipe defaults to `joint`.
      * Pressure ignores this mode: it compares individual minimum-token cuts
-     * for up to `maxCandidates` shortlisted groups per picker run. The cap
+     * for up to `pressureMaxCandidates ?? maxCandidates` shortlisted groups per picker run. The cap
      * is on evaluations, not candidate discovery or the cost per cut. */
     mode?: 'individual' | 'joint';
     /** Source sets whose merge the host would refuse to build (a merge in
@@ -292,7 +294,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
   ): ProduceRequest[] {
     const config = this.demand.latentDemand;
     if (!config) return [];
-    const cap = Math.floor(config.maxCandidates);
+    const cap = Math.floor(config.pressureMaxCandidates ?? config.maxCandidates);
     if (!Number.isFinite(cap) || cap <= 0) return [];
     const gaps = new Set(forest.gapBearingSummaryIds);
     const candidates = latentHigherLevelCandidates(inputs, forest, config, config.pressureGroups?.())

@@ -1846,13 +1846,18 @@ export interface KvUnifiedConfig {
    * `KvUnifiedOptions.latentDemand.mode`). `joint` (default) evaluates the
    * candidate set in one what-if forest; `individual` evaluates candidates
    * separately. A quarantined merge is not a welfare candidate.
-   * When the minimum cut exceeds the nominal budget, pressure ignores this
-   * setting and evaluates up to 16 individual minimum-token what-ifs per
-   * picker run. This bounds comparisons, not discovery, cut cost or the
-   * number of picker runs. Pressure can reoffer a now-legal topology-only
-   * quarantine, but cannot override provider quarantine or source holds.
+   * Pressure ignores this setting; see `pressureMergeMaxCandidates`.
    */
   latentDemandMode?: 'individual' | 'joint';
+  /**
+   * When no cut fits the nominal budget, evaluate up to this many individual
+   * minimum-token merge what-ifs per picker run (default 16; 0 disables).
+   * Applies to live and production-target picks, not feasible-cut welfare
+   * or threshold production. Bounds comparisons, not discovery or cut cost.
+   * Pressure can reoffer a now-legal authorization refusal, but cannot
+   * override provider quarantine or source holds.
+   */
+  pressureMergeMaxCandidates?: number;
   /**
    * What the thinking a change would drop is worth, in points per token,
    * on a compile for a model that binds thinking

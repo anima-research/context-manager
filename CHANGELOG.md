@@ -3638,9 +3638,8 @@ Releases up to and including 0.6.2 predate this file; for their contents see
   (the second half of #122). Demand-path merges (`enqueueMergeForRange`, #95)
   are split into strictly adjacent runs like the threshold path. `executeMerge`
   refuses any group that is not one level below the target and strictly adjacent
-  in store order. A refusal before dispatch makes no model call; a change
-  during a call can discard its result. The entry moves into the merge quarantine
-  with outcome `topology_violation`, and `getCompressionDebt().topologyRefusals` /
+  in store order: no model call, the entry moves into the merge quarantine with
+  outcome `topology_violation`, and `getCompressionDebt().topologyRefusals` /
   state `critical` say so. A crossed node is never minted.
 
 - `repair-topology --rebuild-since <messageId|ISO date>`: in rebuild mode,

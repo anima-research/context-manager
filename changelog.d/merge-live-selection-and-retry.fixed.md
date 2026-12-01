@@ -1,2 +1,0 @@
-- Skip merge candidates that do not cover contiguous live messages through their source lineage, including when advertising merge relief for budget pressure.
-- Reconcile durable retry state before choosing the next merge request so a sibling's retry update takes effect on the next tick.

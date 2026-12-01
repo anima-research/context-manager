@@ -1121,10 +1121,11 @@ exhaustion status. The picker can offer legal groups that reduce the floor:
 it shortlists by estimated child savings, then evaluates each hypothetical
 parent independently at its conservative cost and ranks positive reductions
 in the whole-cut minimum. This ignores `latentDemandMode`. The live adapter
-caps the extra minimum-cut evaluations at 16 per picker run, not per compile;
-that does not bound group discovery/sorting, forest construction, work per
-cut, or the number of picker runs. A request is not a guarantee of eventual
-fit.
+caps these extra evaluations per picker run with
+`kvUnified.pressureMergeMaxCandidates` (default 16; 0 disables pressure
+demand). This does not bound group discovery/sorting, forest construction,
+work per cut, or the number of picker runs in a compile. A request is not a
+guarantee of eventual fit.
 
 ## 9. Infeasibility certificates
 

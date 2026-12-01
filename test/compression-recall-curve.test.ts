@@ -1524,10 +1524,6 @@ describe('compression refusal recall curves', () => {
   it('tick reaches a queued merge after an already-quarantined raw chunk (#55)', async () => {
     const mock = scriptedMembrane(['refusal', 'end_turn']);
     const fx = await fixture(mock.membrane, { compressionRefusalCurveFallbacks: 0, hierarchical: true });
-    // Recall expansion above intentionally accepts reversed archive children;
-    // queued native merges instead require lineage in actual store order.
-    for (const parent of fx.parents) parent.sourceIds.reverse();
-    fx.strategy.flushSummaries();
     try {
       const ctx = managerContext(fx.manager);
       fx.target.index = 0;
@@ -1578,10 +1574,6 @@ describe('compression refusal recall curves', () => {
   it('a newly refused compression still consumes the tick (#55)', async () => {
     const mock = scriptedMembrane(['refusal']);
     const fx = await fixture(mock.membrane, { compressionRefusalCurveFallbacks: 0, hierarchical: true });
-    // Recall expansion above intentionally accepts reversed archive children;
-    // queued native merges instead require lineage in actual store order.
-    for (const parent of fx.parents) parent.sourceIds.reverse();
-    fx.strategy.flushSummaries();
     try {
       const ctx = managerContext(fx.manager);
       fx.target.index = 0;
@@ -1598,10 +1590,6 @@ describe('compression refusal recall curves', () => {
   it('a tick bounds quarantine scanning even if an await replenishes the queue (#55)', async () => {
     const mock = scriptedMembrane(['refusal', 'end_turn']);
     const fx = await fixture(mock.membrane, { compressionRefusalCurveFallbacks: 0, hierarchical: true });
-    // Recall expansion above intentionally accepts reversed archive children;
-    // queued native merges instead require lineage in actual store order.
-    for (const parent of fx.parents) parent.sourceIds.reverse();
-    fx.strategy.flushSummaries();
     try {
       const ctx = managerContext(fx.manager);
       fx.target.index = 0;
@@ -1626,10 +1614,6 @@ describe('compression refusal recall curves', () => {
   it('a legacy two-argument compression override still consumes at most one item per tick (#55)', async () => {
     const mock = scriptedMembrane(['refusal', 'end_turn']);
     const fx = await fixture(mock.membrane, { compressionRefusalCurveFallbacks: 0, hierarchical: true });
-    // Recall expansion above intentionally accepts reversed archive children;
-    // queued native merges instead require lineage in actual store order.
-    for (const parent of fx.parents) parent.sourceIds.reverse();
-    fx.strategy.flushSummaries();
     try {
       const ctx = managerContext(fx.manager);
       fx.target.index = 0;
@@ -1648,10 +1632,6 @@ describe('compression refusal recall curves', () => {
   it('a branch switch during a quarantine skip stops the old tick before it can merge (#55)', async () => {
     const mock = scriptedMembrane(['refusal', 'end_turn']);
     const fx = await fixture(mock.membrane, { compressionRefusalCurveFallbacks: 0, hierarchical: true });
-    // Recall expansion above intentionally accepts reversed archive children;
-    // queued native merges instead require lineage in actual store order.
-    for (const parent of fx.parents) parent.sourceIds.reverse();
-    fx.strategy.flushSummaries();
     try {
       const ctx = managerContext(fx.manager);
       fx.target.index = 0;
