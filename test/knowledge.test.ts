@@ -933,9 +933,112 @@ describe('KnowledgeStrategy defaults and options', () => {
       },
     };
   }
-  async function settle(manager: ContextManager): Promise<void> {
-    for (let i = 0; i < 200 && !manager.isReady(); i++) await manager.tick();
+  async function settle(manager: ContextManager, afterTick?: () => void): Promise<void> {
+    for (let i = 0; i < 200 && !manager.isReady(); i++) {
+      await manager.tick();
+      afterTick?.();
+    }
     assert.ok(manager.isReady(), 'premise: compression finished');
+  }
+
+  class MergeProbe extends KnowledgeStrategy {
+    seed(entry: SummaryEntry): void { this.pushSummary(entry); }
+    discover(): void { this.checkMergeThreshold(); }
+    setListing(rows: ReadonlyArray<{ id: string }>): void { this.refreshStoreOrder(rows); }
+    seedQueuedMerge(sourceIds: string[]): void { this.enqueueMerge({ level: 2, sourceIds }); }
+    queuedL2s(): string[][] { return this.mergeQueue.filter((m) => m.level === 2).map((m) => m.sourceIds); }
+  }
+
+  const mergeConfig = {
+    headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
+    compressionModel: 'test-model', l1HoldbackChunks: 0, adaptiveResolution: false,
+    maxSynthesisChunkTokens: 1, mergeThreshold: 2,
+  };
+  const addDialogue = (manager: ContextManager, n: number): string[] =>
+    Array.from({ length: n }, (_, i) =>
+      manager.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: 'Dialogue ' + 'word '.repeat(60) }]));
+
+  for (const seed of [0, 2]) {
+    it(`queues and lands Knowledge L2s ${seed ? 'after appending to a reopened store' : 'in a fresh store'}`, async () => {
+      cleanup();
+      const membrane = recordingMembrane() as never;
+      if (seed) {
+        const first = await ContextManager.open({
+          path: TEST_STORE_PATH, strategy: new KnowledgeStrategy(mergeConfig), membrane,
+        });
+        try {
+          addDialogue(first, seed);
+          await first.compile();
+          await settle(first);
+          assert.equal(first.getSummariesInRange({ level: 1 }).length, 1, 'premise: one L1 before reopening');
+        } finally {
+          await first.close();
+        }
+      }
+
+      const strategy = new MergeProbe(mergeConfig);
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane });
+      try {
+        const appended = addDialogue(manager, 8);
+        await manager.compile();
+        const offered = new Set<string>();
+        await settle(manager, () => {
+          for (const ids of strategy.queuedL2s()) offered.add(JSON.stringify(ids));
+        });
+        assert.equal(manager.getSummariesInRange({ level: 1 }).length, 4 + seed / 2);
+        assert.ok(offered.size > 0, 'threshold discovery queued an L2');
+        assert.ok(manager.getSummariesInRange({ level: 2 }).some((s) =>
+          appended.includes(s.lastMessageId) && offered.has(JSON.stringify(s.sourceIds))),
+        'a queued L2 covering an appended L1 landed');
+      } finally {
+        await manager.close();
+      }
+    });
+  }
+
+  for (const stage of ['discovery', 'queued'] as const) {
+    it(`holds a superseded Knowledge L1 out of a merge at ${stage}`, async () => {
+      cleanup();
+      const strategy = new MergeProbe(mergeConfig);
+      const membrane = recordingMembrane();
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane: membrane as never });
+      try {
+        const [first, second] = addDialogue(manager, 2);
+        const leaf = (id: string, row: string, created: number, mergedInto?: string): SummaryEntry => ({
+          id, level: 1, sourceLevel: 0, content: id, tokens: 10, created,
+          sourceIds: [row], sourceRange: { first: row, last: row }, mergedInto,
+        });
+        const old = leaf('old', first!, 1);
+        const current = leaf('current', first!, 2, 'parent');
+        const neighbour = leaf('neighbour', second!, 3);
+        const parent: SummaryEntry = {
+          ...current, id: 'parent', level: 2, sourceLevel: 1, sourceIds: [current.id], mergedInto: undefined,
+        };
+        strategy.seed(old);
+        strategy.seed(neighbour);
+        strategy.setListing(manager.getAllMessages()); // Isolate the generation check from listing freshness.
+        const staleGroup = [old.id, neighbour.id];
+        if (stage === 'queued') {
+          strategy.seedQueuedMerge(staleGroup);
+          assert.deepStrictEqual(strategy.queuedL2s(), [staleGroup], 'premise: the group was queued');
+          // A sibling can append a generation without changing the existing payloads.
+          for (const entry of [current, parent]) {
+            manager.getStore().appendToStateJson('default/autobio:summaries', entry);
+          }
+          await settle(manager);
+          assert.equal(membrane.requests.length, 0, 'the superseded source cannot reach the provider');
+          assert.equal(strategy.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
+        } else {
+          strategy.seed(current);
+          strategy.seed(parent);
+          strategy.discover();
+          assert.deepStrictEqual(strategy.queuedL2s(), [], 'the superseded source is not offered');
+        }
+        assert.equal(strategy.getSummary(old.id)?.mergedInto, undefined);
+      } finally {
+        await manager.close();
+      }
+    });
   }
 
   it('merges adjacent L1s after a size recut removes one chunk link', async () => {

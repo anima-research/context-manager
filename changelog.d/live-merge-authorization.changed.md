@@ -13,3 +13,6 @@
   Merge selection excludes conflicting roots by name and can regroup their
   neighbours; superseded L1s cannot authorize coverage. Standing merge
   refusals trigger archive sweeps on the alarm interval, not on every tick.
+- Knowledge merge discovery reads the current message order. It checks L1
+  generations in the summary archive, so a change in semantic chunk
+  boundaries alone does not disqualify an otherwise valid L1.
