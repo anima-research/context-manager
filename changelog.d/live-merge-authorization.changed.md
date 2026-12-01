@@ -9,3 +9,7 @@
   repair the source data if needed. Use `clearMergeQuarantine` to dismiss
   a reviewed record; clearing it does not bypass authorization. A refusal
   does not alter rendering, stored summaries or their lineage.
+- Unprovable roots also stay out of carries, stray lists and repair projections.
+  Merge selection excludes conflicting roots by name and can regroup their
+  neighbours; superseded L1s cannot authorize coverage. Standing merge
+  refusals trigger archive sweeps on the alarm interval, not on every tick.

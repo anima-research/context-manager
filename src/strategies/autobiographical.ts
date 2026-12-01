@@ -48,9 +48,9 @@ import type {
 import { DEFAULT_AUTOBIOGRAPHICAL_CONFIG } from '../types/index.js';
 import { getSummaryParentId, NoFoldPlanToPreviewError } from '../types/strategy.js';
 import {
-  adjacentRuns, carriesAtLevel, carriesItsSource, frontierEnds, holesBeside, isMergeAuthorizationRefusal, mergeGroupProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf,
+  adjacentRuns, carriesAtLevel, carriesItsSource, frontierEnds, holesBeside, isMergeAuthorizationRefusal, mergeGroupProblem, mergeLeafLineageProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf,
   projectLadder, queuedMergeRuns, runGroups, runsAtLevel, strandedIn,
-  type LadderStep, type LevelRuns, type MergeAuthorizationOutcome, type PendingFill, type RunHole, type StoreRunsInput,
+  type LadderStep, type LevelRuns, type MergeAuthorizationOutcome, type MergeRun, type PendingFill, type RunHole, type StoreRunsInput,
 } from './merge-runs.js';
 import {
   hasSummaryText, isIdList, isReadableRange, loadedChunkRecords, releasedRecordsLine, releaseUnsummarizedRecords,
@@ -316,21 +316,27 @@ class CompressionQuarantineUnreadableError extends Error {
 }
 
 /**
- * Whether a merge group still stands as it was recorded: every source present
- * and unparented. The sweep removes a merge-quarantine record once it
- * doesn't, the debt report counts a topology refusal only while it does, and
- * a record neither holds its sources nor is retried or cleared by a valid
- * merge of its group while it doesn't. A record of no sources stands: it is
- * the refusal of the empty group mergeThreshold 0 queues (#285), and while it
- * stands, enqueueMerge() keeps that group from being queued again.
+ * A merge record stands while every source is still present and unpaid.
+ * A carry preserves the same memory, so a chain consisting only of carries
+ * does not by itself resolve an authorization refusal. Queue admission
+ * (which supplies no outcome) still requires actually unparented sources.
+ * A record of no sources stands: it is the refusal of the empty group that
+ * mergeThreshold 0 queues (#285).
  */
 function mergeRecordStands(
-  record: Pick<MergeQuarantineRecord, 'sourceIds'>,
+  record: Pick<MergeQuarantineRecord, 'sourceIds'> & Partial<Pick<MergeQuarantineRecord, 'lastOutcome'>>,
   summaryById: (id: string) => SummaryEntry | undefined,
 ): boolean {
+  const followCarries = isMergeAuthorizationRefusal(record.lastOutcome);
   return record.sourceIds.every((id) => {
-    const summary = summaryById(id);
-    return summary !== undefined && !getSummaryParentId(summary);
+    let source = summaryById(id);
+    if (!source) return false;
+    for (let parentId = getSummaryParentId(source); parentId; parentId = getSummaryParentId(source)) {
+      const parent = followCarries ? summaryById(parentId) : undefined;
+      if (!parent || parent.carriedFrom !== source.id || !carriesItsSource(parent) || parent.level !== source.level + 1) return false;
+      source = parent;
+    }
+    return true;
   });
 }
 
@@ -8073,6 +8079,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   protected liveL1Ids(): Set<string> {
     const linked = new Set<string>();
+    // A sibling take-up refreshes the records before it refreshes the
+    // chunks built from them. Use the new ownership for that merge check.
+    for (const record of this.chunkRecords) if (record.summaryId) linked.add(record.summaryId);
+    if (linked.size > 0) return linked;
     for (const ch of this.chunks) if (ch.summaryId) linked.add(ch.summaryId);
     if (linked.size > 0) return linked;
     const all = new Set<string>();
@@ -8101,6 +8111,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     checkLeaves = false,
     stored?: ReadonlyMap<string, SummaryEntry | undefined>,
     payloads?: Map<string, string>,
+    offending?: Set<string>,
   ): string | null {
     const problem = mergeGroupProblem(targetLevel, sources, position, (group, at) => this.contiguousSourceRuns(group, at));
     if (problem || !ordered) return problem;
@@ -8109,91 +8120,44 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return 'sources are not in store order';
       }
     }
-    return checkLeaves ? this.mergeLeafProblem(sources, position, stored, payloads) : null;
+    return checkLeaves ? this.mergeLeafProblem(sources, position, stored, payloads, undefined, offending) : null;
   }
 
-  /** Prove each subtree independently, then order its verified child spans.
-   * Legacy child arrays need not be chronological; L1 message arrays and
-   * queued roots still must be. Never sort/deduplicate individual leaves,
-   * rebase historical endpoints, or infer the span of a wholly absent child. */
   private mergeLeafProblem(
     sources: readonly SummaryEntry[],
     position: ReadonlyMap<MessageId, number>,
     stored?: ReadonlyMap<string, SummaryEntry | undefined>,
     payloads?: Map<string, string>,
     childOrder?: Map<string, string[]>,
+    offending?: Set<string>,
+    liveL1: ReadonlySet<string> = this.liveL1Ids(),
   ): string | null {
-    const seen = new Set<string>();
-    const leaves = new Set<string>();
-    const validAliases = (summary: SummaryEntry): boolean =>
-      summary.parentId == null || summary.mergedInto == null || summary.parentId === summary.mergedInto;
-    const payload = ({ parentId: _parent, mergedInto: _alias, ...summary }: SummaryEntry): string =>
-      storedCanonicalJson(summary);
-    const walk = (summary: SummaryEntry): [number, number] | undefined => {
-      if (seen.has(summary.id) || !isIdList(summary.sourceIds) || !summary.sourceRange ||
-          summary.sourceLevel !== summary.level - 1 || !validAliases(summary)) return;
-      seen.add(summary.id);
-      if (stored || payloads) {
+    const payload = ({ parentId: _parent, mergedInto: _alias, ...entry }: SummaryEntry): string =>
+      storedCanonicalJson(entry);
+    return mergeLeafLineageProblem(sources, position, (id) => this.summaryById(id), liveL1, {
+      childOrder,
+      offending,
+      validate: (summary) => {
+        if (summary.sourceLevel === undefined) return false;
+        if (!stored && !payloads) return true;
         const prior = payloads?.get(summary.id);
         const current = payload(summary);
-        if (prior !== undefined && prior !== current) return;
+        if (prior !== undefined && prior !== current) return false;
         const saved = stored?.get(summary.id);
-        if (stored && (!saved || !validAliases(saved) ||
+        if (stored && (!saved || (saved.parentId != null && saved.mergedInto != null && saved.parentId !== saved.mergedInto) ||
             (getSummaryParentId(saved) ?? null) !== (getSummaryParentId(summary) ?? null) ||
-            payload(saved) !== current)) return;
+            payload(saved) !== current)) return false;
         payloads?.set(summary.id, current);
-      }
-      let first: number | undefined;
-      let last: number | undefined;
-      if (summary.sourceLevel === 0) {
-        if (summary.sourceRange.first !== summary.sourceIds[0] ||
-            summary.sourceRange.last !== summary.sourceIds.at(-1)) return;
-        for (const id of summary.sourceIds) {
-          if (leaves.has(id)) return;
-          leaves.add(id);
-          const at = position.get(id);
-          if (at === undefined) continue;
-          if (last !== undefined && at !== last + 1) return;
-          first ??= at;
-          last = at;
-        }
-      } else {
-        const parts: { child: SummaryEntry; first: number; last: number }[] = [];
-        for (const id of summary.sourceIds) {
-          const child = this.summaryById(id);
-          if (!child || child.level !== summary.sourceLevel || getSummaryParentId(child) !== summary.id) return;
-          const span = walk(child);
-          if (!span) return;
-          parts.push({ child, first: span[0], last: span[1] });
-        }
-        parts.sort((a, b) => a.first - b.first);
-        if (parts[0]!.child.sourceRange.first !== summary.sourceRange.first ||
-            parts.at(-1)!.child.sourceRange.last !== summary.sourceRange.last) return;
-        first = parts[0]!.first;
-        for (const part of parts) {
-          if (last !== undefined && part.first !== last + 1) return;
-          last = part.last;
-        }
-        childOrder?.set(summary.id, parts.map(({ child }) => child.id));
-      }
-      const rangeFirst = position.get(summary.sourceRange.first);
-      const rangeLast = position.get(summary.sourceRange.last);
-      if (first === undefined || last === undefined ||
-          (rangeFirst !== undefined && rangeFirst !== first) ||
-          (rangeLast !== undefined && rangeLast !== last)) return;
-      return [first, last];
-    };
-    for (const source of sources) {
-      if (!walk(source)) return `source ${source.id} does not own contiguous live leaves in store order or its lineage changed`;
-    }
-    return null;
+        return true;
+      },
+    });
   }
 
   /** Use the actual listing, not inferred chunk positions. Execution and
    * clearing an authorization record also confirm the durable lineage. */
   private liveMergeProblem(
     targetLevel: number, sources: readonly SummaryEntry[], payloads?: Map<string, string>,
-    checkDurable = true, offerView?: MergeOfferView,
+    checkDurable = true, offerView?: MergeOfferView, offending?: Set<string>,
   ): { outcome: MergeAuthorizationOutcome; reason: string } | null {
     const hasListing = this._storeOrderSource !== undefined;
     const position = hasListing ? this._storeOrder : this.mergePositionIndex();
@@ -8202,21 +8166,46 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this._storeOrderSource?.length === 0) {
       return { outcome: 'lineage_unverifiable', reason: 'the live listing is empty' };
     }
-    const reason = this.mergeTopologyProblem(targetLevel, sources, position, true, hasListing, stored, payloads);
+    const reason = this.mergeTopologyProblem(targetLevel, sources, position, true, hasListing, stored, payloads, offending);
     if (!reason) return null;
     // Keep the protected guard in charge of the proof. Only on refusal, ask
     // whether the outer geometry alone was sufficient to reject the group.
     const topology = this.mergeTopologyProblem(targetLevel, sources, position, true);
+    if (topology && offending) {
+      for (const source of sources) {
+        const { first, last } = source.sourceRange ?? {};
+        if (source.level !== targetLevel - 1 || first === undefined || last === undefined || !position.has(first) || !position.has(last) ||
+            position.get(first)! > position.get(last)!) offending.add(source.id);
+      }
+      if (offending.size === 0) {
+        for (let i = 1; i < sources.length; i++) {
+          const left = sources[i - 1]!, right = sources[i]!;
+          if (position.get(left.sourceRange.last)! + 1 !== position.get(right.sourceRange.first)) {
+            offending.add(left.id);
+            offending.add(right.id);
+          }
+        }
+      }
+    }
     return { outcome: topology ? 'topology_violation' : 'lineage_unverifiable', reason };
   }
 
-  private mergeOfferBlocked(level: number, sources: readonly SummaryEntry[], view: MergeOfferView): boolean {
+  private mergeOfferBlocked(
+    level: number, sources: readonly SummaryEntry[], view: MergeOfferView,
+    regroup?: { offending: Set<string>; reason?: string; checkDurable: boolean },
+  ): boolean {
     const record = this.mergeQuarantine.size > 0
       ? this.mergeQuarantine.get(sha256Json(sources.map((s) => s.id))) : undefined;
     if (record && !isMergeAuthorizationRefusal(record.lastOutcome)) return true;
     // Independent roots can still claim the same absent leaf. Check the
     // assembled group too, and confirm durable lineage before clearing debt.
-    return this.liveMergeProblem(level, sources, undefined, record !== undefined, view) !== null;
+    const checkDurable = record !== undefined || !!regroup?.checkDurable;
+    const problem = this.liveMergeProblem(level, sources, undefined, checkDurable, view, regroup?.offending);
+    if (problem && regroup) {
+      regroup.reason = problem.reason;
+      regroup.checkDurable = checkDurable;
+    }
+    return problem !== null;
   }
 
   /** The merge never lands: the group stays unmerged, the entry moves
@@ -8224,7 +8213,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  an unverifiable lineage alone is not.
    *  The record holds nothing (mergeRecordHolds), so its sources can merge in
    *  valid groups, and it goes once its own group queues as a valid merge
-   *  (enqueueMerge), the sweep finds a source parented or gone, or an
+   *  (enqueueMerge), the sweep finds a source merged or gone, or an
    *  operator clears it. */
   protected refuseCrossedMerge(
     targetLevel: SummaryLevel, sourceIds: string[], reason: string, outcome: MergeAuthorizationOutcome = 'topology_violation',
@@ -8722,18 +8711,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * Sweep merge-quarantine records whose debt no longer exists, so the
    * klaxon only sounds on real debt:
-   *  - every source now has a parent (covered by a later successful merge
-   *    or repair) → paid, clear;
-   *  - only some sources now have parents → the exact quarantined group is
-   *    stale and can never be retried without reparenting; clear it so the
-   *    remaining orphans can be regrouped;
-   *  - no source summary exists anymore (surgery/repair removed them) →
-   *    unretryable orphan, clear;
-   *  - every source still present and unparented → keep: debt while the
-   *    record holds its group (mergeRecordHolds), and otherwise, as for a
-   *    topology refusal, kept for the operator to inspect until a source is
-   *    parented, the record is cleared, or a topology refusal's group queues
-   *    as a valid merge (enqueueMerge).
+   *  - a source is now covered by a later merge or repair → paid or stale;
+   *    clear the record so remaining orphans can be regrouped;
+   *  - a source summary no longer exists → unretryable orphan, clear;
+   *  - every source still present and unpaid → keep: a carry alone doesn't
+   *    pay an authorization refusal (mergeRecordStands). Keep those refusals
+   *    for inspection or until the original group queues as a valid merge.
    */
   protected sweepPaidOffMergeQuarantine(): void {
     this.refreshMergeQuarantine();
@@ -8769,7 +8752,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const interval = this.config.quarantineAlarmIntervalMs ?? 15 * 60_000;
     if (interval <= 0) return;
     const now = Date.now();
-    if (!this.mergeQuarantineAlarmActive && now - this.mergeQuarantineAlarmLastAt < interval) return;
+    if (now - this.mergeQuarantineAlarmLastAt < interval) return;
+    // Sweeping reads and indexes the durable archive if debt stands. Only
+    // do that on the alarm interval (explicit mutation paths sweep too).
     this.sweepPaidOffMergeQuarantine();
     if (this.mergeQuarantine.size === 0) {
       if (this.mergeQuarantineAlarmActive) {
@@ -8779,7 +8764,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       return;
     }
-    if (this.mergeQuarantineAlarmActive && now - this.mergeQuarantineAlarmLastAt < interval) return;
     this.mergeQuarantineAlarmActive = true;
     this.mergeQuarantineAlarmLastAt = now;
     const keys = [...this.mergeQuarantine.keys()].map((k) => k.slice(0, 12)).join(',');
@@ -8938,9 +8922,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     for (const [level, candidates] of levels) {
       for (const run of this.offeredMergeRuns(input, level, candidates)) {
-        for (const group of runGroups(run, threshold, true)) {
+        for (const group of this.provenMergeGroups(input, level, run, threshold, view, true)) {
           const ids = group.map((s) => s.id);
-          if (available(ids) && !this.mergeOfferBlocked(level + 1, group, view)) yield ids;
+          if (available(ids)) yield ids;
         }
       }
     }
@@ -9010,9 +8994,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const view: MergeOfferView = {};
       let best: SummaryEntry[] | undefined;
       for (const run of this.offeredMergeRuns(input, sourceLevel, unmerged)) {
-        for (const group of runGroups(run, N, true)) {
-          if (group.length >= 2 && group.length > (best?.length ?? 1) && group.some(reaches) &&
-              !this.mergeOfferBlocked(targetLevel, group, view)) best = group;
+        for (const group of this.provenMergeGroups(input, sourceLevel, run, N, view, true)) {
+          if (group.length > (best?.length ?? 1) && group.some(reaches)) best = group;
         }
       }
       if (best) {
@@ -10927,9 +10910,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     /** Summaries with crossed ownership found by the load-time audit (topologyPolicy 'report'). */
     topologyViolations: number | null;
     /** Merge groups standing in the merge quarantine because merging them would have minted
-     *  a crossed node: records whose every source is still present and unparented. Each holds
-     *  `critical` until an operator clears it, its group queues as a valid merge, or a source
-     *  is parented or gone, which the sweep then removes. */
+     *  a crossed node: records whose every source is still present and unmerged.
+     *  A carry is not a merge. Each holds `critical` until an operator clears it,
+     *  its group queues as a valid merge, or a source is merged or gone. */
     topologyRefusals: number | null;
   } {
     const DEGRADED_AFTER_MS = 60 * 60 * 1000;
@@ -11057,8 +11040,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * a run that is neither the newest nor waiting (merge-runs.ts), so the
    * grouping never offers it. Each names the holes beside it (StrandedSummary).
    * A summary no run holds, because its source positions are unresolved or its
-   * span is too wide for its level, is frontier debt, which the merge check
-   * warns about once, and isn't listed. A stray beside a hole may merge once
+   * span is too wide for its level or its lineage is unprovable, is frontier
+   * debt, which the merge check warns about once, and isn't listed. A stray beside a hole may merge once
    * the hole fills: at its own level with what lands there, as an interior
    * pair if nothing else does, or, for a hole below its level, only if what
    * lands there merges up beside it. One that stays, or that has no hole
@@ -11099,10 +11082,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private strandedSummaries(quarantined: ReadonlyMap<string, ActiveCompressionQuarantine>): StrandedSummary[] {
     const order = this.mergePositionIndex();
     const byId = new Map(this.summaries.map((s) => [s.id, s] as const));
-    const held = this.mergeHeldSourceIds(order);
+    const view: MergeOfferView = {};
+    const input = this.holdUnprovenMergeSources(
+      this.mergeRunsInput(order), this.summaries.filter((s) => !getSummaryParentId(s)),
+      { stored: this.readMergeLineage(view) },
+    );
     const queued = new Set<string>();
-    for (const m of this.mergeQueue) if (queuedMergeRuns(m, byId, getSummaryParentId, order, held)) for (const id of m.sourceIds) queued.add(id);
-    const input = { ...this.mergeRunsInput(order), queued, planning: false };
+    for (const m of this.mergeQueue) {
+      if (queuedMergeRuns(m, byId, getSummaryParentId, order, input.held) &&
+          !this.liveMergeProblem(m.level, m.sourceIds.map((id) => byId.get(id)!), undefined, true, view)) {
+        for (const id of m.sourceIds) queued.add(id);
+      }
+    }
+    input.queued = queued;
+    input.planning = false;
     let top = 2;
     if (this.config.speculativeProduction) for (const s of this.summaries) top = Math.max(top, s.level ?? 1);
     const byLevel = mergeRunsByLevel(input, top);
@@ -14918,12 +14911,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Exclude an unprovable root, not its neighbours. Marking it held lets
    * the run grammar treat the hole as a boundary, so an older short run
    * can't wait forever for members on the far side of the refused source. */
-  private holdUnprovenMergeSources(input: StoreRunsInput<SummaryEntry>, sources: readonly SummaryEntry[]): StoreRunsInput<SummaryEntry> {
-    if (!this._storeOrderSource) return input;
+  private holdUnprovenMergeSources(
+    input: StoreRunsInput<SummaryEntry>, sources: readonly SummaryEntry[],
+    strict?: { stored?: MergeOfferView['lineage'] },
+  ): StoreRunsInput<SummaryEntry> {
+    const position = this._storeOrderSource ? this._storeOrder : strict ? input.position : undefined;
+    if (!position || sources.length === 0) return input;
+    const stored = strict?.stored;
     const held = new Set(input.held);
+    const liveL1 = this.liveL1Ids();
     for (const source of sources) {
       if (held.has(source.id)) continue;
-      const problem = this.mergeLeafProblem([source], this._storeOrder);
+      const problem = stored === null ? 'durable summary lineage is unavailable'
+        : strict && !placeOf(source, position) ? 'source position unresolved in the live listing'
+        : this.mergeLeafProblem([source], position, stored, undefined, undefined, undefined, liveL1);
       if (!problem) continue;
       held.add(source.id);
       this.warnMergeExclusion(source.id, `L${source.level} ${source.id}: lineage_unverifiable — ${problem}`);
@@ -14935,6 +14936,37 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const { runs, excluded }: LevelRuns<SummaryEntry> = runsAtLevel(input, level, sources);
     for (const { id, detail } of excluded) this.warnMergeExclusion(id, detail);
     return runs;
+  }
+
+  /** Regroup the unoffered part of a run after an authorization refusal.
+   * A rejected group already had enough members to offer; do not make a
+   * proven fragment at its end wait for the full threshold again. */
+  private *provenMergeGroups(
+    input: StoreRunsInput<SummaryEntry>, level: number, run: MergeRun<SummaryEntry>, threshold: number,
+    view: MergeOfferView, rest = false, checkDurable = false,
+  ): Iterable<SummaryEntry[]> {
+    let offered = 0;
+    for (const group of runGroups(run, threshold, rest)) {
+      const regroup: { offending: Set<string>; reason?: string; checkDurable: boolean } =
+        { offending: new Set(), checkDurable };
+      if (!this.mergeOfferBlocked(level + 1, group, view, regroup)) {
+        yield group;
+      } else if (regroup.reason) {
+        const held = new Set(input.held);
+        for (const source of group) {
+          if (regroup.offending.size > 0 && !regroup.offending.has(source.id)) continue;
+          held.add(source.id);
+          this.warnMergeExclusion(source.id, `L${level} ${source.id}: ${regroup.reason}`);
+        }
+        const split = { ...input, held };
+        const remaining = run.members.slice(offered).map(({ s }) => s);
+        for (const part of this.offeredMergeRuns(split, level, remaining)) {
+          yield* this.provenMergeGroups(split, level, part, threshold, view, true, regroup.checkDurable);
+        }
+        return;
+      }
+      offered += group.length; // already offered or vetoed by provider quarantine
+    }
   }
 
   protected contiguousMergeCandidates(
@@ -14970,9 +15002,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // the cap or no L1 merge is left queued.
     const view: MergeOfferView = {};
     for (const run of runs) {
-      for (const group of runGroups(run, threshold)) {
-        if (!this.mergeOfferBlocked(level + 1, group, view)) return group;
-      }
+      for (const group of this.provenMergeGroups(input, level, run, threshold, view)) return group;
     }
     return null;
   }
@@ -15138,8 +15168,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private carryStranded(level: number, position: Map<MessageId, number>): void {
     for (;;) {
-      const input = this.mergeRunsInput(position);
-      const found = runsAtLevel(input, level);
+      const base = this.mergeRunsInput(position);
+      const roots = this.summaries.filter((s) => s.level === level && !getSummaryParentId(s) && !base.queued.has(s.id));
+      const input = this.holdUnprovenMergeSources(base, roots, {});
+      const found = runsAtLevel(input, level, roots);
       if (found.wide.length === 0 && strandedIn(found.runs).length === 0) return;
       let holes: RunHole[];
       try {
@@ -15148,8 +15180,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return;
       }
       const sources = carriesAtLevel(input, level, holes, (s) => this.ownedLeafRows(s), found).map((x) => x.s);
-      if (sources.length === 0 || !this.unparentedInStore(sources)) return;
-      for (const source of sources) this.carry(source);
+      if (sources.length === 0) return;
+      const confirmed = this.holdUnprovenMergeSources(input, sources, { stored: this.readMergeLineage() });
+      const proven = sources.filter((s) => !confirmed.held.has(s.id));
+      if (proven.length === 0) return;
+      for (const source of proven) this.carry(source);
     }
   }
 
@@ -15207,20 +15242,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return rows;
   }
 
-  /** Whether the store's summary list holds each of `sources`, none with a parent (true without a list to read). */
-  private unparentedInStore(sources: readonly SummaryEntry[]): boolean {
-    const stored = this.store?.getStateJson(this.summariesStateId);
-    if (!Array.isArray(stored)) return true;
-    const ids = new Set(sources.map((source) => source.id));
-    const listed = new Set<string>();
-    for (const item of stored as Array<SummaryEntry | null>) {
-      if (!item || typeof item.id !== 'string' || !ids.has(item.id)) continue;
-      if (getSummaryParentId(item)) return false;
-      listed.add(item.id);
-    }
-    return listed.size === ids.size;
-  }
-
   /**
    * What the carry rule would do from the store as it stands, whether or not
    * `carryStrandedSummaries` is set: each carry it would make and each merge
@@ -15258,8 +15279,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     try {
       const order = this.mergePositionIndex();
       const asDrain = options.asDrain ?? this.landsAsPlanned();
-      const input = { ...this.mergeRunsInput(order), planning: asDrain };
-      const queue = this.mergeQueue.filter((m) => queuedMergeRuns(m, (id) => this.summaryById(id), getSummaryParentId, order, input.held));
+      const view: MergeOfferView = {};
+      const input = this.holdUnprovenMergeSources(
+        { ...this.mergeRunsInput(order), planning: asDrain }, this.summaries.filter((s) => !getSummaryParentId(s)),
+        { stored: this.readMergeLineage(view) },
+      );
+      const queue = this.mergeQueue.filter((m) =>
+        queuedMergeRuns(m, (id) => this.summaryById(id), getSummaryParentId, order, input.held) &&
+        !this.liveMergeProblem(m.level, m.sourceIds.map((id) => this.summaryById(id)!), undefined, true, view));
       const holes = this.mergeHoles(order, input.held, this.readCompressionQuarantineProjection());
       // A quarantined chunk is a hole of level 0 over its messages: it lands nothing.
       const quarantined = (chunk: Chunk): boolean => chunk.messages.some((message) => {

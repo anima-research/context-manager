@@ -29,6 +29,7 @@ class Probe extends AutobiographicalStrategy {
     return (this as unknown as { summaries: SummaryEntry[] }).summaries;
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
+    this.setSummaries(unmerged);
     return this.contiguousMergeCandidates(unmerged, threshold);
   }
   demand(level: number, first: string, last: string): void {

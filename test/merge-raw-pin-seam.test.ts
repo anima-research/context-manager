@@ -51,6 +51,7 @@ class Probe extends AutobiographicalStrategy {
     this.soundMergeQuarantineAlarmIfNeeded();
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
+    this.setSummaries(unmerged);
     return this.contiguousMergeCandidates(unmerged, threshold);
   }
   index(): Map<string, number> {

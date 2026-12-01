@@ -46,7 +46,11 @@ class Probe extends AutobiographicalStrategy {
     this.handleProducedOps([{ level, range: { firstChunkId: first, lastChunkId: last } }] as never);
   }
   setSummaries(summaries: SummaryEntry[]): void {
-    (this as unknown as { summaries: SummaryEntry[] }).summaries = summaries;
+    // Give geometry-only fixture parents the children their pointers name.
+    this.summaries = summaries.map((s) => s.sourceIds[0] === `x-${s.id}`
+      ? { ...s, sourceIds: summaries.filter((child) => child.mergedInto === s.id).map((child) => child.id) }
+      : s);
+    this.store?.setStateJson(this.summariesStateId, this.summaries);
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
     return this.contiguousMergeCandidates(unmerged, threshold);
@@ -855,7 +859,12 @@ describe('the stray list, getStrandedSummaries()', () => {
   });
 
   it('reads only the levels the merge check reads, L1 and L2 without speculative production', () => {
-    const layout = [summary('L3a', 0, 59, 3), summary('L2a', 60, 69, 2), summary('L3b', 70, 129, 3), summary('L2b', 130, 139, 2)];
+    const tower = (id: string, first: number, last: number, level: number, parent?: string): SummaryEntry[] => [
+      ...(level > 1 ? tower(`${id}.child`, first, last, level - 1, id) : []),
+      summary(id, first, last, level, parent),
+    ];
+    const layout = [...tower('L3a', 0, 59, 3), ...tower('L2a', 60, 69, 2),
+      ...tower('L3b', 70, 129, 3), ...tower('L2b', 130, 139, 2)];
     const without = probe({ speculativeProduction: false });
     without.setSummaries(layout);
     assert.deepEqual(without.getStrandedSummaries().summaries?.map((s) => s.id), ['L2a'], 'L3s never merge there, so none is stranded');
