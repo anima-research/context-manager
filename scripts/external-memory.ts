@@ -60,9 +60,10 @@
  * edit replaces the text of one summary by id: lineage untouched, tokens
  * stamped from the new text, `external` ({ by, at, note }) set, and what
  * described the call that wrote the old text dropped (its `provenance`, its
- * split-stitch record). A summary whose verbatim response blocks render in
- * place of its text is refused unless --drop-response-content drops them
- * too, from it and each entry that carries it. It refuses to edit a carrier
+ * split-stitch record). A summary that holds verbatim response blocks, or
+ * that an entry carrying it holds them on, is refused unless
+ * --drop-response-content drops them too, from it and each entry that
+ * carries it. It refuses to edit a carrier
  * whose carried summary it holds. It prints the old
  * text's sha256 and length, and the summaries merged over the old text,
  * which it leaves as they are. With --expected-prior-sha256, it refuses the
