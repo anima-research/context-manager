@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { JsStore } from '@animalabs/chronicle';
 import { Membrane, MockAdapter, OpenAIResponsesFormatter, type ContentBlock } from '@animalabs/membrane';
 
-import { ContextManager, AutobiographicalStrategy, HistoryMutationError, KnowledgeStrategy, MessageStore, PassthroughStrategy, WindowedPassthroughStrategy, isHistoryMutationStrategy, messageContentSha256 } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, HistoryMutationError, InitializationSupersededError, KnowledgeStrategy, MessageStore, PassthroughStrategy, WindowedPassthroughStrategy, isHistoryMutationStrategy, messageContentSha256 } from '../src/index.js';
 import type { HistoryMemorySource, HistoryMutationManifest, HistoryMutationOp, HistoryMutationPlan, SummaryEntry } from '../src/index.js';
 import { markStoreBranchSwitch } from '../src/branch-generation.js';
 import { residentStrategyOptions } from '../scripts/resident-settings.js';
@@ -494,7 +494,7 @@ describe('history mutation', () => {
           store.deleteBranch('surgery/replaced');
           store.createBranch('surgery/replaced', 'copy');
         },
-      }), refusedWith('SOURCE_MOVED'));
+      }), (error: unknown) => refusedWith('SOURCE_MOVED')(error) && /^surgery\/replaced was replaced or deleted while the apply built it, so the branch that the apply built is gone: the apply doesn't switch, and it leaves any branch now named surgery\/replaced; plan again once nothing else writes the history$/.test((error as Error).message));
       assert.ok(branchNames(manager).includes('surgery/replaced'), 'a branch the apply didn\'t build is not deleted');
 
       manager.getStore().createBranch('elsewhere', 'main');
@@ -575,6 +575,40 @@ describe('history mutation', () => {
           assert.equal(manager.getMessage(row), null, `${presented}, ${parentPolicy}: the row is removed`);
         });
       }
+    }
+  });
+
+  it('deletes its branch, and says that nothing was applied, where the native switch lands and throws and a newer selection takes the store back to the source', async () => {
+    const path = await residentStore();
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new AutobiographicalStrategy({ ...RESIDENT, autoTickOnNewMessage: false } as never), membrane });
+    try {
+      const { manifest } = l1Edit(manager);
+      const plan = manager.planHistoryMutation(manifest);
+      const store = manager.getStore();
+      const native = store.switchBranch.bind(store);
+      let newer: Promise<void> | undefined;
+      store.switchBranch = (name: string) => {
+        const branch = native(name);
+        if (name !== 'surgery/taken-back') return branch;
+        newer = manager.switchBranch('main');
+        throw new Error('zz the save failed');
+      };
+      let caught: unknown;
+      try {
+        await apply(manager, manifest, 'surgery/taken-back', plan);
+      } catch (error) {
+        caught = error;
+      } finally {
+        store.switchBranch = native;
+      }
+      assert.ok(newer !== undefined, 'setup: the failed switch started a newer selection');
+      await newer.catch(() => undefined);
+      assert.ok(caught instanceof Error && /^the apply's switch to branch surgery\/taken-back, after which the store isn't on that branch, threw, and that branch is deleted: the mutation wrote nothing to the source branch: /.test(caught.message), String(caught));
+      assert.ok(caught.cause instanceof InitializationSupersededError, 'its cause is the supersession');
+      assert.equal(store.currentBranch().name, 'main');
+      assert.ok(!branchNames(manager).includes('surgery/taken-back'), 'the branch built is deleted');
+    } finally {
+      manager.close();
     }
   });
 
