@@ -415,7 +415,7 @@ export function mergeLeafLineageProblem<S extends LeafSummary>(
   sources: readonly S[],
   position: ReadonlyMap<string, number>,
   byId: (id: string) => S | undefined,
-  liveL1: ReadonlySet<string>,
+  liveL1: ReadonlySet<string> | undefined,
   options: {
     validate?: (summary: S) => boolean;
     childOrder?: Map<string, string[]>;
@@ -444,7 +444,7 @@ export function mergeLeafLineageProblem<S extends LeafSummary>(
     let first: number | undefined;
     let last: number | undefined;
     if (sourceLevel === 0) {
-      if (!liveL1.has(summary.id) || summary.sourceRange.first !== summary.sourceIds[0] ||
+      if ((liveL1 && !liveL1.has(summary.id)) || summary.sourceRange.first !== summary.sourceIds[0] ||
           summary.sourceRange.last !== summary.sourceIds.at(-1)) return;
       for (const id of summary.sourceIds) {
         if (!claim(leaves, id, root)) return;

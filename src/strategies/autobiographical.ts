@@ -8090,6 +8090,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return all;
   }
 
+  private mergeLiveL1Ids(): ReadonlySet<string> | undefined {
+    // Recut chunk boundaries (e.g. Knowledge's semantic chunks) do not
+    // determine which L1s may merge. The leaf adjacency proof still applies.
+    return this.chunkPersistenceEnabled ? this.liveL1Ids() : undefined;
+  }
+
   /** Split same-level sources into strictly adjacent runs (store order). Sources
    *  whose range endpoints have no position are left out of every run. */
   protected contiguousSourceRuns(
@@ -8130,7 +8136,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     payloads?: Map<string, string>,
     childOrder?: Map<string, string[]>,
     offending?: Set<string>,
-    liveL1: ReadonlySet<string> = this.liveL1Ids(),
+    liveL1 = this.mergeLiveL1Ids(),
   ): string | null {
     const payload = ({ parentId: _parent, mergedInto: _alias, ...entry }: SummaryEntry): string =>
       storedCanonicalJson(entry);
@@ -14919,7 +14925,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!position || sources.length === 0) return input;
     const stored = strict?.stored;
     const held = new Set(input.held);
-    const liveL1 = this.liveL1Ids();
+    const liveL1 = this.mergeLiveL1Ids();
     for (const source of sources) {
       if (held.has(source.id)) continue;
       const problem = stored === null ? 'durable summary lineage is unavailable'
