@@ -19,6 +19,7 @@ import { JsStore } from '@animalabs/chronicle';
 
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import type { MemoryWorkItem, SummaryEntry } from '../src/types/index.js';
+import { planSummaryEdit } from '../src/summary-edit.js';
 import { main } from '../scripts/external-memory-main.js';
 import { residentStrategyOptions } from '../scripts/resident-settings.js';
 
@@ -848,5 +849,29 @@ describe('external-memory', () => {
       assert.doesNotMatch(result.stderr, /Store not found/);
     }
     assert.equal(existsSync(nowhere), false);
+  });
+});
+
+describe('planSummaryEdit', () => {
+  function summary(id: string, level: number, sourceIds: string[], carriedFrom?: string): SummaryEntry {
+    return {
+      id, level, content: `the text of ${id}`, tokens: 5, sourceLevel: level - 1, sourceIds,
+      sourceRange: { first: sourceIds[0]!, last: sourceIds[sourceIds.length - 1]! }, created: 0,
+      ...(carriedFrom !== undefined ? { carriedFrom } : {}),
+    };
+  }
+
+  it('lets a carrier whose carried summary is gone be edited, since a compile reads its own text', () => {
+    const carrier = summary('L2-1', 2, ['L1-gone'], 'L1-gone');
+    const plan = planSummaryEdit([carrier], carrier.id, 'By hand.');
+    assert.ok(plan, 'the carrier is planned');
+    assert.deepEqual(plan.refusals, []);
+  });
+
+  it('names the lowest summary still held where a chain of carriers has lost its bottom', () => {
+    const middle = summary('L2-1', 2, ['L1-gone'], 'L1-gone');
+    const upper = summary('L3-1', 3, [middle.id], middle.id);
+    assert.deepEqual(planSummaryEdit([middle, upper], upper.id, 'By hand.')?.refusals, [{ code: 'CARRIED_SUMMARY_TARGET', authoritativeSummaryId: middle.id }]);
+    assert.deepEqual(planSummaryEdit([middle, upper], middle.id, 'By hand.')?.refusals, [], 'the middle carrier renders its own text');
   });
 });
