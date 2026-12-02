@@ -272,7 +272,7 @@ describe('a branch selection that the store makes and does not save', () => {
         onRead = (read) => {
           if (read === 2) native('third');
         };
-        await assert.rejects(manager.switchBranch('elsewhere'), /took effect and then the switch failed, and reconciliation found third: the selection may not be saved/);
+        await assert.rejects(manager.switchBranch('elsewhere'), /took effect and then the switch failed, and reconciliation found third: the selection may not be saved; .*; on chronicle 0\.6 and 0\.7, a store that lost durability saves nothing until it is opened again, and the store opened again is on the branch that it last saved: /);
         reads = -1;
         await manager.setStrategy(manager.getStrategy());
         let newer: Promise<void> | undefined;
@@ -497,6 +497,53 @@ describe('a branch selection that the store makes and does not save', () => {
       await newer;
       assert.equal(store.currentBranch().name, 'elsewhere', 'setup: the store moved after the newer initialization');
       assert.throws(() => manager.editMessage(id, [{ type: 'text', text: 'an edit' }]), /requires successful strategy initialization/, 'the manager refuses work on the branch that nothing initialized it on');
+      await manager.setStrategy(manager.getStrategy());
+      manager.editMessage(id, [{ type: 'text', text: 'an edit' }]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('fences a newer initialization where the store can\'t say which branch it is on after the failed switch, and says so', async () => {
+    const path = join(dir, `store-${stores++}`);
+    const manager = await ContextManager.open({ path, namespace: NS, strategy: new PassthroughStrategy() });
+    try {
+      const id = manager.addMessage('User', [{ type: 'text', text: 'a row' }]);
+      const store = manager.getStore();
+      store.createBranch('elsewhere', 'main');
+      const native = store.switchBranch.bind(store);
+      const currentBranch = store.currentBranch.bind(store);
+      let unreadable = false;
+      let newer: Promise<void> | undefined;
+      store.switchBranch = (name: string) => {
+        if (name !== 'elsewhere') return native(name);
+        native(name);
+        newer = manager.setStrategy(manager.getStrategy());
+        unreadable = true;
+        throw new Error('zz the save failed');
+      };
+      store.currentBranch = () => {
+        if (unreadable) {
+          unreadable = false;
+          throw new Error('zz the branch is unreadable');
+        }
+        return currentBranch();
+      };
+      try {
+        await assert.rejects(
+          manager.switchBranch('elsewhere'),
+          (error: unknown) =>
+            error instanceof InitializationSupersededError &&
+            /^ContextManager\.switchBranch to branch "elsewhere" threw, and a newer initialization superseded it, but that initialization ran on a branch other than the one that the store reads as on, or the store can't say which branch it is on, so the manager is uninitialized, and setStrategy\(getStrategy\(\)\) initializes it where the store is: zz the save failed$/.test(error.message),
+        );
+      } finally {
+        store.switchBranch = native;
+        store.currentBranch = currentBranch;
+      }
+      assert.ok(newer !== undefined, 'setup: the failed switch started a newer initialization');
+      await newer;
+      assert.equal(store.currentBranch().name, 'elsewhere', 'setup: the newer initialization ran where the store is');
+      assert.throws(() => manager.editMessage(id, [{ type: 'text', text: 'an edit' }]), /requires successful strategy initialization/, 'the manager refuses work until it is initialized again');
       await manager.setStrategy(manager.getStrategy());
       manager.editMessage(id, [{ type: 'text', text: 'an edit' }]);
     } finally {

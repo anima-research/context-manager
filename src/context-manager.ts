@@ -2879,9 +2879,8 @@ export class ContextManager {
    * there, and sync() saves the selection once the store can write. On
    * chronicle 0.6 and 0.7, a store that lost durability saves nothing until
    * it is opened again, and the store opened again is on the branch that it
-   * last saved. Where the failed
-   * switch leaves the store on another branch, the call rejects and names
-   * it.
+   * last saved. Where the failed switch leaves the store on another branch,
+   * the call rejects and names it.
    *
    * The switch moves the store's branch, which every manager on the store
    * follows, and starts a new branch generation. Every other manager's
