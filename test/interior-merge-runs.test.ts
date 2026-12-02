@@ -15,10 +15,17 @@ class Probe extends AutobiographicalStrategy {
     super(config);
     (this as unknown as { requireBranchMutation: () => void }).requireBranchMutation = () => {};
     (this as unknown as { requireLoadedBranch: () => void }).requireLoadedBranch = () => {};
-    (this as unknown as { store: unknown }).store = { getStateJson: () => null, setStateJson: () => {}, currentBranch: () => ({ name: 'main' }) };
+    const state = new Map<string, unknown>();
+    (this as unknown as { store: unknown }).store = {
+      getStateJson: (id: string) => state.get(id) ?? null,
+      setStateJson: (id: string, value: unknown) => state.set(id, structuredClone(value)),
+      currentBranch: () => ({ name: 'main' }),
+    };
   }
   quarantineGroup(key: string, sourceIds: string[], lastOutcome = 'refusal'): void {
-    (this as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set(key, { key, level: 2, sourceIds, attempts: 3, lastOutcome, quarantinedAt: 1 });
+    const ledger = this as unknown as { mergeQuarantine: Map<string, unknown>; persistMergeQuarantine(): void };
+    ledger.mergeQuarantine.set(key, { key, level: 2, sourceIds, attempts: 3, lastOutcome, quarantinedAt: 1 });
+    ledger.persistMergeQuarantine();
   }
   setChunks(messageIds: string[]): void {
     (this as unknown as { chunks: unknown[] }).chunks = [{ messages: messageIds.map((id) => ({ id })), compressed: true }];
@@ -29,7 +36,8 @@ class Probe extends AutobiographicalStrategy {
     }));
   }
   setQueue(queue: Array<{ level: number; sourceIds: string[] }>): void {
-    (this as unknown as { mergeQueue: unknown[] }).mergeQueue = queue;
+    this.mergeQueue = queue;
+    this.store?.setStateJson(this.mergeQueueStateId, queue);
   }
   queued(): string[][] {
     return (this as unknown as { mergeQueue: Array<{ sourceIds: string[] }> }).mergeQueue.map((m) => m.sourceIds);
@@ -38,7 +46,11 @@ class Probe extends AutobiographicalStrategy {
     this.handleProducedOps([{ level, range: { firstChunkId: first, lastChunkId: last } }] as never);
   }
   setSummaries(summaries: SummaryEntry[]): void {
-    (this as unknown as { summaries: SummaryEntry[] }).summaries = summaries;
+    // Give geometry-only fixture parents the children their pointers name.
+    this.summaries = summaries.map((s) => s.sourceIds[0] === `x-${s.id}`
+      ? { ...s, sourceIds: summaries.filter((child) => child.mergedInto === s.id).map((child) => child.id) }
+      : s);
+    this.store?.setStateJson(this.summariesStateId, this.summaries);
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
     return this.contiguousMergeCandidates(unmerged, threshold);
@@ -466,7 +478,7 @@ describe('the runtime and the rebuild planner', () => {
     const p = new Probe({ adaptiveResolution: true, autoTickOnNewMessage: false, speculativeProduction: true, ...config });
     p.setChunks(Array.from({ length: 220 }, (_, i) => `m-${i}`));
     p.setSummaries(summaries);
-    (p as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set('qq', record);
+    p.quarantineGroup(record.key, record.sourceIds);
     p.setQueue(queue);
     const runtime = p.getStrandedSummaries().summaries!.map((s) => ({ id: s.id, level: s.level }));
 
@@ -751,9 +763,8 @@ describe('the stray list, getStrandedSummaries()', () => {
       ...under('a', 0, 'P1'), summary('P1', 0, 59, 2), summary('lone', 60, 69), summary('q0', 70, 79), summary('q1', 80, 89),
       summary('mid', 90, 99), ...under('b', 100, 'P2'), summary('P2', 100, 159, 2), summary('newest', 160, 169),
     ]);
-    const quarantine = (p as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine;
-    quarantine.set('stale', { key: 'stale', level: 2, sourceIds: ['q0', 'q1'], attempts: 1, lastOutcome: 'topology_violation', quarantinedAt: 1 });
-    quarantine.set('live', { key: 'live', level: 2, sourceIds: ['q0', 'q1'], attempts: 3, lastOutcome: 'refusal', quarantinedAt: 2 });
+    p.quarantineGroup('stale', ['q0', 'q1'], 'topology_violation');
+    p.quarantineGroup('live', ['q0', 'q1']);
     const debt = p.getStrandedSummaries();
     assert.deepEqual(debt.summaries?.find((x) => x.id === 'lone'), { id: 'lone', level: 1, tokens: 100, beside: [{ kind: 'merge-quarantine', id: 'live', side: 'after', level: 1 }] },
       'the record that holds q0, not the first that names it');
@@ -848,7 +859,12 @@ describe('the stray list, getStrandedSummaries()', () => {
   });
 
   it('reads only the levels the merge check reads, L1 and L2 without speculative production', () => {
-    const layout = [summary('L3a', 0, 59, 3), summary('L2a', 60, 69, 2), summary('L3b', 70, 129, 3), summary('L2b', 130, 139, 2)];
+    const tower = (id: string, first: number, last: number, level: number, parent?: string): SummaryEntry[] => [
+      ...(level > 1 ? tower(`${id}.child`, first, last, level - 1, id) : []),
+      summary(id, first, last, level, parent),
+    ];
+    const layout = [...tower('L3a', 0, 59, 3), ...tower('L2a', 60, 69, 2),
+      ...tower('L3b', 70, 129, 3), ...tower('L2b', 130, 139, 2)];
     const without = probe({ speculativeProduction: false });
     without.setSummaries(layout);
     assert.deepEqual(without.getStrandedSummaries().summaries?.map((s) => s.id), ['L2a'], 'L3s never merge there, so none is stranded');

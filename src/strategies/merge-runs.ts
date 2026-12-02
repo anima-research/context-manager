@@ -1,3 +1,5 @@
+import { isIdList } from './settle-summaries.js';
+
 
 export interface RunSummary {
   id: string;
@@ -398,6 +400,103 @@ export function mergeGroupProblem<S extends RunSummary>(
   return null;
 }
 
+interface LeafSummary extends RunSummary {
+  level: number;
+  sourceLevel?: number;
+  sourceIds: readonly string[];
+  parentId?: string | null;
+  mergedInto?: string | null;
+}
+
+/** Prove each subtree, then order its verified child spans. Legacy child
+ * arrays need not be chronological; L1 message arrays still must be. Never
+ * deduplicate leaves, rebase endpoints or infer a wholly absent child. */
+export function mergeLeafLineageProblem<S extends LeafSummary>(
+  sources: readonly S[],
+  position: ReadonlyMap<string, number>,
+  byId: (id: string) => S | undefined,
+  liveL1: ReadonlySet<string> | undefined,
+  options: {
+    validate?: (summary: S) => boolean;
+    childOrder?: Map<string, string[]>;
+    offending?: Set<string>;
+  } = {},
+): string | null {
+  const seen = new Map<string, string>();
+  const leaves = new Map<string, string>();
+  let duplicate: string | undefined;
+  const claim = (owners: Map<string, string>, id: string, root: string): boolean => {
+    const owner = owners.get(id);
+    if (owner !== undefined) {
+      options.offending?.add(owner);
+      duplicate = `duplicate lineage id ${id} claimed by ${owner} and ${root}`;
+      return false;
+    }
+    owners.set(id, root);
+    return true;
+  };
+  const walk = (summary: S, root: string): [number, number] | undefined => {
+    const sourceLevel = summary.level - 1;
+    if (!isIdList(summary.sourceIds) || !summary.sourceRange ||
+        (summary.sourceLevel !== undefined && summary.sourceLevel !== sourceLevel) ||
+        (summary.parentId != null && summary.mergedInto != null && summary.parentId !== summary.mergedInto) ||
+        !claim(seen, summary.id, root) || options.validate?.(summary) === false) return;
+    let first: number | undefined;
+    let last: number | undefined;
+    if (sourceLevel === 0) {
+      if ((liveL1 && !liveL1.has(summary.id)) || summary.sourceRange.first !== summary.sourceIds[0] ||
+          summary.sourceRange.last !== summary.sourceIds.at(-1)) return;
+      for (const id of summary.sourceIds) {
+        if (!claim(leaves, id, root)) return;
+        const at = position.get(id);
+        if (at === undefined) continue;
+        if (last !== undefined && at !== last + 1) return;
+        first ??= at;
+        last = at;
+      }
+    } else {
+      const parts: { child: S; first: number; last: number }[] = [];
+      for (const id of summary.sourceIds) {
+        const child = byId(id);
+        if (!child || child.level !== sourceLevel || (child.parentId ?? child.mergedInto) !== summary.id) return;
+        const span = walk(child, root);
+        if (!span) return;
+        parts.push({ child, first: span[0], last: span[1] });
+      }
+      parts.sort((a, b) => a.first - b.first);
+      if (parts[0]!.child.sourceRange!.first !== summary.sourceRange.first ||
+          parts.at(-1)!.child.sourceRange!.last !== summary.sourceRange.last) return;
+      first = parts[0]!.first;
+      for (const part of parts) {
+        if (last !== undefined && part.first !== last + 1) return;
+        last = part.last;
+      }
+      options.childOrder?.set(summary.id, parts.map(({ child }) => child.id));
+    }
+    const rangeFirst = position.get(summary.sourceRange.first);
+    const rangeLast = position.get(summary.sourceRange.last);
+    if (first === undefined || last === undefined ||
+        (rangeFirst !== undefined && rangeFirst !== first) ||
+        (rangeLast !== undefined && rangeLast !== last)) return;
+    return [first, last];
+  };
+  for (const source of sources) {
+    if (!walk(source, source.id)) {
+      options.offending?.add(source.id);
+      return duplicate ?? `source ${source.id} does not own contiguous live leaves in store order or its lineage changed`;
+    }
+  }
+  return null;
+}
+
+/** A refused group has incompatible outer geometry, or the live/durable
+ * proof of lineage is unavailable or fails. Neither is a provider failure. */
+export type MergeAuthorizationOutcome = 'topology_violation' | 'lineage_unverifiable';
+
+export function isMergeAuthorizationRefusal(outcome: string | undefined): outcome is MergeAuthorizationOutcome {
+  return outcome === 'topology_violation' || outcome === 'lineage_unverifiable';
+}
+
 export function mergeRecordHoldsIn<S extends RunSummary>(
   record: { level: number; sourceIds: readonly string[]; lastOutcome?: string },
   byId: (id: string) => S | undefined,
@@ -405,7 +504,7 @@ export function mergeRecordHoldsIn<S extends RunSummary>(
   position: ReadonlyMap<string, number>,
   problem: (level: number, sources: readonly S[], position: ReadonlyMap<string, number>) => string | null = mergeGroupProblem,
 ): boolean {
-  if (record.lastOutcome === 'topology_violation') return false;
+  if (isMergeAuthorizationRefusal(record.lastOutcome)) return false;
   const sources: S[] = [];
   for (const id of record.sourceIds ?? []) {
     const s = byId(id);

@@ -358,3 +358,34 @@ test('constraints no cut can meet are refused naming the conflicting messages, t
     (error: Error) => error.message.startsWith('kv-unified constraints are infeasible for a, b, c, d, e: '),
   );
 });
+
+test('pressure demand uses whole-cut relief rather than immediate child recall savings', () => {
+  const inputs = latentFixture([100, 100, 65, 65], 40);
+  // The first group has the bigger nominal child saving, but its first leaf
+  // cannot use the parent. This hole would still require the first L1.
+  inputs.chunks.find((c) => c.id === 'y0')!.pinLevel = 1;
+  const strategy = new KvUnifiedStrategy({
+    policy: POLICY, ...GRID, labelCeiling: 1,
+    latentDemand: { mergeThreshold: 2, fallbackRecallTokens: 40, maxCandidates: 2 },
+  });
+  const budget = { totalBudget: 100, targetBudget: 90, slack: 0.1 };
+  const cut = strategy.solve(inputs, budget);
+  assert.equal(cut.exhausted, true);
+  assert.equal(cut.frontier.get('y0'), 1);
+  assert.equal(cut.frontier.get('y2'), 1, 'an unmade parent cannot change the foreground cut');
+  assert.deepEqual(cut.produced.map((op) => op.range.firstChunkId), ['y2', 'y0']);
+  assert.deepEqual(strategy.lastRequests, cut.produced);
+  assert.equal(strategy.lastTimings?.demandSolves, 2);
+  assert.equal(strategy.lastTimings?.ceiling, undefined, 'minimum-cut estimates do not search welfare labels');
+
+  inputs.chunks.find((c) => c.id === 'y1')!.lockedByAgent = true;
+  inputs.chunks.find((c) => c.id === 'y1')!.currentResolution = 1;
+  const blocked = new KvUnifiedStrategy({
+    policy: POLICY, ...GRID, labelCeiling: 1,
+    latentDemand: { mergeThreshold: 2, fallbackRecallTokens: 40, maxCandidates: 1 },
+  });
+  const held = blocked.solve(inputs, budget);
+  assert.equal(held.frontier.get('y1'), 1);
+  assert.deepEqual(held.produced, [], 'the only measured group cannot shrink the actual cut');
+  assert.equal(blocked.lastTimings?.demandSolves, 1, 'bound hypothetical minimum cuts');
+});

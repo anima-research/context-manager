@@ -64,6 +64,21 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     return false;
   }
 
+  protected mergeLiveL1Ids(stored?: ReadonlyMap<string, SummaryEntry | undefined>): ReadonlySet<string> {
+    // Like rebuildChunks' coverage map, later archived L1s own shared rows,
+    // even if already parented. Recut chunks need not link to those L1s.
+    const summaries = stored ? [...stored.values()] : this.summaries;
+    const claimed = new Set<string>();
+    const live = new Set<string>();
+    for (let i = summaries.length - 1; i >= 0; i--) {
+      const s = summaries[i];
+      if (s?.level !== 1 || !Array.isArray(s.sourceIds)) continue;
+      if (s.sourceIds.every((id) => !claimed.has(id))) live.add(s.id);
+      for (const id of s.sourceIds) claimed.add(id);
+    }
+    return live;
+  }
+
   protected heldBackChunks(): Set<number> {
     return new Set();
   }

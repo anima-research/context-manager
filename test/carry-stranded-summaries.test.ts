@@ -72,8 +72,10 @@ class Probe extends AutobiographicalStrategy {
     super({ adaptiveResolution: true, hierarchical: true, speculativeProduction: true, autoTickOnNewMessage: false, ...config } as never);
     (this as unknown as { requireBranchMutation: () => void }).requireBranchMutation = () => {};
     (this as unknown as { requireLoadedBranch: () => void }).requireLoadedBranch = () => {};
+    const state = new Map<string, unknown>();
     (this as unknown as { store: unknown }).store = {
-      getStateJson: () => null, setStateJson: () => {}, appendToStateJson: () => {}, editStateItem: () => {}, currentBranch: () => ({ name: 'main' }),
+      getStateJson: (id: string) => id.endsWith('autobio:summaries') ? structuredClone(this.all) : state.get(id) ?? null,
+      setStateJson: (id: string, value: unknown) => state.set(id, structuredClone(value)), appendToStateJson: () => {}, editStateItem: () => {}, currentBranch: () => ({ name: 'main' }),
     };
   }
   /** One compressed chunk over every message, or the chunks given. */
@@ -106,8 +108,9 @@ class Probe extends AutobiographicalStrategy {
       () => new Map([['k-hole', { record: { chunkSourceHash: hash } }]]);
   }
   holdGroup(sourceIds: string[], level: number): void {
-    (this as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine
-      .set('qq', { key: 'qq', level, sourceIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1 });
+    const fixture = this as unknown as { mergeQuarantine: Map<string, unknown>; persistMergeQuarantine(): void };
+    fixture.mergeQuarantine.set('qq', { key: 'qq', level, sourceIds, attempts: 3, lastOutcome: 'refusal', quarantinedAt: 1 });
+    fixture.persistMergeQuarantine();
   }
 }
 
@@ -283,7 +286,7 @@ describe('the carry rule, in the merge check', () => {
       Object.assign((p as unknown as { store: object }).store, {
         getStateJson: (id: string) => (id.endsWith('autobio:summaries') ? list : null),
         appendToStateJson: (_id: string, entry: SummaryEntry) => { list.push(structuredClone(entry)); },
-        editStateItem: (_id: string, at: number, entry: SummaryEntry) => { list[at] = structuredClone(entry); },
+        editStateItem: (_id: string, at: number, payload: Buffer) => { list[at] = JSON.parse(payload.toString('utf8')); },
       });
       p.check();
       return p.carriedFrom('s').length;
@@ -844,6 +847,18 @@ describe('the rebuild plan and a drain, with the option on', () => {
     const carrying = planTopologyRepair(inputs, { mode: 'rebuild', runs: { mergeThreshold: 3, carryStrandedSummaries: true } });
     assert.deepEqual([carrying.partnered, carrying.strandedLeft, carrying.dissolvedForRebuild], [[], [], []]);
     assert.deepEqual(carrying.result.summaries, inputs.summaries, 'the plan changes nothing: the drain carries s and merges the run');
+  });
+
+  it('holds a span-filling but unprovable root in the runtime and planner stray lists and preview', () => {
+    const p = new Probe().lay(RAGGED);
+    const bad = p.get('s/0/0');
+    bad.sourceIds.splice(1, 0, bad.sourceIds[0]!);
+    const inputs = { summaries: p.all as unknown as RepairSummary[], records: recordsOf(p.all), messages: messages(frontier(RAGGED).messages) };
+    const runtime = p.getStrandedSummaries().summaries;
+    const steps = p.previewCarries().steps;
+    assert.ok(runtime && !runtime.some((x) => x.id === 's'), 'unprovable root is held, not a stray awaiting a partner');
+    assert.ok(steps && !steps.some((x) => x.kind === 'carry' && x.id === 's'), 'preview never parents the root');
+    assert.ok(!strandedInStore(inputs).some((x) => x.id === 's'), 'planner holds the same root');
   });
 
   it('the planner\'s stray list matches the strategy\'s, with the option on and off', () => {

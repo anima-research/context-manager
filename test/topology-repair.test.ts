@@ -564,7 +564,7 @@ describe('planTopologyRepair', () => {
     }
   });
 
-  test('rebuild reads a stray above L1 as partnered by where its leaves stand, though its stored range is narrower', () => {
+  test('rebuild holds an upper root whose stored range is narrower than its leaves', () => {
     const P = tower('P', 0, 2, 2);
     const T = tower('T', 24, 2, 2);
     const N = tower('N', 40, 0, 1);
@@ -572,7 +572,8 @@ describe('planTopologyRepair', () => {
     const summaries = [...P.summaries, ...S, ...T.summaries, ...N.summaries];
     const records = [...P.records, rec('c-s0', 16, 19, 's0'), rec('c-s1', 20, 23, 's1'), ...T.records, ...N.records];
     const plan = planTopologyRepair({ summaries, records, messages: msgs(44) }, { mode: 'rebuild' });
-    assert.ok(plan.partnered.some((x) => x.id === 'S'), JSON.stringify([plan.partnered, plan.strandedLeft, plan.rangeChanges]));
+    assert.deepEqual(plan.partnered, [], 'cannot refold around an unprovable stray');
+    assert.deepEqual(plan.dissolvedForRebuild, []);
   });
 
   test('rebuild projects one L1 where two pending records share a message, as the drain compresses the first and refuses the second', () => {
@@ -586,7 +587,7 @@ describe('planTopologyRepair', () => {
     assert.deepEqual([both.partnered, both.strandedLeft], [first.partnered, first.strandedLeft]);
   });
 
-  test('rebuild reads a stray as partnered when the summaries above its level hold the messages it holds, though its range spans one it doesn\'t', () => {
+  test('rebuild holds an L1 whose span crosses a listed message it does not own', () => {
     const P = tower('P', 0, 1, 2);
     const T = tower('T', 13, 2, 2);
     const N = tower('N', 29, 0, 1);
@@ -594,7 +595,8 @@ describe('planTopologyRepair', () => {
     const summaries = [...P.summaries, S, ...T.summaries, ...N.summaries];
     const records = [...P.records, { ...rec('c-S', 8, 12, 'S'), sourceIds: S.sourceIds }, ...T.records, ...N.records];
     const plan = planTopologyRepair({ summaries, records, messages: msgs(33) }, { mode: 'rebuild' });
-    assert.equal(plan.partnered.find((x) => x.id === 'S')?.dissolved, 'P', JSON.stringify([plan.partnered, plan.strandedLeft]));
+    assert.deepEqual(plan.partnered, []);
+    assert.deepEqual(plan.dissolvedForRebuild, []);
   });
 
   test('rebuild passes over a side whose freed neighbour stays held, and frees the other', () => {
@@ -1097,13 +1099,12 @@ describe('a rebuild drained bottom up', () => {
     assert.deepEqual([s3?.reason, s3?.stale], ['a neighbour\'s tower holds a stale generation', ['s3old']], JSON.stringify(plan.strandedLeft));
   });
 
-  test('gives no partner to a stray that is a stale generation itself', () => {
+  test('holds a stale L1 generation out of the refold and stray list', () => {
     const summaries = [l1('s3old', 0, 0), l1('s3', 0, 0, 'Q3'), l1('Q3.0', 1, 1, 'Q3'), up('Q3', 2, ['s3', 'Q3.0'], 0, 1), l1('N', 2, 5)];
     const records = [rec('c-s3', 0, 0, 's3'), rec('c-Q3.0', 1, 1, 'Q3.0'), rec('c-N', 2, 5, 'N')];
     const plan = planTopologyRepair({ summaries, records, messages: msgs(6) }, { mode: 'rebuild', runs: { mergeThreshold: 2 } });
     assert.deepEqual(plan.dissolvedForRebuild, [], JSON.stringify(plan.partnered));
-    const old = plan.strandedLeft.find((x) => x.id === 's3old');
-    assert.deepEqual([old?.reason, old?.stale], ['a stale generation', ['s3old']], JSON.stringify(plan.strandedLeft));
+    assert.ok(!plan.strandedLeft.some((x) => x.id === 's3old'), JSON.stringify(plan.strandedLeft));
   });
 
   test('frees no tower that holds a stale generation further down, where an L2 stray would partner with what it frees', () => {
@@ -1118,7 +1119,7 @@ describe('a rebuild drained bottom up', () => {
     const plan = planTopologyRepair({ summaries, records, messages: msgs(26) }, { mode: 'rebuild', runs: { mergeThreshold: 2, mergeHoldSummaryIds: ['live'] } });
     assert.ok(!plan.dissolvedForRebuild.some((d) => d.id === 'T'), JSON.stringify(plan.dissolvedForRebuild));
     const s = plan.strandedLeft.find((x) => x.id === 'S');
-    assert.deepEqual([s?.reason, s?.stale], ['a neighbour\'s tower holds a stale generation', ['qold']], JSON.stringify(plan.strandedLeft));
+    assert.equal(s?.reason, 'no neighbour to free', 'the freed neighbour could not participate in a proven merge');
   });
 
   test('frees no tower that holds a stale generation in a branch other than the neighbour\'s', () => {

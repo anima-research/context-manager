@@ -393,6 +393,14 @@ describe('AutobiographicalStrategy — speculation cap does not deadlock (regres
     });
     const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane: membrane as any });
     const ids = [0, 1, 2].map((i) => strategy.seedL1(`s${i}`).id); // 3 unmerged > cap 2
+    // This strategy stubs merge execution. Persist the head's source
+    // records too, so queue reconciliation retains the fixture work.
+    for (const id of ['L2-a', 'L2-b']) {
+      (strategy as any).pushSummary({
+        id, level: 2, content: id, sourceLevel: 1, sourceIds: [ids[0]],
+        sourceRange: { first: 'x', last: 'x' }, tokens: 2, created: 1,
+      });
+    }
     (strategy as any).enqueueMerge({ level: 3, sourceIds: ['L2-a', 'L2-b'] }); // the head
     strategy.queueMerge(ids); // the L1 merge, behind it
     for (let i = 0; i < 5; i++) manager.addMessage('user', textBlock(`m-${i} hello world`));

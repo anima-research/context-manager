@@ -1842,16 +1842,22 @@ export interface KvUnifiedConfig {
    */
   engine?: 'auto' | 'subtree' | 'dag';
   /**
-   * How producible merges are measured against the live cut (see
-   * `KvUnifiedOptions.latentDemand.mode`). `joint` unless set to
-   * `individual`: one what-if solve with every candidate present, instead of
-   * two solves per candidate. The gain gating a demand is then the set's,
-   * measured once, and a compile with a merge backlog pays one extra solve.
-   * In either mode a merge in the merge quarantine is not a candidate: its
-   * request would be refused, and a joint cut that used it would hide the
-   * merge it would otherwise demand.
+   * How producible merges are measured for feasible-cut welfare (see
+   * `KvUnifiedOptions.latentDemand.mode`). `joint` (default) evaluates the
+   * candidate set in one what-if forest; `individual` evaluates candidates
+   * separately. A quarantined merge is not a welfare candidate.
+   * Pressure ignores this setting; see `pressureMergeMaxCandidates`.
    */
   latentDemandMode?: 'individual' | 'joint';
+  /**
+   * When no cut fits the nominal budget, evaluate up to this many individual
+   * minimum-token merge what-ifs per picker run (default 16; 0 disables).
+   * Applies to live and production-target picks, not feasible-cut welfare
+   * or threshold production. Bounds comparisons, not discovery or cut cost.
+   * Pressure can reoffer a now-legal authorization refusal, but cannot
+   * override provider quarantine or source holds.
+   */
+  pressureMergeMaxCandidates?: number;
   /**
    * What the thinking a change would drop is worth, in points per token,
    * on a compile for a model that binds thinking
@@ -2515,8 +2521,10 @@ export interface AutobiographicalConfig {
    * A kv-unified config that explicitly opts into gap handling
    * (`preserveGapBearingSummaries` or `treeifyNonContiguousSummaries`)
    * defaults to `'report'`: those stores are known to carry gaps.
-   * Independent of this policy, a merge that WOULD mint a crossed node is
-   * never executed: it is refused into the merge quarantine.
+   * Independent of this policy, topology is checked before dispatch and
+   * again before landing. Invalid groups enter merge quarantine. If the
+   * topology changes during a call, the provider may already have run, but
+   * the crossed parent is not written.
    */
   topologyPolicy?: 'reject' | 'report';
   /**

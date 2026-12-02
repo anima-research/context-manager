@@ -35,6 +35,10 @@ class Probe extends AutobiographicalStrategy {
       getAll: () => messageIds.map((id) => ({ id })),
     } as never);
   }
+  mergePositions(messageIds?: string[]): Map<string, number> {
+    if (messageIds) this.refreshStoreOrder(messageIds.map((id) => ({ id })));
+    return this.mergePositionIndex();
+  }
   mergeQueueLength(): number {
     return (this as unknown as { mergeQueue: unknown[] }).mergeQueue.length;
   }
@@ -72,6 +76,14 @@ function probe(): Probe {
   p.setChunks(Array.from({ length: 5000 }, (_, i) => `m-${i}`));
   return p;
 }
+
+test('merge position fallback is for no listing, not a supplied empty listing', () => {
+  const p = new Probe();
+  p.setChunks(['a', 'b']);
+  assert.deepEqual([...p.mergePositions()], [['a', 0], ['b', 1]]);
+  assert.deepEqual([...p.mergePositions(['a', 'b'])], [['a', 0], ['b', 1]]);
+  assert.deepEqual([...p.mergePositions([])], []);
+});
 
 test('contiguous run merges; a cross-era candidate is left out', () => {
   const p = probe();
