@@ -5048,15 +5048,17 @@ export class ContextManager {
    * makes the writes. Then `beforeSwitch` runs, where a host writes what
    * else the branch needs through `view` (such as other residents' states),
    * and a new manager with a cold strategy, on a view of the branch, reads
-   * it back: its rows must be the
-   * source's with the plan's edits and removals (rows appended after them
-   * are allowed), its window the source's without the removed rows, each
-   * row at its place, its summaries the source's without the plan's drops,
-   * and it must break no rule the source keeps (READBACK_MISMATCH,
-   * INVARIANT_BROKEN). Then, with no await between, the apply refuses
+   * it back. Then, with no await until the switch, the apply refuses
+   * (SOURCE_MOVED) where the target branch isn't the one it built, since
+   * the readback then read another branch. It refuses where the readback
+   * differs from the plan: its rows must be the source's with the plan's
+   * edits and removals (rows appended after them are allowed), its window
+   * the source's without the removed rows, each row at its place, its
+   * summaries the source's without the plan's drops, and it must break no
+   * rule the source keeps (READBACK_MISMATCH, INVARIANT_BROKEN). It refuses
    * (SOURCE_MOVED) unless the store is still on the source branch, at the
-   * head it was forked at, and the target branch is the one it built; and
-   * the store switches to the branch, in one checkpointed switch.
+   * head it was forked at. Then the store switches to the branch, in one
+   * checkpointed switch.
    *
    * It is for a history that nothing else writes while it runs: a write to
    * the source meanwhile refuses it, though the write itself stays on the
@@ -5186,21 +5188,23 @@ export class ContextManager {
         mismatches.push(...readerReadBackMismatches(plan, share, readerSource, readerWritten, stamp, stillInWindow));
         broken.push(...introducedAnomalies(readerBaseline, historyAnomalies(readerWritten)).map((a) => `reader ${namespace}: ${a.message}`));
       }
+      // Nothing awaits from here to the switch. A target that another write
+      // replaced is refused first: the readback read that branch, and
+      // deleteBuiltBranch deletes only the branch that the apply built.
+      const again = '; plan again once nothing else writes the history';
+      const built = this.store.listBranches().find((branch) => branch.name === targetBranch);
+      if (built?.id !== created.id) {
+        refuse('SOURCE_MOVED', `${targetBranch} was replaced or deleted while the apply built it, so the branch that the apply built is gone: ` +
+          `the apply doesn't switch, and it leaves any branch now named ${targetBranch}${again}`);
+      }
       const unswitched = `: the apply deletes ${targetBranch} and doesn't switch, and it wrote nothing to ${plan.sourceBranch}`;
       if (mismatches.length > 0) refuse('READBACK_MISMATCH', `${targetBranch} reads back other than planned: ${mismatches.join('; ')}${unswitched}`);
       if (broken.length > 0) refuse('INVARIANT_BROKEN', `${targetBranch} breaks rules ${plan.sourceBranch} keeps: ${broken.join('; ')}${unswitched}`);
-      const built = this.store.listBranches().find((branch) => branch.name === targetBranch);
-      const again = '; plan again once nothing else writes the history';
       const on = this.store.currentBranch();
       if (on.id !== sourceId || this.store.currentSequence() !== fromSequence) {
         refuse('SOURCE_MOVED', `the store moved while the apply built ${targetBranch}: ` + (
           on.id !== sourceId ? `it is on ${on.name}, not ${plan.sourceBranch}` : `${plan.sourceBranch} took records after sequence ${fromSequence}, which the branch doesn't hold`
         ) + `: the apply deletes ${targetBranch} and doesn't switch${again}`);
-      }
-      if (built?.id !== created.id) {
-        // deleteBuiltBranch deletes only the branch that the apply built.
-        refuse('SOURCE_MOVED', `${targetBranch} was replaced or deleted while the apply built it, so the branch that the apply built is gone: ` +
-          `the apply doesn't switch, and it leaves any branch now named ${targetBranch}${again}`);
       }
       builtHead = view.currentSequence();
       this.store.sync();

@@ -54,23 +54,24 @@
     didn't hold is the caller's, and stays.
   - `applyHistoryMutation(manifest, { targetBranch, expectedSourceBranch,
     expectedPlanSha256, by, strategy?, beforeSwitch?, readers?,
-    ignoreNamespaces? })` makes the
-    plan again and refuses a plan that drifted. It forks `targetBranch` from
-    the head with every state. A manager on that branch makes the writes,
-    with a fresh instance of the strategy
-    (`ContextStrategy.cloneForScratch`, or `strategy`). After
-    `beforeSwitch`, a new manager with a cold strategy reads the branch back,
-    on a view of it. The rows must be the
-    source's, with the plan's edits and removals. A presented window must
-    hold the source window's rows, less the removed ones, each at its place.
-    The summaries must be the source's, with the plan's summary edits and
-    drops. Otherwise the apply refuses (`READBACK_MISMATCH`). New rows after the source's rows are allowed,
-    such as a notice that `beforeSwitch` writes. The apply also refuses an
-    anomaly that the source didn't have (`INVARIANT_BROKEN`). Where the
-    build and the readback pass, it refuses a source that moved while the
-    branch was built (`SOURCE_MOVED`): a record written to the source, the
-    store on another branch, or the target branch replaced. Only then does
-    it switch the store to the branch.
+    ignoreNamespaces? })` makes the plan again and refuses a plan that
+    drifted. It forks `targetBranch` from the head with every state. A
+    manager on that branch makes the writes, with a fresh instance of the
+    strategy (`ContextStrategy.cloneForScratch`, or `strategy`). After
+    `beforeSwitch`, a new manager with a cold strategy reads the branch
+    back, on a view of it. The rows must be the source's, with the plan's
+    edits and removals. A presented window must hold the source window's
+    rows, less the removed ones, each at its place. The summaries must be
+    the source's, with the plan's summary edits and drops. Otherwise the
+    apply refuses (`READBACK_MISMATCH`). New rows after the source's rows
+    are allowed, such as a notice that `beforeSwitch` writes. The apply also
+    refuses an anomaly that the source didn't have (`INVARIANT_BROKEN`). It
+    refuses a target branch that another write replaced while it was built
+    (`SOURCE_MOVED`), before it weighs the readback, since the readback then
+    read that other branch. Where the build and the readback pass, it
+    refuses a source that moved while the branch was built (`SOURCE_MOVED`):
+    a record written to the source, or the store on another branch. Only
+    then does it switch the store to the branch.
   - The preview and the apply refuse, before they write anything, a `by`
     whose `by` is blank or isn't a string, and a call made while the
     manager stores the shards of a sharded `addMessage`. The apply refuses
