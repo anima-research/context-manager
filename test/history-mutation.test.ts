@@ -497,6 +497,32 @@ describe('history mutation', () => {
       }), (error: unknown) => refusedWith('SOURCE_MOVED')(error) && /^surgery\/replaced was replaced or deleted while the apply built it, so the branch that the apply built is gone: the apply doesn't switch, and it leaves any branch now named surgery\/replaced; plan again once nothing else writes the history$/.test((error as Error).message));
       assert.ok(branchNames(manager).includes('surgery/replaced'), 'a branch the apply didn\'t build is not deleted');
 
+      const replaced = (name: string) => (error: unknown) =>
+        refusedWith('SOURCE_MOVED')(error) &&
+        new RegExp(`^${name.replace('/', '\\/')} was replaced or deleted while the apply built it, so the branch that the apply built is gone: the apply doesn't switch, and it leaves any branch now named ${name.replace('/', '\\/')}; plan again once nothing else writes the history$`).test((error as Error).message);
+      const again = manager.planHistoryMutation(manifest);
+      await assert.rejects(manager.applyHistoryMutation(manifest, {
+        targetBranch: 'surgery/swapped', expectedSourceBranch: 'main', expectedPlanSha256: again.planSha256, by: { by: 'operator' },
+        beforeSwitch: async () => {
+          const store = manager.getStore();
+          store.deleteBranch('surgery/swapped');
+          store.createBranch('surgery/swapped', 'main');
+        },
+      }), replaced('surgery/swapped'), 'a target replaced by a branch that reads back otherwise is refused as replaced, not as a readback mismatch');
+      assert.ok(branchNames(manager).includes('surgery/swapped'), 'the replacement stays');
+
+      await assert.rejects(manager.applyHistoryMutation(manifest, {
+        targetBranch: 'surgery/both', expectedSourceBranch: 'main', expectedPlanSha256: again.planSha256, by: { by: 'operator' },
+        beforeSwitch: async () => {
+          const store = manager.getStore();
+          store.createBranch('copy-both', 'surgery/both');
+          store.deleteBranch('surgery/both');
+          store.createBranch('surgery/both', 'copy-both');
+          manager.addMessage('User', [{ type: 'text', text: 'a message that came in meanwhile, too' }]);
+        },
+      }), replaced('surgery/both'), 'a replaced target is refused as replaced where the source moved too');
+      assert.ok(branchNames(manager).includes('surgery/both'), 'the replacement stays');
+
       manager.getStore().createBranch('elsewhere', 'main');
       await assert.rejects(manager.applyHistoryMutation(manifest, {
         targetBranch: 'surgery/moved', expectedSourceBranch: 'main', expectedPlanSha256: replanned.planSha256, by: { by: 'operator' },
@@ -1747,7 +1773,13 @@ describe('history mutation', () => {
         return withBranchFileBlocked(path, () => native(name));
       };
       try {
-        await assert.rejects(manager.applyHistoryMutation(manifest, { targetBranch: 'surgery/undone', expectedSourceBranch: 'main', expectedPlanSha256: plan.planSha256, by: { by: 'operator' } }));
+        await assert.rejects(
+          manager.applyHistoryMutation(manifest, { targetBranch: 'surgery/undone', expectedSourceBranch: 'main', expectedPlanSha256: plan.planSha256, by: { by: 'operator' } }),
+          (error: unknown) =>
+            error instanceof Error &&
+            /^the apply's switch to branch surgery\/undone, after which the store isn't on that branch, threw, and that branch is deleted: the mutation wrote nothing to the source branch: /.test(error.message) &&
+            error.cause instanceof Error && !(error.cause instanceof HistoryMutationError),
+        );
       } finally {
         store.switchBranch = native;
       }
