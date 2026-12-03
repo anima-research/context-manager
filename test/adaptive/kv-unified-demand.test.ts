@@ -389,3 +389,64 @@ test('pressure demand uses whole-cut relief rather than immediate child recall s
   assert.deepEqual(held.produced, [], 'the only measured group cannot shrink the actual cut');
   assert.equal(blocked.lastTimings?.demandSolves, 1, 'bound hypothetical minimum cuts');
 });
+
+/** a0..a1 under the L2 `A`, w under the lone L1 `W`, b0..b1 under the L2 `B`.
+ * The host has carried W up to L2 as `carry`, an entry the inputs leave out
+ * (a select reads W in its place), so its pressure group is [A, carry, B]. */
+function carriedWall() {
+  const chronicle = new MockChronicle({ recallPairTokens: 60, mergeThreshold: 2 });
+  const l2 = (ids: string[]) => {
+    for (const id of ids) chronicle.addChunk({ id, rawTokens: 100 });
+    return chronicle.produceUpper(2, ids.map((id) => chronicle.produceL1([id]).id)).id;
+  };
+  const a = l2(['a0', 'a1']);
+  chronicle.addChunk({ id: 'w', rawTokens: 100 });
+  const w = chronicle.produceL1(['w']).id;
+  const b = l2(['b0', 'b1']);
+  return { inputs: inputsOf(chronicle), a, w, b };
+}
+
+function carriedPressure(group: (ids: { a: string; w: string; b: string }) => string[]) {
+  const { inputs, ...ids } = carriedWall();
+  assert.ok(![...inputs.summaries.keys()].includes('carry'), 'premise: the inputs list W, not the carry');
+  const strategy = new KvUnifiedStrategy({
+    policy: POLICY, ...GRID, labelCeiling: 1,
+    latentDemand: {
+      mergeThreshold: 2, fallbackRecallTokens: 40, maxCandidates: 4,
+      pressureGroups: () => [group(ids)],
+      standsFor: (id) => (id === 'carry' ? { id: ids.w, level: 2 } : undefined),
+    },
+  });
+  const cut = strategy.solve(inputs, { totalBudget: 100, targetBudget: 90, slack: 0.1 });
+  assert.equal(cut.exhausted, true, 'premise: no cut fits, so pressure demand runs');
+  return { cut, strategy, ...ids };
+}
+
+test('a pressure group naming a carried summary is priced over the summary it carries and requested under its own ids', () => {
+  const { cut, strategy, a, b } = carriedPressure(({ a, b }) => [a, 'carry', b]);
+  assert.deepEqual(cut.produced, [{
+    level: 3,
+    range: { firstChunkId: 'a0', lastChunkId: 'b1' },
+    sourceIds: [a, 'carry', b],
+  }]);
+  assert.equal(strategy.lastTimings?.demandSolves, 1);
+});
+
+test('a pressure group with a member the inputs list under no id is still dropped', () => {
+  const { cut, strategy } = carriedPressure(({ a, b }) => [a, 'missing', b]);
+  assert.deepEqual(cut.produced, []);
+  assert.equal(strategy.lastTimings?.demandSolves, 0, 'the group is never simulated');
+});
+
+test('a pressure group naming both a carry and the summary it carries is dropped, not counted twice', () => {
+  const { cut, strategy } = carriedPressure(({ a, w, b }) => [a, 'carry', w, b]);
+  assert.deepEqual(cut.produced, []);
+  assert.equal(strategy.lastTimings?.demandSolves, 0);
+});
+
+test('a carried member is read at the level the host merges it at, so a group of mixed levels is dropped', () => {
+  // W itself is level 1 beside two L2s: no level-uniform group.
+  const { cut, strategy } = carriedPressure(({ a, w, b }) => [a, w, b]);
+  assert.deepEqual(cut.produced, []);
+  assert.equal(strategy.lastTimings?.demandSolves, 0);
+});
