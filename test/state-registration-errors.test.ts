@@ -16,6 +16,7 @@ const stateIds = [
   'autobio:summaries',
   'autobio:chunks',
   'kvunified:presentation-receipt',
+  'kvunified:presentation-leaf-base',
   'autobio:counter',
   'autobio:mergeQueue',
   'autobio:merge-quarantine',

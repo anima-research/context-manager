@@ -98,6 +98,47 @@ export interface SerializedReceiptChainV2 {
 
 export type SerializedReceiptChain = SerializedReceiptChainV1 | SerializedReceiptChainV2;
 
+/** The persisted form written since format 3: the receipt slot no longer
+ * carries the leaf table. The table lives in a second slot (the leaf base,
+ * `SerializedLeafBase`), rewritten only at compaction; the receipt slot names
+ * which base it builds on and carries the change lists of every presentation
+ * accepted since, oldest first. A write therefore costs O(changes since the
+ * last compaction) instead of O(leaves).
+ *
+ * Restoring takes the base whose `receiptHash` is `leafBase.receiptHash` and
+ * applies `leafDeltas`. A base whose `receiptHash` is instead the head's own
+ * is the table AT the head, written by a compaction whose follow-up receipt
+ * write did not land; it is used as is. Every prefix of the write sequence
+ * `persist` issues restores to the chain as of its last receipt write. */
+export interface SerializedReceiptChainV3 {
+  format: 3;
+  head: SerializedReceiptHead | null;
+  leafBase: { receiptHash: string | null };
+  leafDeltas: LeafRun[][];
+  cache: ProviderCacheReference | null;
+  settledSubmissionIds: string[];
+  wireReceipt: ObservedCacheWireReceipt | null;
+}
+
+/** The leaf table at one head receipt (`receiptHash`; null before any). */
+export interface SerializedLeafBase {
+  format: 3;
+  receiptHash: string | null;
+  leafRuns: LeafRun[];
+}
+
+/** Where `KvUnifiedReceiptChain.persist` writes: the receipt slot or the
+ * leaf-base slot. Writes run in the order given and each must be durable
+ * before the next is issued; a write that throws stops the sequence and
+ * leaves the chain to resend what it had not confirmed. */
+export type ReceiptPersistTarget = 'receipt' | 'base';
+
+/** A compaction is due once the change lists, multiplied by their count,
+ * exceed twice the base: the square-root rule that minimises base rewrites
+ * plus receipt growth per accepted change. Bounded by count as well, so a
+ * restore never replays more than this many lists. */
+export const MAX_PERSISTED_LEAF_DELTAS = 256;
+
 /** Settled submission ids are only consulted to make a late accept/fail for
  * an already-settled flight a no-op; the persisted form always carried the
  * last 256, this bounds the in-memory set the same way. */
@@ -113,6 +154,14 @@ export class KvUnifiedReceiptChain {
   private wireReceiptValue: ObservedCacheWireReceipt | null;
   private pending: (Omit<PendingPresentationSubmission, 'leaves'> & { leaves: Map<ChunkId, PresentedLeaf> }) | null = null;
   private settled = new Set<string>();
+  /** Format-3 persistence: the leaf base the persisted receipt builds on
+   * (null until one is written in this chain's lifetime, or restored), the
+   * encoded change lists persisted on top of it, and the change lists of
+   * presentations accepted since the last receipt write. */
+  private persistedBase: { receiptHash: string | null; bytes: number } | null = null;
+  private persistedDeltas: LeafRun[][] = [];
+  private persistedDeltaBytes = 0;
+  private unpersistedDeltas: PresentationDelta[][] = [];
 
   constructor(snapshot?: ReceiptChainSnapshot) {
     this.headValue = snapshot?.head ?? null;
@@ -226,6 +275,7 @@ export class KvUnifiedReceiptChain {
     // `begin` already copied the submission's leaves into `pending`, which
     // nothing else references, so the chain takes that map as its own.
     this.leavesValue = pending.leaves;
+    this.unpersistedDeltas.push(changes);
     return { presentationAdvanced: true, duplicate: false };
   }
 
@@ -253,6 +303,123 @@ export class KvUnifiedReceiptChain {
       format: 2,
       head: this.headValue ? serializeHead(this.headValue) : null,
       leafRuns: encodeLeafRuns(this.leavesValue),
+      cache: this.cacheValue,
+      settledSubmissionIds: [...this.settled].slice(-SETTLED_RETAINED),
+      wireReceipt: this.wireReceiptValue,
+    };
+  }
+
+  /** Restore a chain from its receipt slot, reading the leaf-base slot only
+   * for a format-3 receipt. Formats 1 and 2 restore as `deserialize` does,
+   * and their first `persist` writes a leaf base before the format-3 receipt,
+   * so a crash between the two leaves the older receipt (which ignores the
+   * base slot) in force. A format-3 receipt whose base slot holds neither
+   * the base it names nor the table at its head throws, as any other
+   * malformed receipt does (#97). */
+  static restore(value: unknown, readBase: () => unknown): KvUnifiedReceiptChain {
+    if (!isRecord(value) || value.format !== 3) {
+      return KvUnifiedReceiptChain.deserialize(value as unknown as SerializedReceiptChain);
+    }
+    const receipt = value as unknown as SerializedReceiptChainV3;
+    const baseRef = receipt.leafBase as unknown;
+    if (!isRecord(baseRef) || !isHashOrNull(baseRef.receiptHash)) {
+      throw new Error('kv-unified receipt: format 3 without a leafBase reference');
+    }
+    if (!Array.isArray(receipt.leafDeltas)) {
+      throw new Error('kv-unified receipt: format 3 without a leafDeltas array');
+    }
+    const head = receipt.head == null ? null : deserializeHead(receipt.head);
+    const base = readBase();
+    if (!isRecord(base) || base.format !== 3 || !isHashOrNull(base.receiptHash) || !Array.isArray(base.leafRuns)) {
+      throw new Error('kv-unified receipt: format 3, but the leaf-base slot holds no format-3 leaf table');
+    }
+    const baseRuns = base.leafRuns as LeafRun[];
+    const leaves = decodeLeafTable(baseRuns);
+    let deltas: LeafRun[][];
+    if (base.receiptHash === baseRef.receiptHash) {
+      receipt.leafDeltas.forEach((runs, i) => applyLeafDelta(leaves, runs, i));
+      deltas = receipt.leafDeltas;
+    } else if (base.receiptHash === (head?.receiptHash ?? null)) {
+      // A compaction wrote the table at the head; its receipt write didn't land.
+      deltas = [];
+    } else {
+      throw new Error(
+        `kv-unified receipt: the leaf base is the table at receipt ${String(base.receiptHash)}, ` +
+          `but the receipt builds on ${String(baseRef.receiptHash)} (head ${String(head?.receiptHash ?? null)})`,
+      );
+    }
+    const chain = new KvUnifiedReceiptChain({
+      head,
+      leaves,
+      cache: receipt.cache ?? null,
+      wireReceipt: receipt.wireReceipt ?? null,
+    });
+    const settled = Array.isArray(receipt.settledSubmissionIds) ? receipt.settledSubmissionIds : [];
+    chain.settled = new Set(settled.filter((id): id is string => typeof id === 'string').slice(-SETTLED_RETAINED));
+    chain.persistedBase = { receiptHash: base.receiptHash as string | null, bytes: JSON.stringify(baseRuns).length };
+    chain.persistedDeltas = deltas;
+    chain.persistedDeltaBytes = deltas.reduce((sum, runs) => sum + JSON.stringify(runs).length, 0);
+    return chain;
+  }
+
+  /** Persist the chain in format 3 through `write`, in order: normally one
+   * receipt write carrying the change lists accepted since the last leaf
+   * base; when a compaction is due (or no base has been written yet) the
+   * table at the head goes to the base slot, followed by a receipt with no
+   * change lists. The chain's record of what is persisted advances after
+   * each write returns, so a write that throws is retried, whole, by the
+   * next call. */
+  persist(write: (target: ReceiptPersistTarget, value: SerializedReceiptChainV3 | SerializedLeafBase) => void): void {
+    const base = this.persistedBase;
+    if (base === null) {
+      this.persistBase(write);
+      return;
+    }
+    let deltas = this.persistedDeltas;
+    let deltaBytes = this.persistedDeltaBytes;
+    if (this.unpersistedDeltas.length > 0) {
+      const fresh = this.unpersistedDeltas.map((changes) => encodeLeafRuns(changes.map((c) => [c.leafId, c.value] as const)));
+      deltas = [...deltas, ...fresh];
+      deltaBytes += fresh.reduce((sum, runs) => sum + JSON.stringify(runs).length, 0);
+    }
+    write('receipt', this.serializeV3(base.receiptHash, deltas));
+    this.persistedDeltas = deltas;
+    this.persistedDeltaBytes = deltaBytes;
+    this.unpersistedDeltas = [];
+    if (deltas.length >= MAX_PERSISTED_LEAF_DELTAS || deltaBytes * deltas.length > 2 * base.bytes) {
+      this.persistBase(write);
+    }
+  }
+
+  /** Size of the persisted form, for tests and diagnostics: the leaf base
+   * and the change lists the receipt carries on top of it. */
+  get persistedLeafState(): { baseReceiptHash: string | null; baseBytes: number; deltas: number; deltaBytes: number } | null {
+    const base = this.persistedBase;
+    return base === null
+      ? null
+      : { baseReceiptHash: base.receiptHash, baseBytes: base.bytes, deltas: this.persistedDeltas.length, deltaBytes: this.persistedDeltaBytes };
+  }
+
+  private persistBase(write: (target: ReceiptPersistTarget, value: SerializedReceiptChainV3 | SerializedLeafBase) => void): void {
+    const receiptHash = this.headValue?.receiptHash ?? null;
+    const leafRuns = encodeLeafRuns(this.leavesValue);
+    write('base', { format: 3, receiptHash, leafRuns });
+    // The base slot now holds the table at the head. Any receipt written from
+    // here on must build on it, whether or not the next write lands: the
+    // receipt still in the slot restores from it through its head.
+    this.persistedBase = { receiptHash, bytes: JSON.stringify(leafRuns).length };
+    this.persistedDeltas = [];
+    this.persistedDeltaBytes = 0;
+    this.unpersistedDeltas = [];
+    write('receipt', this.serializeV3(receiptHash, []));
+  }
+
+  private serializeV3(baseReceiptHash: string | null, leafDeltas: LeafRun[][]): SerializedReceiptChainV3 {
+    return {
+      format: 3,
+      head: this.headValue ? serializeHead(this.headValue) : null,
+      leafBase: { receiptHash: baseReceiptHash },
+      leafDeltas,
       cache: this.cacheValue,
       settledSubmissionIds: [...this.settled].slice(-SETTLED_RETAINED),
       wireReceipt: this.wireReceiptValue,
@@ -484,6 +651,20 @@ export function decodeLeafRuns(
     }
   });
   return out;
+}
+
+function isHashOrNull(value: unknown): value is string | null {
+  return value === null || (typeof value === 'string' && value.length > 0);
+}
+
+/** Apply one persisted change list (a receipt's `changes`, run-length
+ * encoded) to a leaf table: a null value removes the leaf. */
+function applyLeafDelta(leaves: Map<ChunkId, PresentedLeaf>, runs: unknown, index: number): void {
+  if (!Array.isArray(runs)) throw new Error(`kv-unified receipt: leaf delta ${index} is not an array of runs`);
+  for (const [id, value] of decodeLeafRuns(runs as LeafRun[])) {
+    if (value === null) leaves.delete(id);
+    else leaves.set(id, value);
+  }
 }
 
 function decodeLeafTable(runs: readonly LeafRun[]): Map<ChunkId, PresentedLeaf> {

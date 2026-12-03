@@ -441,3 +441,144 @@ test('a legacy chain carrying a format-2 head (rollback, then upgrade) loads and
   const broken = { ...rolledBack, head: { ...v2.head, changeRuns: undefined } };
   assert.throws(() => KvUnifiedReceiptChain.deserialize(JSON.parse(JSON.stringify(broken))), /malformed head receipt/);
 });
+
+// ---------------------------------------------------------------------------
+// Format 3: the leaf table in its own slot, rewritten only at compaction.
+// ---------------------------------------------------------------------------
+
+type Slots = { receipt: unknown; base: unknown };
+type Write = { target: 'receipt' | 'base'; value: unknown };
+
+const sortedLeaves = (m: ReadonlyMap<string, PresentedLeaf>) => [...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+const viaJson = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+const restoreFrom = (slots: Slots) => KvUnifiedReceiptChain.restore(viaJson(slots.receipt), () => viaJson(slots.base ?? null));
+
+/** A long-session-shaped table: big folded runs plus a raw tail. */
+function sessionTable(n: number): Map<string, PresentedLeaf> {
+  const table = new Map<string, PresentedLeaf>();
+  for (let i = 0; i < n; i++) {
+    table.set(String(i), i < n - 40 ? leaf(`summary:L3-${Math.floor(i / 97)}`, 3, 1) : leaf(`raw:${i}`, 0, 1));
+  }
+  return table;
+}
+
+/** Drive a chain through `turns` accepts: every third repeats the layout (a
+ * keepalive / tool-loop call, which doesn't advance), the rest append two raw
+ * leaves and fold a few, and every 25th folds the whole raw tail. Calls
+ * `afterAccept` after each settled call. */
+function drive(chain: KvUnifiedReceiptChain, start: Map<string, PresentedLeaf>, turns: number, afterAccept: (turn: number) => void): void {
+  let table = new Map(start);
+  let next = table.size;
+  let layout = 0;
+  for (let turn = 1; turn <= turns; turn++) {
+    if (turn % 3 !== 0) {
+      table = new Map(table);
+      table.set(String(next), leaf(`raw:${next}`, 0, turn));
+      table.set(String(next + 1), leaf(`raw:${next + 1}`, 0, turn));
+      next += 2;
+      if (turn % 25 === 0) {
+        for (const [id, l] of table) if (l.level === 0) table.set(id, leaf(`summary:L1-${turn}`, 1, turn));
+      } else if (turn % 2 === 0) {
+        table.set(String(next - 9), leaf(`summary:L1-${turn}`, 1, turn));
+      }
+      layout++;
+    }
+    chain.begin({ submissionId: `s${turn}`, requestHash: `r${turn}`, layoutHash: `l${layout}`, leaves: table });
+    chain.accept(`s${turn}`, turn, { immutablePrefixHash: 'p', layout: { totalTokens: turn, units: [] }, markers: [] } as never);
+    afterAccept(turn);
+  }
+}
+
+test('format 3 writes the leaf table only at compaction, and every persisted state restores the live chain', () => {
+  const chain = new KvUnifiedReceiptChain();
+  const slots: Slots = { receipt: null, base: null };
+  const writes: Write[] = [];
+  const write = (target: 'receipt' | 'base', value: unknown) => {
+    writes.push({ target, value });
+    slots[target] = viaJson(value);
+  };
+  let fullBytes = 0;
+  let receiptBytes = 0;
+  drive(chain, sessionTable(5000), 300, () => {
+    const before = writes.length;
+    chain.persist(write);
+    fullBytes += JSON.stringify(chain.serialize()).length;
+    for (const w of writes.slice(before)) receiptBytes += JSON.stringify(w.value).length;
+    const restored = restoreFrom(slots);
+    assert.deepEqual(restored.head, chain.head);
+    assert.deepEqual(restored.cache, chain.cache);
+    assert.deepEqual(sortedLeaves(restored.leaves), sortedLeaves(chain.leaves));
+  });
+  const bases = writes.filter((w) => w.target === 'base').length;
+  assert.equal(writes[0].target, 'base', 'a chain with no base writes one first');
+  assert.ok(bases >= 2 && bases <= 30, `the table is rewritten at compactions only (${bases} of 300 calls)`);
+  assert.ok(receiptBytes * 4 < fullBytes, `format 3 wrote ${receiptBytes} B where rewriting the table wrote ${fullBytes} B`);
+  const persisted = chain.persistedLeafState!;
+  assert.ok(persisted.deltas < 256 && persisted.deltaBytes * persisted.deltas <= 2 * persisted.baseBytes);
+});
+
+test('format 3 restores after a crash at any point in its write sequence, starting from a format-2 receipt', () => {
+  const chain = new KvUnifiedReceiptChain();
+  chain.begin({ submissionId: 's0', requestHash: 'r0', layoutHash: 'l-start', leaves: sessionTable(800) });
+  chain.accept('s0', 0, null);
+  const initial: Slots = { receipt: viaJson(chain.serialize()), base: null };
+  const leavesAt = new Map<string | null, ReturnType<typeof sortedLeaves>>([[chain.head!.receiptHash, sortedLeaves(chain.leaves)]]);
+  const writes: Write[] = [];
+  drive(chain, chain.leaves as Map<string, PresentedLeaf>, 120, () => {
+    leavesAt.set(chain.head?.receiptHash ?? null, sortedLeaves(chain.leaves));
+    chain.persist((target, value) => writes.push({ target, value: viaJson(value) }));
+  });
+  assert.ok(writes.filter((w) => w.target === 'base').length >= 2, 'premise: compactions happened');
+  // Each prefix of the writes is what a crash after that write leaves on disk.
+  const slots: Slots = { ...initial };
+  for (let i = 0; i <= writes.length; i++) {
+    if (i > 0) slots[writes[i - 1].target] = writes[i - 1].value;
+    const restored = restoreFrom(slots);
+    const hash = restored.head?.receiptHash ?? null;
+    assert.equal(hash, (slots.receipt as { head: { receiptHash: string } }).head.receiptHash, `after write ${i}: the head in the slot`);
+    assert.deepEqual(sortedLeaves(restored.leaves), leavesAt.get(hash), `after write ${i}: the table at that head`);
+  }
+});
+
+test('format 3 resends what a failed write did not confirm', () => {
+  for (let failAt = 0; failAt < 12; failAt++) {
+    const chain = new KvUnifiedReceiptChain();
+    const slots: Slots = { receipt: null, base: null };
+    let n = 0;
+    const write = (target: 'receipt' | 'base', value: unknown) => {
+      if (n++ === failAt) throw new Error('injected write failure');
+      slots[target] = viaJson(value);
+    };
+    let failures = 0;
+    drive(chain, sessionTable(300), 60, () => {
+      try {
+        chain.persist(write);
+      } catch {
+        failures++;
+        return; // the chain stays live; the next call persists again
+      }
+      const restored = restoreFrom(slots);
+      assert.deepEqual(restored.head, chain.head, `failAt ${failAt}`);
+      assert.deepEqual(sortedLeaves(restored.leaves), sortedLeaves(chain.leaves), `failAt ${failAt}`);
+    });
+    assert.equal(failures, 1, 'premise: one write failed');
+  }
+});
+
+test('format 3 refuses a receipt its leaf-base slot cannot restore', () => {
+  const chain = new KvUnifiedReceiptChain();
+  const slots: Slots = { receipt: null, base: null };
+  const write = (target: 'receipt' | 'base', value: unknown) => { slots[target] = viaJson(value); };
+  drive(chain, sessionTable(50), 4, () => chain.persist(write));
+  const receipt = slots.receipt as Record<string, unknown>;
+  const base = slots.base as Record<string, unknown>;
+  const bad = (s: Slots, re: RegExp) => assert.throws(() => restoreFrom(s), re);
+  bad({ receipt, base: null }, /holds no format-3 leaf table/);
+  bad({ receipt, base: { ...base, format: 2 } }, /holds no format-3 leaf table/);
+  bad({ receipt, base: { ...base, receiptHash: 'another' } }, /leaf base is the table at receipt another/);
+  bad({ receipt: { ...receipt, leafBase: undefined }, base }, /without a leafBase reference/);
+  bad({ receipt: { ...receipt, leafDeltas: {} }, base }, /without a leafDeltas array/);
+  bad({ receipt: { ...receipt, leafBase: { receiptHash: 'h' }, leafDeltas: [{}] }, base: { ...base, receiptHash: 'h' } }, /leaf delta 0 is not an array/);
+  // `deserialize` alone never restores format 3: it has no leaf table.
+  assert.throws(() => KvUnifiedReceiptChain.deserialize(receipt as never), /unknown persisted shape \(format 3\)/);
+});
