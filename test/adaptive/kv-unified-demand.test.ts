@@ -406,15 +406,19 @@ function carriedWall() {
   return { inputs: inputsOf(chronicle), a, w, b };
 }
 
-function carriedPressure(group: (ids: { a: string; w: string; b: string }) => string[]) {
-  const { inputs, ...ids } = carriedWall();
-  assert.ok(![...inputs.summaries.keys()].includes('carry'), 'premise: the inputs list W, not the carry');
+function carriedPressure(
+  group: (ids: { a: string; w: string; b: string }) => string[],
+  built: { inputs: PickerInputs; a: string; w: string; b: string } = carriedWall(),
+  standsFor: (id: string) => { id: string; level: number } | undefined = (id) => (id === 'carry' ? { id: built.w, level: 2 } : undefined),
+) {
+  const { inputs, ...ids } = built;
+  assert.ok(![...inputs.summaries.keys()].some((id) => id.startsWith('carry')), 'premise: the inputs list W, not a carry');
   const strategy = new KvUnifiedStrategy({
     policy: POLICY, ...GRID, labelCeiling: 1,
     latentDemand: {
       mergeThreshold: 2, fallbackRecallTokens: 40, maxCandidates: 4,
       pressureGroups: () => [group(ids)],
-      standsFor: (id) => (id === 'carry' ? { id: ids.w, level: 2 } : undefined),
+      standsFor,
     },
   });
   const cut = strategy.solve(inputs, { totalBudget: 100, targetBudget: 90, slack: 0.1 });
@@ -449,4 +453,54 @@ test('a carried member is read at the level the host merges it at, so a group of
   const { cut, strategy } = carriedPressure(({ a, w, b }) => [a, w, b]);
   assert.deepEqual(cut.produced, []);
   assert.equal(strategy.lastTimings?.demandSolves, 0);
+});
+
+test('a carry of a carry is priced over the summary at the end of the chain and requested a level above the outer carry', () => {
+  // a0..a3 under the L3 `A`, w under the lone L1 `W`, b0..b3 under the L3 `B`.
+  // The host carried W to L2 and that carry to L3 (`carry3`); the inputs
+  // list W alone, and standsFor resolves the outer carry to W at level 3.
+  const chronicle = new MockChronicle({ recallPairTokens: 60, mergeThreshold: 2 });
+  const l2 = (ids: string[]) => {
+    for (const id of ids) chronicle.addChunk({ id, rawTokens: 100 });
+    return chronicle.produceUpper(2, ids.map((id) => chronicle.produceL1([id]).id)).id;
+  };
+  const l3 = (p: string) => chronicle.produceUpper(3, [l2([`${p}0`, `${p}1`]), l2([`${p}2`, `${p}3`])]).id;
+  const a = l3('a');
+  chronicle.addChunk({ id: 'w', rawTokens: 100 });
+  const w = chronicle.produceL1(['w']).id;
+  const b = l3('b');
+  const { cut, strategy } = carriedPressure(
+    ({ a, b }) => [a, 'carry3', b],
+    { inputs: inputsOf(chronicle), a, w, b },
+    (id) => (id === 'carry3' ? { id: w, level: 3 } : undefined),
+  );
+  assert.deepEqual(cut.produced, [{
+    level: 4,
+    range: { firstChunkId: 'a0', lastChunkId: 'b3' },
+    sourceIds: [a, 'carry3', b],
+  }]);
+  assert.equal(strategy.lastTimings?.demandSolves, 1);
+});
+
+test('a carry listed twice is dropped by contiguity alone: its members agree on level, but name one range twice', () => {
+  // Both members stand for W at level 2, beside two L2s, so only the
+  // sequence check sees that the group repeats W.
+  const { cut, strategy } = carriedPressure(({ a, b }) => [a, 'carry', 'carry', b]);
+  assert.deepEqual(cut.produced, []);
+  assert.equal(strategy.lastTimings?.demandSolves, 0, 'the group is never simulated');
+});
+
+test('a carry beside a summary of its forest level but not its own is dropped at the effective level', () => {
+  // a0..a1 under the L2 `A`, w under the L1 `W` carried to L2, c under the
+  // L1 `C`. W and C share a forest level (1), but the carry merges at 2.
+  const chronicle = new MockChronicle({ recallPairTokens: 60, mergeThreshold: 2 });
+  for (const id of ['a0', 'a1']) chronicle.addChunk({ id, rawTokens: 100 });
+  const a = chronicle.produceUpper(2, ['a0', 'a1'].map((id) => chronicle.produceL1([id]).id)).id;
+  chronicle.addChunk({ id: 'w', rawTokens: 100 });
+  const w = chronicle.produceL1(['w']).id;
+  chronicle.addChunk({ id: 'c', rawTokens: 100 });
+  const c = chronicle.produceL1(['c']).id;
+  const { cut, strategy } = carriedPressure(() => ['carry', c], { inputs: inputsOf(chronicle), a, w, b: c });
+  assert.deepEqual(cut.produced, []);
+  assert.equal(strategy.lastTimings?.demandSolves, 0, 'the group is never simulated');
 });

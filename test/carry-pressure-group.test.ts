@@ -40,13 +40,28 @@ class Fixture extends AutobiographicalStrategy {
       sourceIds: [leaf], sourceRange: { first: leaf, last: leaf }, created: 0, ...(parentId ? { parentId } : {}),
     } as SummaryEntry);
   }
-  seedL2(id: string, first: string, last: string): void {
+  seedL2(id: string, first: string, last: string, parentId?: string): void {
     this.seedL1(`${id}/a`, first, id);
     this.seedL1(`${id}/b`, last, id);
     this.pushSummary({
       id, level: 2, content: 'memory '.repeat(70), tokens: 70, sourceLevel: 1,
-      sourceIds: [`${id}/a`, `${id}/b`], sourceRange: { first, last }, created: 0,
+      sourceIds: [`${id}/a`, `${id}/b`], sourceRange: { first, last }, created: 0, ...(parentId ? { parentId } : {}),
     } as SummaryEntry);
+  }
+  seedL3(id: string, leaves: readonly [string, string, string, string]): void {
+    this.seedL2(`${id}/x`, leaves[0], leaves[1], id);
+    this.seedL2(`${id}/y`, leaves[2], leaves[3], id);
+    this.pushSummary({
+      id, level: 3, content: 'memory '.repeat(70), tokens: 70, sourceLevel: 2,
+      sourceIds: [`${id}/x`, `${id}/y`], sourceRange: { first: leaves[0], last: leaves[3] }, created: 0,
+    } as SummaryEntry);
+  }
+  /** An entry that carries `from` up to `level`, as carry() writes one. */
+  seedCarry(id: string, from: string, level: number): void {
+    const source = this.summaries.find((s) => s.id === from)!;
+    const { parentId: _parentId, mergedInto: _mergedInto, ...memory } = source;
+    source.mergedInto = id;
+    this.pushSummary({ ...memory, id, level, sourceLevel: level - 1, sourceIds: [from], carriedFrom: from } as SummaryEntry);
   }
   queued(): { level: number; sourceIds: string[] }[] {
     return this.mergeQueue.map(({ level, sourceIds }) => ({ level, sourceIds: [...sourceIds] }));
@@ -132,4 +147,36 @@ test('pressure relief merges a group that holds a carried summary, and the lower
   const after = manager.previewContext(lowered)!;
   assert.ok(after.fits, `fits after consolidation: ${JSON.stringify({ finalTokens: after.finalTokens, budget: after.budgetTokens })}`);
   assert.ok(after.finalTokens < floor);
+});
+
+test('a carry of a carry is found through the whole chain: pressure asks for the merge above it under the outer carry id', async (t) => {
+  // [L3 left] [L1 wall carried to L2 as C2, and C2 to L3 as C3] [L3 right] [L1 newest].
+  // The inputs list neither carry, only the wall: the host must resolve C3
+  // through C2 to the wall, at C3's level, or the group is never priced.
+  const dir = mkdtempSync(join(tmpdir(), 'carry-chain-pressure-'));
+  const path = join(dir, 'store');
+  const seeded = await open(path);
+  const add = (name: string) => seeded.manager.addMessage('user', [{ type: 'text', text: name + ' raw '.repeat(500) }]);
+  const m = ['l0', 'l1', 'l2', 'l3', 'wall', 'r0', 'r1', 'r2', 'r3', 'newest'].map(add);
+  seeded.manager.addMessage('user', [{ type: 'text', text: 'current turn' }]);
+  seeded.strategy.seedL3('L3-left', [m[0]!, m[1]!, m[2]!, m[3]!]);
+  seeded.strategy.seedL1('L1-wall', m[4]!);
+  seeded.strategy.seedCarry('C2', 'L1-wall', 2);
+  seeded.strategy.seedCarry('C3', 'C2', 3);
+  seeded.strategy.seedL3('L3-right', [m[5]!, m[6]!, m[7]!, m[8]!]);
+  seeded.strategy.seedL1('L1-newest', m[9]!);
+  const floor = seeded.manager.previewContext(budget(100))!;
+  assert.ok(floor.exhausted && !floor.fits);
+  seeded.manager.close();
+
+  const { strategy, manager } = await open(path, { carryStrandedSummaries: true });
+  t.after(() => {
+    manager.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(strategy.carries().map((c) => [c.id, c.level, c.carriedFrom]), [['C2', 2, 'L1-wall'], ['C3', 3, 'C2']],
+    'premise: the chain stands as seeded');
+  assert.deepEqual(strategy.queued(), [], 'premise: three L3s are below the merge threshold, so only pressure asks');
+  assert.ok(await refused(manager, budget(Math.floor(floor.finalTokens * 0.8))));
+  assert.deepEqual(strategy.queued(), [{ level: 4, sourceIds: ['L3-left', 'C3', 'L3-right'] }]);
 });
