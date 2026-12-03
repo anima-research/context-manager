@@ -86,10 +86,7 @@ import { heldLevelPin, CanonicalSummaryForest } from '../adaptive/kv-unified.js'
 import { SummaryTree } from '../adaptive/summary-tree.js';
 import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { describeFoldDiff, formatFoldDiff, type FoldDiff, type RequestDivergence } from '../adaptive/fold-diff.js';
-import {
-  KvUnifiedReceiptChain,
-  type SerializedReceiptChain,
-} from '../adaptive/kv-unified-receipts.js';
+import { KvUnifiedReceiptChain } from '../adaptive/kv-unified-receipts.js';
 import type { CacheRenderRecord, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
 import { OldestFirstStrategy } from '../adaptive/strategies/oldest-first.js';
 import type {
@@ -2603,6 +2600,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get locksStateId(): string { return `${this.ns}/autobio:locks`; }
   protected get calibrationStateId(): string { return `${this.ns}/autobio:calibration`; }
   protected get kvUnifiedReceiptStateId(): string { return `${this.ns}/kvunified:presentation-receipt`; }
+  /** The leaf table a format-3 receipt builds on, rewritten only at compaction. */
+  protected get kvUnifiedLeafBaseStateId(): string { return `${this.ns}/kvunified:presentation-leaf-base`; }
   private kvUnifiedReceipts = new KvUnifiedReceiptChain();
   /** A persisted kv-unified receipt was found while loading under another
    * folding strategy; superseded at this strategy's first presentation. */
@@ -3315,6 +3314,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `${ns}/autobio:calibration`,
         `${ns}/autobio:merge-quarantine`,
         `${ns}/kvunified:presentation-receipt`,
+        `${ns}/kvunified:presentation-leaf-base`,
       ],
       statePrefixes: [],
     };
@@ -3912,6 +3912,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         id: this.kvUnifiedReceiptStateId,
         strategy: 'snapshot',
       });
+      registerState({
+        id: this.kvUnifiedLeafBaseStateId,
+        strategy: 'snapshot',
+      });
     }
     registerState({
       id: this.counterStateId,
@@ -4137,8 +4141,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.config.foldingStrategy === 'kv-unified') {
       if (!options.keepKvUnifiedPresentation) {
         const receiptState = this.store.getStateJson(this.kvUnifiedReceiptStateId);
+        const store = this.store;
         this.kvUnifiedReceipts = receiptState && typeof receiptState === 'object'
-          ? KvUnifiedReceiptChain.deserialize(receiptState as unknown as SerializedReceiptChain)
+          ? KvUnifiedReceiptChain.restore(receiptState, () => store.getStateJson(this.kvUnifiedLeafBaseStateId))
           : new KvUnifiedReceiptChain();
         this.kvUnifiedDraft = null;
         this.kvUnifiedPendingDraft = null;
@@ -18459,10 +18464,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.persistKvUnifiedReceipts();
   }
 
-  /** Write the receipt chain snapshot (one entry per leaf: 75k entries, ~5 MB
-   *  of JSON on a long history). */
+  /** Write the receipt chain: the receipt slot carries the head, cache and
+   *  the change lists since the last leaf base; the whole leaf table (one
+   *  entry per leaf, ~0.5 MB of run-length encoded JSON on a long history) is
+   *  rewritten to the leaf-base slot only at compaction. Writing the table on
+   *  every accepted call made the receipt most of a long session's record log
+   *  even after #148: most accepts leave the table as it was, and the rest
+   *  change a handful of leaves. */
   private persistKvUnifiedReceipts(): void {
-    this.writeStateJson(this.kvUnifiedReceiptStateId, this.kvUnifiedReceipts.serialize());
+    this.kvUnifiedReceipts.persist((target, value) => {
+      this.writeStateJson(target === 'base' ? this.kvUnifiedLeafBaseStateId : this.kvUnifiedReceiptStateId, value);
+    });
   }
 
   /** JSON state write through the byte setter. Handing the native store a
