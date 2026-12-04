@@ -8193,7 +8193,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }
       }
     }
-    return { outcome: topology ? 'topology_violation' : 'lineage_unverifiable', reason };
+    // A missing/deleted/hidden range endpoint leaves a source's position
+    // unresolved without proving crossed ownership; classify that refusal as
+    // lineage_unverifiable so deleting the first or last message under a
+    // queued L1 does not pin compression health at critical (#510).
+    const unresolvedEndpoint =
+      topology !== null &&
+      sources.length >= 2 &&
+      sources.every((source) => {
+        const range = source.sourceRange;
+        if (source.level !== targetLevel - 1 || !range || typeof range.first !== 'string' || typeof range.last !== 'string') {
+          return false;
+        }
+        const a = position.get(range.first);
+        const b = position.get(range.last);
+        return a === undefined || b === undefined || a <= b;
+      }) &&
+      sources.some((source) => !position.has(source.sourceRange.first) || !position.has(source.sourceRange.last));
+    return { outcome: topology && !unresolvedEndpoint ? 'topology_violation' : 'lineage_unverifiable', reason };
   }
 
   private mergeOfferBlocked(
