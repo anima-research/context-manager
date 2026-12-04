@@ -5577,25 +5577,30 @@ export class ContextManager {
    */
   private deliverPresentedUnheard(): boolean {
     const waiting = this.presentedUnheard;
-    let rows: StoredMessage[];
-    try {
-      const presented = this.windowIndex.mode() === 'presented';
-      const unheard = new Set([...waiting].filter(([, legacy]) => presented || legacy).map(([id]) => id));
-      // The window's listing: the index's rows once a host presents, the
-      // merged record in legacy mode.
-      rows = this.presentedMessageView()
-        .getAll()
-        .filter((m) => unheard.has(m.id));
-    } catch (err) {
-      this.reportPresentationObservationFailure(
-        () => 'Strategy presentation scope lookup failed while reading the retry window; pending rows wait for the next notification (close discards them; stats().pendingStrategyNotifications counts them):',
-        err,
-      );
-      return false;
-    }
     this.presentedUnheard = new Map();
     this.drainingPresented = true;
     try {
+      let rows: StoredMessage[];
+      try {
+        const presented = this.windowIndex.mode() === 'presented';
+        const unheard = new Set([...waiting].filter(([, legacy]) => presented || legacy).map(([id]) => id));
+        // The window's listing: the index's rows once a host presents, the
+        // merged record in legacy mode.
+        rows = this.presentedMessageView()
+          .getAll()
+          .filter((m) => unheard.has(m.id));
+      } catch (err) {
+        this.restorePresentedUnheard(waiting);
+        this.reportPresentationObservationFailure(
+          () => 'Strategy presentation scope lookup failed while reading the retry window; pending rows wait for the next notification (close discards them; stats().pendingStrategyNotifications counts them):',
+          err,
+        );
+        return false;
+      }
+      if (this.closed || this.initializedAttempt !== this.initializationAttempt) {
+        this.restorePresentedUnheard(waiting);
+        return true;
+      }
       if (this.tellPresented(rows, waiting)) return true;
       // Observation failed before any hook ran. Restore the original per-row
       // provenance, not just the mode observed during this delivery attempt,
