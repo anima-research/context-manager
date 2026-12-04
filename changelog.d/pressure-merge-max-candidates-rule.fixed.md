@@ -1,0 +1,1 @@
+- `kvUnified.pressureMergeMaxCandidates` is held to what the picker takes: an integer of 0 or more, 0 turning pressure merges off. Any other value is refused at the compile by name, as `thinkingLambda` is, where before a negative, `NaN` or `Infinity` turned pressure merges off without a word, a fraction was floored, and a string was coerced.

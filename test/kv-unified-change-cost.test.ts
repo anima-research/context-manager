@@ -239,6 +239,32 @@ test('a thinkingLambda or half-life that is not a number the option takes is ref
   }
 });
 
+test('a pressureMergeMaxCandidates that is not an integer of 0 or more is refused at the compile, where before it turned pressure merges off or was floored', async () => {
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ pressureMergeMaxCandidates: -1 }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got -1/],
+    [{ pressureMergeMaxCandidates: Number.NaN }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got null/],
+    [{ pressureMergeMaxCandidates: Number.POSITIVE_INFINITY }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got null/],
+    [{ pressureMergeMaxCandidates: 2.5 }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got 2\.5/],
+    [{ pressureMergeMaxCandidates: '16' }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got "16"/],
+  ];
+  for (const [kvUnified, message] of cases) {
+    if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true });
+    const manager = await ContextManager.open({ path: STORE, strategy: new Probe(kvUnified, 100_000) });
+    manager.addMessage('User', [text('U1')]);
+    manager.addMessage('Claude', [thought(1), text('A1')]);
+    await assert.rejects(manager.compile(BIG, [], bind({ dropBlock: true })), message, JSON.stringify(kvUnified));
+    manager.close();
+  }
+  for (const cap of [0, 16]) {
+    if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true });
+    const manager = await ContextManager.open({ path: STORE, strategy: new Probe({ pressureMergeMaxCandidates: cap }, 100_000) });
+    manager.addMessage('User', [text('U1')]);
+    manager.addMessage('Claude', [thought(1), text('A1')]);
+    await manager.compile(BIG, [], bind({ dropBlock: true }));
+    manager.close();
+  }
+});
+
 test('a preview is priced as the next compile is, and a caller\'s standing is dropped', async (t) => {
   const planLines: string[] = [];
   const original = console.error.bind(console);
