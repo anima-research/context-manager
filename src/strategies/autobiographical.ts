@@ -20090,6 +20090,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * 0). A value that isn't a number the option can take is refused here, at
    * the compile that would have read it, rather than read as off.
    */
+  /** `kvUnified.pressureMergeMaxCandidates` as the picker takes it: an integer
+   *  of 0 or more (0 turns pressure merges off), or undefined for the picker's
+   *  default. Any other value is refused here by name, as thinkingLambda is,
+   *  where before a negative, NaN or Infinity turned pressure merges off
+   *  without a word and a fraction was floored. */
+  private pressureMergeCap(): number | undefined {
+    const kv = this.config.kvUnified as { pressureMergeMaxCandidates?: unknown } | undefined;
+    const cap = kv?.pressureMergeMaxCandidates;
+    if (cap === undefined) return undefined;
+    if (typeof cap !== 'number' || !Number.isInteger(cap) || cap < 0) {
+      throw new Error(`kvUnified.pressureMergeMaxCandidates must be an integer of 0 or more, got ${JSON.stringify(cap) ?? String(cap)}`);
+    }
+    return cap;
+  }
+
   private thinkingPrice(): { lambda: number; halfLife: number } | null {
     if (this.config.foldingStrategy !== 'kv-unified') return null;
     const kv = this.config.kvUnified as { thinkingLambda?: unknown; thinkingHalfLifeTokens?: unknown } | undefined;
@@ -20181,7 +20196,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           mergeThreshold: this.config.mergeThreshold ?? 6,
           fallbackRecallTokens: Math.max(1, (this.config.summaryTargetTokens ?? 2_000) + 20),
           maxCandidates: 16,
-          pressureMaxCandidates: configured.pressureMergeMaxCandidates,
+          pressureMaxCandidates: this.pressureMergeCap(),
           // One what-if solve for the whole candidate set unless the recipe
           // asks for the per-candidate ranking; the solver treats an absent
           // mode as individual.
