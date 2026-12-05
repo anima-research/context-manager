@@ -148,11 +148,21 @@ as a repair fallback: it can waive holds while leaving inspection unreadable.
 
 `configuredModel` is this strategy's current configured compression model;
 `recordedModel` belongs to the historical record. Neither establishes an
-actually used upstream model. `recordedProvider`, `recordedCategory`,
-`configuredProvider` and `configuredCredentialAlias` are explicitly `null`:
-this strategy has no authoritative stored correspondence for them. In
-particular, provider refusal categories are not retained in these native
-quarantine outcomes. A host with a separate compression route must supply
+actually used upstream model. `recordedProvider`, `configuredProvider` and
+`configuredCredentialAlias` are explicitly `null`: this strategy has no
+authoritative stored correspondence for them. A refusal outcome records the
+category its answer gave (`stop_details.category`, such as `cyber`, or the
+category a provider's structured policy block is handled as), when that is
+a short label (letters, digits, `_`, `-`, `.`). Each outcome reports it as
+`refusalCategory` (`null` when none was recorded or the outcome is not a
+refusal). The field is optional in the type, so a producer written before it
+was added still conforms; a host reads an absent one as `null`.
+`recordedCategory` is reported only when **all** refusal outcomes in the record
+agree on it: every refusal outcome recorded a category and they are all the
+same. Otherwise it is `null`: when any refusal outcome recorded none (for
+example `[null, "cyber"]` after a reopen of a record partly written before
+categories were kept), when they differ, and when the record has no refusal
+outcome. Records written before categories were kept report `null`. A host with a separate compression route must supply
 its own nonsecret configuration and actual-request observations later, without
 pretending configuration is actual use or correlating an unrelated call.
 

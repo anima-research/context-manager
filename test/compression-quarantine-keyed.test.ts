@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import type { NormalizedRequest } from '@animalabs/membrane';
 import {
   AutobiographicalStrategy, ContextManager, PassthroughStrategy, isKeyedCompressionQuarantineStrategy,
-  type CompressionQuarantineReleaseSelection,
+  type CompressionQuarantineReleaseSelection, type CompressionQuarantineInspection,
+  type CompressionQuarantineReleaseResult, type KeyedCompressionQuarantineStrategy,
 } from '../src/index.js';
 import { markStoreBranchSwitch } from '../src/branch-generation.js';
 import { compressionQuarantineHolds } from '../src/strategies/autobiographical.js';
@@ -81,7 +82,7 @@ async function fixture(t: TestContext, name: string) {
     return {
       content: answer === 'refusal' ? [] : [{ type: 'text', text: 'The synthetic conversation discussed bounded implementation and its tests.' }],
       stopReason: answer, usage: { inputTokens: 100, outputTokens: answer === 'refusal' ? 0 : 20 },
-      raw: { response: { stop_details: { category: 'not-authoritative-for-inspection' } } },
+      raw: { response: { stop_details: { category: 'cyber' } } },
     };
   } };
   const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
@@ -111,7 +112,7 @@ async function fixture(t: TestContext, name: string) {
 }
 
 describe('metadata-only keyed L1 quarantine capability', () => {
-  it('reads bounded per-record metadata without any bytes/writes/calls; unknown actual routing/category stays unknown', async (t) => {
+  it('reads bounded per-record metadata without any bytes/writes/calls; unknown actual routing stays unknown; the recorded refusal category is shown', async (t) => {
     const fx = await fixture(t, 'metadata');
     const sibling = fx.sibling('shape-two');
     const before = bytes(fx.path);
@@ -133,7 +134,9 @@ describe('metadata-only keyed L1 quarantine capability', () => {
     assert.equal(record.familyKey, fx.event.record.familyKey);
     assert.equal(record.recordedModel, 'fake-configured-model');
     assert.equal(exact.configuredModel, 'fake-configured-model');
-    assert.equal(record.recordedCategory, null);
+    // The category the refusal answer gave, as its outcome recorded it.
+    assert.equal(record.recordedCategory, 'cyber');
+    assert.ok(record.outcomes.filter((item) => item.outcome === 'refusal').every((item) => item.refusalCategory === 'cyber'));
     assert.equal(record.recordedProvider, null);
     assert.equal(exact.configuredProvider, null);
     assert.equal(exact.configuredCredentialAlias, null);
@@ -145,7 +148,7 @@ describe('metadata-only keyed L1 quarantine capability', () => {
     assert.deepEqual(record.siblingKeys, [sibling.key]);
     assert.equal(record.siblingKeysComplete, true);
     const serialized = JSON.stringify(exact);
-    for (const forbidden of ['DO-NOT-EXPOSE-RAW', 'not-authoritative-for-inspection', 'signature', 'requestConfig', 'plan']) {
+    for (const forbidden of ['DO-NOT-EXPOSE-RAW', 'signature', 'requestConfig', 'plan']) {
       assert.ok(!serialized.includes(forbidden), forbidden);
     }
     assert.equal(sync.mock.callCount(), 0);
@@ -165,15 +168,20 @@ describe('metadata-only keyed L1 quarantine capability', () => {
     delete event.record.sourceIds;
     event.record.chunkSourceHash = hash('no-loaded-chunk');
     event.outcomes = Array.from({ length: 33 }, () => ({ outcome: 'new-future-outcome', stopReason: 'unrecognized-private-details' }));
+    // A stored category that is not a short label is not shown.
+    event.outcomes[1] = { outcome: 'refusal', stopReason: 'refusal', refusalCategory: 'DO-NOT-EXPOSE free text <x>' };
     fx.store.setStateJson(fx.strategy.ledgerId, [event]);
     let record = inspect(fx.strategy).records[0]!;
+    assert.equal(record.outcomes[1]!.refusalCategory, null);
+    assert.equal(record.recordedCategory, null);
+    assert.ok(!JSON.stringify(record).includes('DO-NOT-EXPOSE'));
     assert.equal(record.membership, 'unknown');
     assert.equal(record.sourceIds, null);
     assert.equal(record.sourceIdsComplete, false);
     assert.equal(record.loadedChunkMatch, false);
     assert.equal(record.outcomes.length, 32);
     assert.equal(record.outcomesComplete, false);
-    assert.deepEqual(record.outcomes[0], { outcome: 'unknown', stopReason: null, requestHash: null });
+    assert.deepEqual(record.outcomes[0], { outcome: 'unknown', stopReason: null, refusalCategory: null, requestHash: null });
     event.record.sourceIds = Array.from({ length: 101 }, (_, i) => `synthetic-id-${i}`);
     event.record.chunkSourceHash = hash(event.record.sourceIds);
     fx.store.setStateJson(fx.strategy.ledgerId, [event]);
@@ -194,6 +202,68 @@ describe('metadata-only keyed L1 quarantine capability', () => {
     assert.equal(record.siblingKeys.length, 100);
     assert.equal(record.siblingKeysComplete, false);
     assert.equal(inspect(fx.strategy, { limit: 100 }).complete, false);
+  });
+
+  it('reports recordedCategory only when every refusal outcome in the record agrees on it; a missing label is no agreement', async (t) => {
+    const fx = await fixture(t, 'category-agreement');
+    const refusal = (category?: unknown) => ({ outcome: 'refusal', stopReason: 'refusal', ...(category === undefined ? {} : { refusalCategory: category }) });
+    const cases: Array<[string, Event[], string | null, Array<string | null>]> = [
+      ['[missing, cyber]', [refusal(), refusal('cyber')], null, [null, 'cyber']],
+      ['[null, cyber]', [refusal(null), refusal('cyber')], null, [null, 'cyber']],
+      ['[cyber, missing]', [refusal('cyber'), refusal()], null, ['cyber', null]],
+      ['[cyber, not a short label]', [refusal('cyber'), refusal('free text <x>')], null, ['cyber', null]],
+      ['[cyber, bio]', [refusal('cyber'), refusal('bio')], null, ['cyber', 'bio']],
+      ['[missing, missing]', [refusal(), refusal()], null, [null, null]],
+      ['[cyber, cyber]', [refusal('cyber'), refusal('cyber')], 'cyber', ['cyber', 'cyber']],
+      // A non-refusal outcome carries no category and takes no part in the agreement.
+      ['[cyber, provider_error, cyber]', [refusal('cyber'), { outcome: 'provider_error', stopReason: null }, refusal('cyber')], 'cyber', ['cyber', null, 'cyber']],
+      ['[provider_error]', [{ outcome: 'provider_error', stopReason: null, refusalCategory: 'cyber' }], null, [null]],
+      // Agreement is over every refusal in the record, not only the 32 shown.
+      ['33 refusals, the last missing', [...Array.from({ length: 32 }, () => refusal('cyber')), refusal()], null, Array.from({ length: 32 }, () => 'cyber')],
+    ];
+    for (const [name, outcomes, recorded, shown] of cases) {
+      fx.store.setStateJson(fx.strategy.ledgerId, [{ ...structuredClone(fx.event), outcomes }]);
+      const record = inspect(fx.strategy).records[0]!;
+      assert.equal(record.recordedCategory, recorded, `${name}: recordedCategory`);
+      assert.deepEqual(record.outcomes.map((item) => item.refusalCategory), shown, `${name}: per outcome`);
+    }
+  });
+
+  it('a producer of the old shape, with no per-outcome refusalCategory, still satisfies the types and the capability guard', () => {
+    // Written as a producer before refusalCategory existed: its outcomes carry
+    // none. This compiles only because the field is optional.
+    const binding = { namespace: 'ns', branch: 'main', loadId: 'load-1' };
+    const oldShape: CompressionQuarantineInspection = {
+      status: 'ok', binding, configuredModel: 'm', configuredProvider: null, configuredCredentialAlias: null,
+      records: [{
+        key: hash('old'), generation: 'g-1', selectable: true, chunkSourceHash: hash('src'), familyKey: hash('family'),
+        canonicalRequestHash: null, frontierHash: null, created: 1, recordedModel: 'm', recordedProvider: null, recordedCategory: null,
+        sourceIds: null, sourceIdsComplete: false, membership: 'unknown', loadedChunkMatch: false,
+        profile: { accountingVersion: null, fallbackLimit: null, contextBudgetTokens: null, sourceOnlyFallbackEnabled: null },
+        outcomes: [{ outcome: 'refusal', stopReason: 'refusal', requestHash: null }],
+        outcomesComplete: true, sameSourceRecords: 1, countsTowardShapeCap: false, sameRegimeRecords: 0, siblingKeys: [], siblingKeysComplete: true,
+      }],
+      totalRecords: 1, complete: true,
+    };
+    const producer: Pick<KeyedCompressionQuarantineStrategy, 'inspectCompressionRefusalQuarantine' | 'releaseCompressionRefusalQuarantine'> = {
+      inspectCompressionRefusalQuarantine: () => oldShape,
+      releaseCompressionRefusalQuarantine: async (): Promise<CompressionQuarantineReleaseResult> => ({ status: 'unsupported' }),
+    };
+    assert.equal(isKeyedCompressionQuarantineStrategy(producer), true);
+    // A base strategy that subclasses with the old-shape inspection still conforms.
+    class OldShapeStrategy extends PassthroughStrategy implements KeyedCompressionQuarantineStrategy {
+      inspectCompressionRefusalQuarantine(): CompressionQuarantineInspection { return oldShape; }
+      async releaseCompressionRefusalQuarantine(): Promise<CompressionQuarantineReleaseResult> { return { status: 'unsupported' }; }
+    }
+    const strategy: unknown = new OldShapeStrategy();
+    assert.equal(isKeyedCompressionQuarantineStrategy(strategy), true);
+    if (!isKeyedCompressionQuarantineStrategy(strategy)) throw new Error('unreachable');
+    const view = strategy.inspectCompressionRefusalQuarantine();
+    assert.equal(view.status, 'ok');
+    if (view.status !== 'ok') throw new Error('unreachable');
+    const outcome = view.records[0]!.outcomes[0]!;
+    assert.equal('refusalCategory' in outcome, false);
+    assert.equal(outcome.refusalCategory ?? null, null, 'absent reads as null');
   });
 
   it('rejects omitted/empty/all/prefix/wildcard release selectors; exact absent keys mean not-held', async (t) => {

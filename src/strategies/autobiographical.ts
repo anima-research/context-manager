@@ -491,6 +491,59 @@ function compressionFailureKind(error: unknown): CompressionFailureKind {
   return 'transient';
 }
 
+/**
+ * A provider's structured policy block of a compression request, as a
+ * refusal answer of the same category: OpenAI's Responses API fails a request
+ * it flags for possible cybersecurity risk with the error code
+ * `cyber_policy`, where Anthropic's model answers `stopReason: 'refusal'`
+ * with the category `cyber`. The exact code is the only trigger, on a
+ * membrane error of type `safety` or `invalid_request` (membrane 0.9.0 types an
+ * HTTP 400 block `invalid_request`) or `unknown` (membrane 0.9.0 types an
+ * in-band block, an HTTP 200 body or a stream error frame, `unknown`, keeping
+ * the code); the message text is never read, and every other error is
+ * undefined here and stays what it was. The answer is what an Anthropic `cyber` refusal is to the ladder: no
+ * content, a `refusal` stop, `stop_details.category` in its raw response, and
+ * no usage count (the request's bound prices whatever follows). From there it
+ * takes the refusal's own path: the same rungs, attempt limits, fallback
+ * model and quarantine, and nothing more.
+ */
+function providerPolicyRefusal(error: unknown): NormalizedResponse | undefined {
+  if (!error || typeof error !== 'object' || isCompressionWithdrawn(error)) return undefined;
+  const type = compressionErrorType(error);
+  if (!PROVIDER_POLICY_REFUSAL_ERROR_TYPES.has(type ?? '')) return undefined;
+  const code = (error as { providerErrorCode?: unknown }).providerErrorCode;
+  const category = typeof code === 'string' ? PROVIDER_POLICY_REFUSAL_CATEGORIES.get(code) : undefined;
+  if (category === undefined) return undefined;
+  return {
+    content: [],
+    rawAssistantText: '',
+    toolCalls: [],
+    toolResults: [],
+    stopReason: 'refusal',
+    usage: { inputTokens: 0, outputTokens: 0 },
+    raw: {
+      request: (error as { rawRequest?: unknown }).rawRequest,
+      response: { stop_details: { category }, error: (error as { rawError?: unknown }).rawError },
+    },
+  } as unknown as NormalizedResponse;
+}
+
+/** Membrane error types a provider policy block can arrive as (providerPolicyRefusal). */
+const PROVIDER_POLICY_REFUSAL_ERROR_TYPES: ReadonlySet<string> = new Set(['safety', 'invalid_request', 'unknown']);
+
+/** A provider policy block's structured error code, and the refusal category it is answered as. */
+const PROVIDER_POLICY_REFUSAL_CATEGORIES: ReadonlyMap<string, string> = new Map([['cyber_policy', 'cyber']]);
+
+/**
+ * A refusal's category as a durable record keeps it: a short label of
+ * letters, digits, `_`, `-` and `.`, as a provider's category is (Anthropic's
+ * `stop_details.category`, such as `cyber`). Anything else, or none, is
+ * undefined, so no arbitrary provider text is stored or shown.
+ */
+function refusalCategoryLabel(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value) ? value : undefined;
+}
+
 /** Longest failure text a compression log line carries. */
 const COMPRESSION_FAILURE_LOG_MAX_CHARS = 2_000;
 
@@ -1234,6 +1287,8 @@ class MergeDispositionRejection extends Error {
   readonly outcome: CompressionAttemptOutcome;
   readonly stopReason?: string;
   readonly errorType?: string;
+  /** A refusal's category (refusalCategoryLabel), when its answer gave one. */
+  readonly refusalCategory?: string;
   readonly requestHash: string;
 
   constructor(
@@ -1242,16 +1297,19 @@ class MergeDispositionRejection extends Error {
     requestHash: string,
     stopReason?: string,
     errorType?: string,
+    refusalCategory?: string,
   ) {
     super(
       `L${targetLevel} merge response rejected by terminal-disposition gate: ` +
-        `${outcome}${stopReason ? ` (stop=${stopReason})` : ''}${errorType ? ` (${errorType})` : ''}`,
+        `${outcome}${stopReason ? ` (stop=${stopReason})` : ''}${refusalCategory ? ` (category=${refusalCategory})` : ''}` +
+        `${errorType ? ` (${errorType})` : ''}`,
     );
     this.name = 'MergeDispositionRejection';
     this.outcome = outcome;
     this.requestHash = requestHash;
     if (stopReason !== undefined) this.stopReason = stopReason;
     if (errorType !== undefined) this.errorType = errorType;
+    if (refusalCategory !== undefined) this.refusalCategory = refusalCategory;
   }
 }
 
@@ -1276,6 +1334,8 @@ interface MergeQuarantineRecord {
   lastOutcome: CompressionAttemptOutcome;
   lastStopReason?: string;
   lastErrorType?: string;
+  /** The last rejection's refusal category (refusalCategoryLabel), when it was a refusal that gave one. */
+  lastRefusalCategory?: string;
   lastRequestHash?: string;
   quarantinedAt: number;
 }
@@ -1355,6 +1415,8 @@ interface CompressionRefusalOutcomeRecord {
   outcome: CompressionAttemptOutcome;
   stopReason?: string;
   errorType?: string;
+  /** A refusal's category, as its answer gave it (refusalCategoryLabel); absent when it gave none, and on entries written before it was kept. */
+  refusalCategory?: string;
   admittedTokens?: number;
   budgetTokens?: number;
 }
@@ -3001,6 +3063,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           fallbackModel: this.config.compressionFallbackModel || undefined,
         };
         const countsTowardShapeCap = compressionQuarantineCountsTowardShapeCap(record, record.chunkSourceHash, regime);
+        // The refusal category only when every refusal outcome in the record
+        // recorded one and all agree; a refusal with none (or no short label)
+        // disagrees. Per outcome below either way.
+        const refusalLabels = active.outcomes
+          .filter((entry) => entry.outcome === 'refusal')
+          .map((entry) => refusalCategoryLabel(entry.refusalCategory));
+        const recordedCategory = refusalLabels.length > 0 && refusalLabels.every((label) => label !== undefined && label === refusalLabels[0])
+          ? refusalLabels[0]! : null;
         const sameRegimeRecords = countsTowardShapeCap ? [...projection.values()].filter((item) =>
           compressionQuarantineCountsTowardShapeCap(item.record, record.chunkSourceHash, regime)).length : 0;
         return {
@@ -3008,7 +3078,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           chunkSourceHash: record.chunkSourceHash,
           familyKey: metadataDigest(record.familyKey), canonicalRequestHash: metadataDigest(record.canonicalRequestHash),
           frontierHash: metadataDigest(record.frontierHash), created: metadataNumber(record.created),
-          recordedModel: metadataString(record.model), recordedProvider: null, recordedCategory: null,
+          recordedModel: metadataString(record.model), recordedProvider: null,
+          recordedCategory,
           sourceIds: ids?.slice(0, 100) ?? null, sourceIdsComplete: ids !== null && ids.length <= 100,
           membership: recordedIds ? 'recorded' : chunk ? 'loaded-chunk' : 'unknown',
           loadedChunkMatch: chunk !== undefined,
@@ -3020,6 +3091,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           outcomes: active.outcomes.slice(0, 32).map((entry) => ({
             outcome: ['refusal', 'topology_violation', 'unusable_empty', 'provider_error', 'admission_rejected', 'incomplete'].includes(entry.outcome) ? entry.outcome : 'unknown',
             stopReason: ['end_turn', 'refusal', 'max_tokens', 'tool_use', 'abort', 'stop_sequence'].includes(entry.stopReason ?? '') ? entry.stopReason! : null,
+            refusalCategory: entry.outcome === 'refusal' ? refusalCategoryLabel(entry.refusalCategory) ?? null : null,
             requestHash: metadataDigest(entry.requestHash),
           })),
           outcomesComplete: active.outcomes.length <= 32,
@@ -3713,6 +3785,27 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return await membrane.complete(request, { formatter: this.nativeFormatter, signal: call.signal });
     } finally {
       this.callsOut.delete(call);
+    }
+  }
+
+  /**
+   * callProvider for an L1 or merge compression request, where a provider's
+   * structured policy block comes back as the refusal it stands for
+   * (providerPolicyRefusal), so it meets the refusal handling every rung and
+   * merge attempt already has. Any other failure is thrown as it was.
+   */
+  private async callCompressionProvider(membrane: Membrane, request: NormalizedRequest): Promise<NormalizedResponse> {
+    try {
+      return await this.callProvider(membrane, request);
+    } catch (error) {
+      const refusal = providerPolicyRefusal(error);
+      if (refusal === undefined) throw error;
+      this.diag.warn(
+        `[autobiographical] compression request blocked by provider policy ` +
+          `(${String((error as { providerErrorCode?: unknown }).providerErrorCode)}) — handled as a refusal, ` +
+          `category ${this.refusalCategory(refusal)}`,
+      );
+      return refusal;
     }
   }
 
@@ -5005,6 +5098,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } | undefined;
     const category = raw?.stop_details?.category;
     return typeof category === 'string' ? category : undefined;
+  }
+
+  /** A refusal answer's category as an L1 outcome record keeps it (refusalCategoryLabel), or nothing. */
+  private refusalCategoryField(response: unknown): Pick<CompressionRefusalOutcomeRecord, 'refusalCategory'> {
+    const category = response && typeof response === 'object'
+      ? refusalCategoryLabel(this.refusalCategory(response as NormalizedResponse)) : undefined;
+    return category === undefined ? {} : { refusalCategory: category };
   }
 
   private compressionResponseStopReason(response: unknown): string | undefined {
@@ -8640,6 +8740,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       lastOutcome: rejection.outcome,
       ...(rejection.stopReason !== undefined ? { lastStopReason: rejection.stopReason } : {}),
       ...(rejection.errorType !== undefined ? { lastErrorType: rejection.errorType } : {}),
+      ...(rejection.refusalCategory !== undefined ? { lastRefusalCategory: rejection.refusalCategory } : {}),
       lastRequestHash: rejection.requestHash,
       quarantinedAt: Date.now(),
     };
@@ -8651,7 +8752,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.diag.error(
       `[merge-quarantine] ⚠️ L${merge.level} merge over ${merge.sourceIds.length} sources ` +
         `quarantined after ${record.attempts} rejected attempt(s) ` +
-        `(last: ${record.lastOutcome}${record.lastStopReason ? `, stop=${record.lastStopReason}` : ''}). ` +
+        `(last: ${record.lastOutcome}${record.lastStopReason ? `, stop=${record.lastStopReason}` : ''}` +
+        `${record.lastRefusalCategory ? `, category=${record.lastRefusalCategory}` : ''}). ` +
         `Sources stay unmerged; operator action required (inspect, then clearMergeQuarantine). ` +
         `key=${record.key.slice(0, 12)}`,
     );
@@ -13083,7 +13185,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (carrierKnownRejected) {
             throw Object.assign(new Error('carrier rejection known from progress'), { name: 'CompressionKnownCarrierRejection' });
           }
-          response = await this.callProvider(ctx.membrane!, attemptRequest);
+          response = await this.callCompressionProvider(ctx.membrane!, attemptRequest);
           providerAnswered = true;
           // Keep main's local resume boundary, including carrier retry and
           // error-model attribution, without tracing it as a provider failure.
@@ -13137,7 +13239,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
           attemptStripped = true;
           try {
-            response = await this.callProvider(ctx.membrane!, acceptedRequest);
+            response = await this.callCompressionProvider(ctx.membrane!, acceptedRequest);
             // Later local errors are not failures of this settled provider call.
             attemptStripped = false;
           } catch (retryError) {
@@ -13551,6 +13653,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             requestHash: canonicalRequestHash,
             outcome: canonicalStopReason === 'refusal' ? 'refusal' : 'incomplete',
             ...(canonicalStopReason !== undefined ? { stopReason: canonicalStopReason } : {}),
+            ...(canonicalStopReason === 'refusal' ? this.refusalCategoryField(response) : {}),
           });
         }
       } else if (canonicalStep.outcome.outcome === 'provider_error') {
@@ -13605,6 +13708,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: noToolsHash,
               outcome: retryStopReason === 'refusal' ? 'refusal' : 'incomplete',
               ...(retryStopReason !== undefined ? { stopReason: retryStopReason } : {}),
+              ...(retryStopReason === 'refusal' ? this.refusalCategoryField(retryStep.response) : {}),
             });
           }
         } else if (retryStep.outcome.outcome === 'provider_error') {
@@ -13647,6 +13751,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 requestHash: toolslessHash,
                 outcome: toolslessStop === 'refusal' ? 'refusal' : 'incomplete',
                 ...(toolslessStop !== undefined ? { stopReason: toolslessStop } : {}),
+                ...(toolslessStop === 'refusal' ? this.refusalCategoryField(toolslessStep.response) : {}),
               });
             }
           } else if (toolslessStep.outcome.outcome === 'provider_error') {
@@ -13792,6 +13897,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               curveLabel, requestHash, outcome: assessment.outcome,
               ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
               ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
+              ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response) : {}),
             };
             noteOutcome(outcome);
           }
@@ -13921,6 +14027,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: variant.requestHash,
               outcome: 'refusal',
               stopReason: assessment.stopReason,
+              ...this.refusalCategoryField(variantResponse),
               admittedTokens,
               budgetTokens: contextBudget,
             };
@@ -13986,6 +14093,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 curveLabel, requestHash, outcome: assessment.outcome,
                 ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
                 ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
+                ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response) : {}),
               };
               noteOutcome(outcome);
             }
@@ -14060,6 +14168,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 curveLabel, requestHash, outcome: assessment.outcome,
                 ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
                 ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
+                ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response) : {}),
               });
             }
             rungOutcome = trace.outcome;
@@ -14492,6 +14601,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: proseRequestHash,
               outcome: proseStop === 'end_turn' ? 'unusable_empty' : proseStop === 'refusal' ? 'refusal' : 'incomplete',
               ...(proseStop !== undefined ? { stopReason: proseStop } : {}),
+              ...(proseStop === 'refusal' ? this.refusalCategoryField(proseStep.response) : {}),
             };
             noteOutcome(proseOutcome);
           }
@@ -16018,7 +16128,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let response: NormalizedResponse;
       try {
         sends++;
-        response = await this.callProvider(ctx.membrane, dispatchRequest);
+        response = await this.callCompressionProvider(ctx.membrane, dispatchRequest);
       } catch (error) {
         noteDispatchedModel(error, dispatchRequest);
         // An error on work that lost its currency is discarded as its result
@@ -16063,7 +16173,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         acceptedRequest = retryRequest;
         try {
           sends++;
-          response = await this.callProvider(ctx.membrane, acceptedRequest);
+          response = await this.callCompressionProvider(ctx.membrane, acceptedRequest);
         } catch (retryError) {
           noteDispatchedModel(retryError, acceptedRequest);
           if (stale(retryError)) return false;
@@ -16099,9 +16209,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (assessment.outcome !== 'valid') {
         const stopReason = 'stopReason' in assessment ? assessment.stopReason : undefined;
         const errorType = assessment.outcome === 'provider_error' ? assessment.errorType : undefined;
+        // A refusal's category, as the L1 outcome record keeps it (refusalCategoryLabel).
+        const refusalCategory = assessment.outcome === 'refusal' ? refusalCategoryLabel(this.refusalCategory(response)) : undefined;
         this.diag.warn(
           `[autobiographical] L${targetLevel} merge response rejected (${assessment.outcome}` +
-            `${stopReason ? `, stop=${stopReason}` : ''}${errorType ? `, ${errorType}` : ''}) — ` +
+            `${stopReason ? `, stop=${stopReason}` : ''}${refusalCategory ? `, category=${refusalCategory}` : ''}` +
+            `${errorType ? `, ${errorType}` : ''}) — ` +
             `${sources.length} sources left unmerged`,
         );
         logCompressionCall({
@@ -16112,13 +16225,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             source_ids: sourceIds,
             outcome: assessment.outcome,
             stop_reason: stopReason ?? null,
+            refusal_category: refusalCategory ?? null,
             error_type: errorType ?? null,
             request_hash: requestHash,
             model: requestModel,
           },
         }, this.ns);
         throw new MergeDispositionRejection(
-          targetLevel, assessment.outcome, requestHash, stopReason, errorType,
+          targetLevel, assessment.outcome, requestHash, stopReason, errorType, refusalCategory,
         );
       }
 
