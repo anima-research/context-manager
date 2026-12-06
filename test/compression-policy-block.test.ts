@@ -37,6 +37,8 @@ const blockedMentioningThinking = () => Object.assign(
 const carriesThinking = (request: NormalizedRequest): boolean =>
   request.messages.some((message) => message.content.some((block) => block.type === 'thinking' || block.type === 'redacted_thinking'));
 const overload = () => Object.assign(new Error('zz overloaded'), { type: 'server', httpStatus: 529, retryable: true });
+/** A provider's stated wait of an hour: longer than the lane's backoff ceiling, a long hold (fallbackModelHeldUntil). */
+const heldForAnHour = () => Object.assign(new Error('zz rate limited'), { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs: 3_600_000 });
 /** An end_turn answer with reasoning the answering model signed. */
 const okSigned = (t: string, signature: string) => ({
   content: [{ type: 'thinking', thinking: 'zz reasoning', signature } as ContentBlock, text(t)], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 37 },
@@ -190,6 +192,23 @@ describe('policy block: L1', () => {
     const records = quarantined(fx.strategy);
     assert.equal(records.length, 1);
     assert.equal(records[0]!.recordedCategory, null);
+    await fx.manager.close();
+  });
+
+  it('a long hold of the fallback after a block decides its rung as on the fallback-model rung: quarantined, no lane pause', async () => {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }, ok('must not be asked')], [OTHER]: [{ throw: heldForAnHour() }] });
+    const fx = await buildL1(mock.membrane, OTHER);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    // A decided canonical goes on to the ladder's one different request, source-only-final, which the hold decides too.
+    assert.deepEqual(mock.models(), [OWN, OTHER, OTHER], "the blocked send, then the fallback's held canonical and source-only-final");
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.equal(mock.calls.length, 3, 'the quarantine holds: no further call');
+    assert.equal(fx.strategy.pause(), null, 'the hold pauses no lane');
+    const records = quarantined(fx.strategy);
+    assert.equal(records.length, 1);
+    // The fallback's ladder ended on its own outcomes (the hold), as when it refuses: no category.
+    assert.equal(records[0]!.recordedCategory, null);
+    assert.equal(fx.target.compressed, false);
     await fx.manager.close();
   });
 
@@ -478,6 +497,7 @@ describe('policy block: L1', () => {
       const fx = await buildRecall(mock.membrane);
       await fx.strategy.run(fx.target, managerContext(fx.manager));
       assert.deepEqual(mock.models(), [OWN, OWN], 'no later variant, source-only-final or split piece is sent');
+      assert.deepEqual(mock.calls.map(recalls), [['L2-200', 'L2-201'], ['L2-200', 'L1-102', 'L1-103']], 'the premise: the block came on a recall variant');
       assert.equal(fx.target.compressed, false);
       const records = quarantined(fx.strategy);
       assert.equal(records.length, 1);
@@ -508,7 +528,7 @@ describe('policy block: L1', () => {
           const fx = await buildL1(mock.membrane, OTHER);
           await fx.strategy.run(fx.target, managerContext(fx.manager));
           const name = `${type}, code ${code}`;
-          assert.ok(mock.models().every((model) => model === OWN), `${name}: nothing goes to the fallback`);
+          assert.deepEqual(mock.models(), [OWN, OWN], `${name}: the error is met on canonical and source-only-final; nothing goes to the fallback`);
           const records = quarantined(fx.strategy);
           assert.equal(records.length, 1, name);
           assert.equal(records[0]!.recordedCategory, null, name);
@@ -580,6 +600,20 @@ describe('policy block: merges', () => {
     await fx.manager.close();
   });
 
+  it('a long hold of the fallback after a block ends its attempts at once, as on the fallback-model rung: quarantined, no pause', async () => {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }, ok('must not be asked')], [OTHER]: [{ throw: heldForAnHour() }, ok('must not be asked')] });
+    const fx = await buildMerge(mock.membrane, { compressionFallbackModel: OTHER, mergeAttemptLimit: 5 });
+    await fx.tick(6);
+    assert.deepEqual(mock.models(), [OWN, OTHER], 'the held fallback is not asked again');
+    const status = fx.strategy.getMergeQuarantineStatus();
+    assert.equal(status.count, 1);
+    assert.equal(status.records[0]!.attempts, 1);
+    assert.match(status.records[0]!.lastErrorType ?? '', /^persistent-/);
+    assert.equal(fx.strategy.queue().length, 0);
+    assert.equal(fx.strategy.pause(), null, 'the hold pauses no lane');
+    await fx.manager.close();
+  });
+
   it('no fallback, the fallback is the blocked model, or the fallback blocks too: quarantined with category cyber', async () => {
     const cases: Array<[string, Record<string, unknown>, Record<string, Answer[]>, string[]]> = [
       ['no fallback', {}, { [OWN]: [{ throw: blocked() }] }, [OWN]],
@@ -589,8 +623,13 @@ describe('policy block: merges', () => {
     for (const [name, options, script, models] of cases) {
       const mock = byModel(script);
       const fx = await buildMerge(mock.membrane, options);
-      await fx.tick(4);
+      const warned: string[] = [];
+      const original = console.warn;
+      console.warn = (...parts: unknown[]) => { warned.push(parts.map(String).join(' ')); };
+      try { await fx.tick(4); } finally { console.warn = original; }
       assert.deepEqual(mock.models(), models, name);
+      assert.ok(warned.some((line) => line.includes(`merge blocked by provider policy (cyber_policy) for ${models.at(-1)}`) && !line.includes('its attempts go')),
+        `${name}: a line names the model the quarantining block was met on`);
       const status = fx.strategy.getMergeQuarantineStatus();
       assert.equal(status.count, 1, name);
       assert.equal(status.records[0]!.lastRefusalCategory, 'cyber', name);

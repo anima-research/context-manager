@@ -40,7 +40,7 @@ This demonstrates a prefix/KV-shape boundary, not a content-presence boundary. E
 
 ## Non-negotiable invariants
 
-1. **Canonical first.** Always issue the current canonical compression request unchanged. Fallback activates only after the canonical stage ends without a summary: a refusal or an incomplete answer takes the bounded curve, and a rejection attributable to the request, or a rung decided by its failures (see 10), goes to source-only-final once when that rung is configured, and otherwise exhausts the family. A provider's policy block is the exception (see Provider policy block): once a block of the chunk is recorded, the canonical request goes to `compressionFallbackModel` with only its model changed, or is not sent at all.
+1. **Canonical first.** Always issue the current canonical compression request unchanged. Fallback activates only after the canonical stage ends without a summary: a refusal or an incomplete answer takes the bounded curve, and a rejection attributable to the request, or a rung decided by its failures (see 10), goes to source-only-final once when that rung is configured, and otherwise exhausts the family. A provider's policy block is the exception (see Provider policy block): once the compression model's block of the chunk is recorded, the canonical request goes to `compressionFallbackModel` with only its model changed, or is not sent at all. A block recorded for the fallback model alone leaves the canonical request going to the compression model.
 2. **Same as-of model.** Do not use a neutral observer or alternate model/provider. The one exception is opt-in: with `compressionFallbackModel` set (it is unset by default), a ladder whose every answer was a refusal sends the canonical request once more with only its model changed, after source-only-final and its hoist and before split-stitch. The memory that model writes is stored as text alone, without its reasoning blocks, and the entry's `provenance.model` names it. A merge gets the same once every one of its attempts was refused: its first attempt's request, with only the model changed, after the last attempt and before quarantine. A failed call that says the fallback model is held for longer than the lane's backoff ceiling, or with no end, decides the rung at once, as `provider_error:persistent-<class>` and with no pause of the lane, so a hold on that model never stops other compression; a shorter wait pauses the lane and the rung is asked again. A provider's policy block is the other exception: it moves the work to that model on its whole ladder (see Provider policy block).
 3. **No semantic omission.** Preserve head, raw middle, target chunk, tool cycles, instruction, and all leaf-history coverage selected by the canonical recall frontier.
 4. **No private-state sanitization.** Do not remove, redact, deduplicate, or placeholder `think`, `skip_reply`, thinking, tool, or other state as part of this feature.
@@ -189,6 +189,12 @@ A merge's block moves its queue entry to `compressionFallbackModel`
 (`fallbackModel: true`, `blockedModel`), with a fresh `mergeAttemptLimit` of
 attempts, or quarantines the group with `lastRefusalCategory: 'cyber'`. The
 entry's blocked model is not sent the merge again while the entry is queued.
+
+A long hold of the fallback model (see invariant 2) is met on work a block
+moved there as on the fallback-model rung: with no pause of the lane. On an
+L1 ladder it decides the rung it met (`provider_error:persistent-<class>`),
+and the ladder goes on as after any rung so decided. On a merge it ends the
+entry's attempts and quarantines the group.
 
 A transition summary (`generateTransitionSummary`) is outside this: its
 block reaches the caller unchanged, with no fallback and no record.

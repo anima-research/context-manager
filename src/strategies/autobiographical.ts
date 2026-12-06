@@ -1270,6 +1270,8 @@ class MergeDispositionRejection extends Error {
   refusalCategory?: string;
   /** Nothing was sent: the model is blocked for the merge (executeMerge). No attempt is counted, and no request hash is kept. */
   notSent?: boolean;
+  /** The fallback model is held for long (fallbackModelHeldUntil): its attempts end here, as its one-shot rung's do. */
+  fallbackHeld?: boolean;
 
   constructor(
     targetLevel: number,
@@ -8660,7 +8662,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const blocked = rejection.refusalCategory === 'cyber';
     // Synced, like the transient path's run write: a crash must not undo the
     // attempt the policy counts, the run's end, or a quarantine.
-    if (updated.attempts >= limit || blocked) {
+    // A long hold of the fallback model ends its attempts too, whether the
+    // entry reached it by the refusal rung or a block (which reset attempts).
+    if (updated.attempts >= limit || blocked || rejection.fallbackHeld === true) {
       const fallback = this.config.compressionFallbackModel;
       // The compression model was blocked and the fallback model is another:
       // the entry starts its attempts again on the fallback model, and the
@@ -8690,6 +8694,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       this.writeMergeQueue(queue.filter((_, i) => i !== at));
       if (this.landsAsPlanned()) this.mergePicksDeferred = true;
+      // The blocked model, as executeMerge chose it for the entry.
+      if (blocked) this.diag.warn(`[autobiographical] L${updated.level} merge blocked by provider policy (cyber_policy) for ${updated.fallbackModel ? fallback ?? this.config.compressionModel : this.config.compressionModel}`);
       this.quarantineMerge(updated, rejection, limit);
       this.store?.sync();
       return;
@@ -10320,16 +10326,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 `the L${merge.level} merge of ${merge.sourceIds.length} summaries, which goes on as after its refusal (no pause)`,
             );
             this.mergeFailureOrder.delete(mergeFailureKey(merge));
-            this.recordMergeRejection(
-              merge,
-              new MergeDispositionRejection(
-                merge.level,
-                'provider_error',
-                sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: `persistent-${failureClass}` }),
-                undefined,
-                `persistent-${failureClass}`,
-              ),
+            const rejection = new MergeDispositionRejection(
+              merge.level,
+              'provider_error',
+              sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: `persistent-${failureClass}` }),
+              undefined,
+              `persistent-${failureClass}`,
             );
+            rejection.fallbackHeld = true;
+            this.recordMergeRejection(merge, rejection);
             return;
           }
           if (!isAdmissionDeferral(error) && this.isCompressionBranchCurrent(sourceBranch)) {
@@ -13566,9 +13571,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // nothing is thrown, the lane isn't paused, and the ladder goes on as
         // after the fallback model's refusal. ladderStep, the rung's only
         // caller, has checked that the branch is current.
-        if (curveLabel === 'fallback-model') {
+        // A ladder a policy block moved to the fallback model (model is not
+        // the compression model) is the fallback's on every rung, so each
+        // rung takes the same check.
+        const onFallback = model !== this.requireCompressionModel();
+        if (curveLabel === 'fallback-model' || (onFallback && this.isCompressionBranchCurrent(sourceBranch))) {
           fallbackModelHeld = this.fallbackModelHeldUntil(error);
           if (fallbackModelHeld !== undefined) {
+            if (onFallback) {
+              this.diag.warn(
+                `[autobiographical] fallback model ${model} is held ${heldUntilText(fallbackModelHeld)}: its ${curveLabel} rung is decided for ` +
+                  `chunk ${chunk.index}, which goes on as after its refusal (no pause)`,
+              );
+            }
             return { curveLabel, requestHash, outcome: 'provider_error', errorType: `persistent-${compressionFailureClass(error)}` };
           }
         }

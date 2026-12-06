@@ -21,10 +21,16 @@
     pauses the compression lane: the work moves to the fallback or is
     quarantined. A merge moved by a block gets `mergeAttemptLimit` attempts
     on the fallback, not the single fallback attempt given after refusals.
+    A long hold of the fallback model on work a block moved there pauses no
+    lane, as on the fallback-model rung: it decides the L1 rung it met, and
+    quarantines the merge at once.
     An L1 or merge the fallback writes stores no reasoning blocks
     (`responseContent`), since the fallback signed them.
   - **Persisted state.** New optional fields: `blockedModels` in L1 family
     progress, `blockedModel` on merge queue entries, `category` on L1
     quarantine records and `lastRefusalCategory` on merge quarantine
-    records. Older versions ignore them, and may drop them on a rewrite, after
-    which the blocked model can be sent the work again.
+    records. Older versions ignore them, so an L1 can be sent to the blocked
+    model again at once, and they may drop the fields on a rewrite. An older
+    version reads a merge a block moved (`fallbackModel` with its attempts
+    reset) as on its one fallback attempt, and sends that request to the
+    fallback up to `mergeAttemptLimit` times before the quarantine.
