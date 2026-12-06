@@ -1,6 +1,7 @@
 import { compressionInstruction, hasCompressionTemplate, validateCompressionInstructions } from '../compression-instructions.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { Membrane, NormalizedRequest, NormalizedResponse, ContentBlock, CompleteOptions } from '@animalabs/membrane';
+import * as membraneExports from '@animalabs/membrane';
 import { NativeFormatter } from '@animalabs/membrane';
 import { registerStateIfAbsent } from '../state-registration.js';
 import { describeThrown } from '../describe-thrown.js';
@@ -72,6 +73,7 @@ import { persistMintRequestPreimage } from '../mint-preimage.js';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { types as utilTypes } from 'node:util';
 import type {
   CompressionQuarantineBinding, CompressionQuarantineInspection, CompressionQuarantineRecordView,
   CompressionQuarantineReleaseSelection, CompressionQuarantineReleaseResult,
@@ -501,11 +503,18 @@ function compressionFailureKind(error: unknown): CompressionFailureKind {
  * HTTP 400 block `invalid_request`) or `unknown` (membrane 0.9.0 types an
  * in-band block, an HTTP 200 body or a stream error frame, `unknown`, keeping
  * the code); the message text is never read, and every other error is
- * undefined here and stays what it was. The answer is what an Anthropic `cyber` refusal is to the ladder: no
+ * undefined here and stays what it was. The answer reads as an Anthropic `cyber` refusal does: no
  * content, a `refusal` stop, `stop_details.category` in its raw response, and
- * no usage count (the request's bound prices whatever follows). From there it
- * takes the refusal's own path: the same rungs, attempt limits, fallback
- * model and quarantine, and nothing more.
+ * no usage count. It carries PROVIDER_POLICY_BLOCK, which tells it from a
+ * model's refusal: a block is terminal for the model that returned it
+ * (isProviderPolicyBlock). The provider counts each flagged request toward
+ * revoking access (OpenAI: for the whole organization when requests carry no
+ * per-user `safety_identifier`, and compression requests carry none), so no
+ * further request of that model goes out for this work: the outcome is
+ * recorded as a `refusal` with its category, then the request goes to
+ * `compressionFallbackModel` once when fallbackAfterBlock names it, and
+ * otherwise to quarantine. The failed request (`rawRequest`) is not kept on
+ * the answer.
  */
 function providerPolicyRefusal(error: unknown): NormalizedResponse | undefined {
   if (!error || typeof error !== 'object' || isCompressionWithdrawn(error)) return undefined;
@@ -522,10 +531,271 @@ function providerPolicyRefusal(error: unknown): NormalizedResponse | undefined {
     stopReason: 'refusal',
     usage: { inputTokens: 0, outputTokens: 0 },
     raw: {
-      request: (error as { rawRequest?: unknown }).rawRequest,
       response: { stop_details: { category }, error: (error as { rawError?: unknown }).rawError },
     },
+    [PROVIDER_POLICY_BLOCK]: true,
   } as unknown as NormalizedResponse;
+}
+
+/** Marks providerPolicyRefusal's answer: a provider policy block, not a model's refusal. */
+const PROVIDER_POLICY_BLOCK: unique symbol = Symbol('providerPolicyBlock');
+
+/** Whether a compression answer is a provider policy block (providerPolicyRefusal), not a model's refusal. */
+function isProviderPolicyBlock(response: unknown): boolean {
+  return !!response && typeof response === 'object' &&
+    (response as { [PROVIDER_POLICY_BLOCK]?: unknown })[PROVIDER_POLICY_BLOCK] === true;
+}
+
+/**
+ * Whether two compression model names name the same model, as far as this
+ * process can tell: equal after trimming and case, or equal once a route
+ * prefix (everything up to the last `/`, as in `openrouter/gpt-x`) is left
+ * out. A policy block is terminal for its model, so a fallback model that is
+ * the blocked one under another route is not asked. Names that differ prove
+ * nothing: an alias resolved below membrane (a proxy, a router, a provider's
+ * own alias) is invisible here. A configured fallback model counts as the
+ * operator's permission to send it the blocked request once; a fallback name
+ * that aliases to the blocked model is the operator's configuration to
+ * avoid (a known limit).
+ */
+function sameCompressionModel(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  const bare = (name: string): string => {
+    const lowered = name.trim().toLowerCase();
+    return lowered.slice(lowered.lastIndexOf('/') + 1);
+  };
+  return a.trim().toLowerCase() === b.trim().toLowerCase() || bare(a) === bare(b);
+}
+
+/**
+ * Membrane's own adapters, by export name, that send one HTTP request per
+ * `complete` call when membrane's `retry: false` is passed and the adapter
+ * holds no credential resolver (membrane 0.8.0, 0.9.0 and 0.10.4 read: each
+ * one's `complete` makes one `fetch`, or one Anthropic SDK call with
+ * `maxRetries: 0`). MockAdapter sends nothing. Looked up by name on the
+ * membrane module the host resolves, so a version without one simply has
+ * fewer.
+ */
+const SINGLE_SEND_ADAPTER_EXPORTS = [
+  'AnthropicAdapter', 'OpenAIResponsesAPIAdapter', 'OpenAIResponsesAdapter', 'OpenRouterAdapter', 'OpenAIAdapter',
+  'OpenAICompatibleAdapter', 'OpenAICompletionsAdapter', 'GeminiAdapter', 'BedrockAdapter', 'MockAdapter',
+] as const;
+
+/**
+ * A class's methods and accessors as its prototype chain gives them (the
+ * nearest definition of each name, `constructor` left out): what an
+ * instance of it runs.
+ */
+type ClassShape = ReadonlyMap<PropertyKey, readonly [unknown, unknown, unknown]>;
+
+function classShape(ctor: unknown): ClassShape | undefined {
+  if (typeof ctor !== 'function') return undefined;
+  const shape = new Map<PropertyKey, readonly [unknown, unknown, unknown]>();
+  for (let level: unknown = (ctor as { prototype?: unknown }).prototype; level !== null && typeof level === 'object' && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+    for (const key of Reflect.ownKeys(level)) {
+      if (key === 'constructor' || shape.has(key)) continue;
+      const descriptor = Object.getOwnPropertyDescriptor(level, key)!;
+      shape.set(key, [descriptor.value, descriptor.get, descriptor.set]);
+    }
+  }
+  return shape;
+}
+
+function sameClassShape(a: ClassShape, b: ClassShape): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, [value, get, set]] of a) {
+    const other = b.get(key);
+    if (other === undefined || other[0] !== value || other[1] !== get || other[2] !== set) return false;
+  }
+  return true;
+}
+
+/**
+ * Membrane's `Membrane` class and its single-send adapters
+ * (SINGLE_SEND_ADAPTER_EXPORTS), each with its shape as this module found
+ * it when it loaded: a method patched on the class since is seen. A known
+ * limit: a patch made before this module loaded is not. Its shape is taken
+ * as the standard one, so a host that replaced `Membrane.prototype.complete`
+ * before importing CM passes, and the post-block send can then go out more
+ * than once (a block, then the fallback send answered by an HTTP 401 that
+ * the patched method resends).
+ */
+const STANDARD_MEMBRANE_CLASSES: ReadonlyMap<string, { ctor: { prototype: object }; shape: ClassShape }> = (() => {
+  const exports = membraneExports as unknown as Record<string, unknown>;
+  const classes = new Map<string, { ctor: { prototype: object }; shape: ClassShape }>();
+  for (const name of ['Membrane', ...SINGLE_SEND_ADAPTER_EXPORTS]) {
+    const ctor = exports[name];
+    const shape = classShape(ctor);
+    if (shape !== undefined) classes.set(name, { ctor: ctor as { prototype: object }, shape });
+  }
+  return classes;
+})();
+
+/**
+ * Why `instance` is not exactly an unmodified instance of one of the
+ * standard classes named, or undefined when it is: not a Proxy (a wrapper);
+ * its prototype is that class's own (not a subclass, not a host class); the
+ * class's methods are as they were when this module loaded; and the
+ * instance has no own accessor, and no own property that stands in for one
+ * of the class's methods (`complete`, `stream`, or any other).
+ */
+function nonStandardInstance(instance: object, names: readonly string[], what: string): string | undefined {
+  if (utilTypes.isProxy(instance)) return `the ${what} is a wrapper (a Proxy)`;
+  const prototype: unknown = Object.getPrototypeOf(instance);
+  const standard = names.map((name) => STANDARD_MEMBRANE_CLASSES.get(name))
+    .find((known) => known !== undefined && known.ctor.prototype === prototype);
+  if (standard === undefined) return `the ${what} is not exactly one of membrane's own classes (a subclass or a host class)`;
+  const shape = classShape(standard.ctor)!;
+  if (!sameClassShape(shape, standard.shape)) return `a method of the ${what}'s class has been replaced`;
+  for (const key of Reflect.ownKeys(instance)) {
+    const descriptor = Object.getOwnPropertyDescriptor(instance, key);
+    if (descriptor?.get || descriptor?.set) return `the ${what} has its own accessor ${String(key)}`;
+    if (shape.has(key)) return `the ${what} has its own ${String(key)}, in place of its class's`;
+  }
+  return undefined;
+}
+
+/** An own data property of `instance`, read without running a getter. */
+function ownData(instance: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(instance, key);
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+/**
+ * Why membrane may put a post-block fallback request on the wire more than
+ * once, or send something else than CM handed it, or undefined when it
+ * sends it exactly once as handed. The fallback model's one request after a
+ * provider policy block goes through `membrane.complete` with
+ * `retry: false`, which ends membrane's retry loop. CM can vouch for that
+ * only for membrane's own code, so the request goes out only when:
+ * - the membrane object CM calls is exactly an unmodified instance of
+ *   membrane's `Membrane` (nonStandardInstance: no subclass, no wrapper, no
+ *   own or replaced `complete`, `stream` or other method), with no
+ *   `beforeRequest` hook, which runs before the send and may replace the
+ *   request;
+ * - the adapter it holds (its `adapter` field) is exactly an unmodified
+ *   instance of one of membrane's own adapter classes
+ *   (SINGLE_SEND_ADAPTER_EXPORTS), by the same test;
+ * - neither of membrane's own resends applies: fetchWithCredentials
+ *   (membrane 0.9.0 dist/providers/credentials.js:5-27; the same loop in
+ *   0.8.0 and 0.10.4) sends the request again with a refreshed credential
+ *   after an HTTP 401 whenever the adapter's `credentials` is a resolver
+ *   function (AnthropicAdapter with `credentials` or a function
+ *   `authToken`; OpenAIResponsesAPIAdapter with `credentials`), and an
+ *   Anthropic adapter whose cache keepalive covers the `complete` lane
+ *   replays a request's prefix later.
+ * Anything else is not sent the request: CM can't tell how often it sends.
+ */
+function postBlockSendWithheld(membrane: unknown): string | undefined {
+  if (membrane === null || typeof membrane !== 'object') return 'CM can\'t see the membrane object, so it can\'t tell that the request is sent once';
+  const membraneProblem = nonStandardInstance(membrane, ['Membrane'], 'membrane object');
+  if (membraneProblem !== undefined) return `${membraneProblem}, so CM can't tell that the request is sent once`;
+  const config = ownData(membrane, 'config');
+  const hooks = config !== null && typeof config === 'object' ? (config as { hooks?: unknown }).hooks : undefined;
+  if (hooks !== null && typeof hooks === 'object' && (hooks as { beforeRequest?: unknown }).beforeRequest !== undefined) {
+    return 'the membrane object has a beforeRequest hook, which may replace the request it sends';
+  }
+  const adapter = ownData(membrane, 'adapter');
+  if (adapter === null || typeof adapter !== 'object') {
+    return 'CM can\'t see the membrane adapter, so it can\'t tell that the request is sent once';
+  }
+  const adapterProblem = nonStandardInstance(adapter, SINGLE_SEND_ADAPTER_EXPORTS, 'membrane adapter');
+  if (adapterProblem !== undefined) return `${adapterProblem}, so CM can't tell that the request is sent once`;
+  if (typeof ownData(adapter, 'credentials') === 'function') {
+    return 'the membrane adapter resolves credentials, and membrane resends a request once after an HTTP 401 with a refreshed one';
+  }
+  const keepalive = ownData(adapter, 'cacheKeepalive');
+  if (keepalive !== undefined && keepalive !== null) {
+    const state = keepalive as { stopped?: unknown; cfg?: { lanes?: unknown } };
+    const lanes = state.cfg?.lanes;
+    if (state.stopped !== true && (!Array.isArray(lanes) || lanes.includes('complete'))) {
+      return 'the membrane adapter\'s cache keepalive may replay a complete request';
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The models that have blocked a merge queue entry's group (its
+ * `blockedModels`), or undefined when the entry is marked `policyBlocked`
+ * without them (written before the names were kept): which model blocked
+ * it is then unknown, so every model is barred (fallbackAfterBlock), and
+ * the group is quarantined with no send. The current config is no
+ * evidence: the models may have been swapped since.
+ */
+function mergeBlockedModels(entry: { policyBlocked?: boolean; blockedModels?: string[] }): string[] | undefined {
+  if (Array.isArray(entry.blockedModels)) return entry.blockedModels.filter((name): name is string => typeof name === 'string');
+  return entry.policyBlocked === true ? undefined : [];
+}
+
+/** The fallback model that may get the one request after a block, or why none may (fallbackAfterBlock). */
+type FallbackAfterBlock = { model: string; withheld?: undefined } | { model?: undefined; withheld?: string };
+
+/**
+ * The errorType of an L1 canonical outcome that no request answered: the
+ * compression model blocked the chunk under another request config
+ * (priorPolicyBlocks), so the canonical was not sent. Counted as no
+ * answered attempt.
+ */
+const PRIOR_POLICY_BLOCK = 'prior-policy-block';
+
+/**
+ * Whether an L1 outcome record stands for a request that went to a model:
+ * not an admission rejection, nor a block known from before
+ * (PRIOR_POLICY_BLOCK), which no request answered. A block's attempt
+ * (blockedAttempt) counts these.
+ */
+function outcomeWasSent(outcome: CompressionRefusalOutcomeRecord): boolean {
+  return outcome.outcome !== 'admission_rejected' && outcome.errorType !== PRIOR_POLICY_BLOCK;
+}
+
+/**
+ * How many of an L1 family's requests were put to a model: its count kept
+ * before each send (sentRequests), which a failed send is in, or, where the
+ * record is older than that count or the count is short of them, its
+ * answered outcomes (outcomeWasSent).
+ */
+function familySends(outcomes: readonly CompressionRefusalOutcomeRecord[], sentRequests: number | undefined): number {
+  return Math.max(sentRequests ?? 0, outcomes.filter(outcomeWasSent).length);
+}
+
+/**
+ * A deep copy of a request about to be sent (its tools, system prompt,
+ * messages and config), with its hash: the copy is what is sent, and
+ * nothing outside CM holds it, so a host's later in-place change of its
+ * own tool definitions or messages doesn't reach it. Undefined when the
+ * request can't be copied (structuredClone refuses a function or a Proxy
+ * in it, say): then the post-block fallback has no request it may send.
+ */
+function deepRequestCopy(request: NormalizedRequest): { request: NormalizedRequest; hash: string } | undefined {
+  try {
+    const copy = structuredClone(request);
+    return { request: copy, hash: sha256Json(copy) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Which job a blocked request's copy belongs to (blockedRequestCopies): an
+ * L1 chunk, by its source hash, and the model that blocked it; or a merge,
+ * by its queue entry (mergeFailureKey).
+ */
+function blockedRequestKey(job: { chunkSourceHash: string; model: string } | { merge: { level: number; sourceIds: readonly string[] } }): string {
+  return 'merge' in job ? `merge\u0000${mergeFailureKey(job.merge)}` : `l1\u0000${job.chunkSourceHash}\u0000${job.model}`;
+}
+
+/**
+ * A deep copy of `request` with only its model changed (config.model). The
+ * same request at CM's level only: the adapter serializes it for the model
+ * it names, so its wire body can differ from the original's in fields that
+ * depend on the model (with membrane 0.9.0's OpenAICompatibleAdapter,
+ * gpt-4o gets `max_tokens` where gpt-5 gets `max_completion_tokens`). CM
+ * does not establish wire equivalence; a known limit.
+ */
+function requestWithModel(request: NormalizedRequest, model: string): NormalizedRequest {
+  const copy = structuredClone(request);
+  return { ...copy, config: { ...copy.config, model } };
 }
 
 /** Membrane error types a provider policy block can arrive as (providerPolicyRefusal). */
@@ -1116,6 +1386,8 @@ interface CompressionFamilyProgress {
   chunkSourceHash: string;
   /** The chunk's message ids, whose hash is chunkSourceHash. Absent on entries written before it was added. */
   sourceIds?: string[];
+  /** The family's compression model (priorPolicyBlock reads it). Absent on entries written before it was added. */
+  model?: string;
   /** Deterministic outcomes observed so far, by curveLabel and requestHash. */
   outcomes: CompressionRefusalOutcomeRecord[];
   /** The canonical's input tokens as the provider counted them, when it answered:
@@ -1126,6 +1398,23 @@ interface CompressionFamilyProgress {
    *  admits that hoist as it did before. Absent on entries written before it
    *  was added. */
   sourceOnlyProviderInputTokens?: number;
+  /**
+   * How many of this family's requests have been put to a model: counted
+   * and written (synced) before each send, so a send that fails for any
+   * reason (a 503, a timeout, a crash while it was out) counts as one. A
+   * block's attempt (blockedAttempt) counts these. Absent on entries
+   * written before it was kept: the family's answered outcomes stand for
+   * its sends then (familySends).
+   */
+  sentRequests?: number;
+  /**
+   * The hash of the fallback model's one request after a block, written
+   * (synced) before that request goes out: the send is spent from then on.
+   * A ladder that finds it with no answer to that request recorded (an
+   * exit, a crash or a detach while it was out) notes the rung as decided
+   * (`after-policy-block-unsettled`) and sends it nothing again.
+   */
+  fallbackSentHash?: string;
   updated: number;
 }
 
@@ -1289,6 +1578,23 @@ class MergeDispositionRejection extends Error {
   readonly errorType?: string;
   /** A refusal's category (refusalCategoryLabel), when its answer gave one. */
   readonly refusalCategory?: string;
+  /** The refusal was a provider policy block (isProviderPolicyBlock): terminal for the model that returned it. */
+  readonly policyBlock: boolean;
+  /** The name of the model that returned the block (policyBlock); absent for a block known from before, which sent nothing. */
+  readonly blockedModel?: string;
+  /**
+   * The blocked request was a resend within its attempt (the copy with the
+   * reasoning stripped after a carrier rejection), not the attempt's own
+   * request.
+   */
+  readonly blockedResend: boolean;
+  /**
+   * How many of the group's requests had been put to a model before the
+   * one this answered (noteMergeSend), failed sends included; absent when
+   * no send was counted (a rejection with no call, or a merge not at the
+   * head of the queue).
+   */
+  readonly sendIndex?: number;
   readonly requestHash: string;
 
   constructor(
@@ -1298,6 +1604,10 @@ class MergeDispositionRejection extends Error {
     stopReason?: string,
     errorType?: string,
     refusalCategory?: string,
+    policyBlock = false,
+    blockedModel?: string,
+    blockedResend = false,
+    sendIndex?: number,
   ) {
     super(
       `L${targetLevel} merge response rejected by terminal-disposition gate: ` +
@@ -1310,6 +1620,10 @@ class MergeDispositionRejection extends Error {
     if (stopReason !== undefined) this.stopReason = stopReason;
     if (errorType !== undefined) this.errorType = errorType;
     if (refusalCategory !== undefined) this.refusalCategory = refusalCategory;
+    this.policyBlock = policyBlock;
+    if (blockedModel !== undefined) this.blockedModel = blockedModel;
+    this.blockedResend = blockedResend;
+    if (sendIndex !== undefined) this.sendIndex = sendIndex;
   }
 }
 
@@ -1334,7 +1648,12 @@ interface MergeQuarantineRecord {
   lastOutcome: CompressionAttemptOutcome;
   lastStopReason?: string;
   lastErrorType?: string;
-  /** The last rejection's refusal category (refusalCategoryLabel), when it was a refusal that gave one. */
+  /**
+   * The category of the last refusal among the merge's attempts
+   * (refusalCategoryLabel), when that refusal gave one; kept on the queue
+   * entry between attempts, so a later rejection of another kind doesn't
+   * lose it.
+   */
   lastRefusalCategory?: string;
   lastRequestHash?: string;
   quarantinedAt: number;
@@ -1417,6 +1736,34 @@ interface CompressionRefusalOutcomeRecord {
   errorType?: string;
   /** A refusal's category, as its answer gave it (refusalCategoryLabel); absent when it gave none, and on entries written before it was kept. */
   refusalCategory?: string;
+  /**
+   * The refusal was a provider policy block (isProviderPolicyBlock), which is
+   * terminal for the model that returned it: kept in the family's progress so
+   * a resumed ladder skips that model's rungs as this one did.
+   */
+  policyBlock?: true;
+  /**
+   * The name of the model that returned the block (policyBlock): no request
+   * of this chunk goes to it again, under any family or config (the
+   * ladder's blockedModels). Absent on entries written before it was kept,
+   * and on the canonical noted for a sealed chunk (the ladder's sealed),
+   * which no model was sent. A block that names no model seals the chunk:
+   * no model is sent it again.
+   */
+  blockedModel?: string;
+  /**
+   * Which of the chunk's L1 attempts the block (policyBlock) answered,
+   * recorded at the block: the number of this chunk's requests sent before
+   * it, in any of its request families (0: the chunk's first request). Kept
+   * only on a block of a family's canonical request as planned; a block of
+   * anything else (a recall variant, a hoist, source-only-final, a split
+   * piece, a tool_use or plain-prose retry, the canonical's copy with its
+   * reasoning stripped) follows a send of the chunk, and has none. Only a
+   * block of the first attempt (0) lets the fallback model have its one
+   * request after it. A block with any other value, or none (as on blocks
+   * written before it was kept), quarantines with no fallback send.
+   */
+  blockedAttempt?: number;
   admittedTokens?: number;
   budgetTokens?: number;
 }
@@ -1522,6 +1869,8 @@ type CompressionQuarantineEvent =
       record?: CompressionRefusalQuarantineRecord;
       targetClaimId?: string;
       outcomes: CompressionRefusalOutcomeRecord[];
+      /** The family's sentRequests (CompressionFamilyProgress) at its exhaustion. Additive: old readers ignore it. */
+      sentRequests?: number;
     })
   | (CompressionQuarantineEventBase & {
       kind: 'alert_pending';
@@ -1549,6 +1898,8 @@ interface ActiveCompressionQuarantine {
   generationId: string;
   record: CompressionRefusalQuarantineRecord;
   outcomes: CompressionRefusalOutcomeRecord[];
+  /** How many of the family's requests were put to a model (CompressionFamilyProgress.sentRequests); absent when not kept. */
+  sentRequests?: number;
   pendingAlert?: { eventId: string; alertKey: string };
   sentAlertKeys: Set<string>;
 }
@@ -1710,6 +2061,7 @@ function projectCompressionQuarantineEvents(
           generationId: item.generationId,
           record: item.record,
           outcomes: outcomeList(item.outcomes, strict),
+          ...(sentCount(item.sentRequests) !== undefined ? { sentRequests: sentCount(item.sentRequests) } : {}),
           ...(item.pendingAlert ? { pendingAlert: item.pendingAlert } : {}),
           sentAlertKeys: new Set(Array.isArray(item.sentAlertKeys) ? item.sentAlertKeys : []),
         });
@@ -1753,6 +2105,7 @@ function projectCompressionQuarantineEvents(
         generationId,
         record,
         outcomes: outcomeList(event.outcomes, strict),
+        ...(sentCount(event.sentRequests) !== undefined ? { sentRequests: sentCount(event.sentRequests) } : {}),
         sentAlertKeys: new Set<string>(),
       });
       continue;
@@ -1799,6 +2152,11 @@ export function compressionQuarantineHolds(ledger: unknown, legacy: unknown): {
 }
 
 /** A quarantine entry's outcomes as read back from the ledger: the objects in a list that carry a string `outcome`, and nothing else. */
+/** A stored count of sent requests (sentRequests), or undefined when the value is none. */
+function sentCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
 function outcomeList(value: unknown, strict = false): CompressionRefusalOutcomeRecord[] {
   if (strict && (!Array.isArray(value) || value.some((entry) =>
     typeof entry !== 'object' || entry === null || typeof entry.outcome !== 'string'))) {
@@ -1824,6 +2182,7 @@ interface SerializedCompressionQuarantine {
   generationId: string;
   record: CompressionRefusalQuarantineRecord;
   outcomes: CompressionRefusalOutcomeRecord[];
+  sentRequests?: number;
   pendingAlert?: { eventId: string; alertKey: string };
   sentAlertKeys: string[];
 }
@@ -2617,7 +2976,58 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // Hierarchical state
   protected summaries: SummaryEntry[] = [];
   protected summaryIdCounter = 0;
-  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean }> = [];
+  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean; lastRefusalCategory?: string; policyBlocked?: boolean; blockedModels?: string[]; blockedAttempt?: number; blockedRequestHash?: string; sentRequests?: number; fallbackSent?: boolean }> = [];
+
+  /**
+   * The request a job's first send put on the wire, when a provider policy
+   * blocked it: the deep copy that send was made from (deepRequestCopy),
+   * with its hash, by job (blockedRequestKey). A first send is made from
+   * such a copy, with membrane's own retries off, only when a fallback
+   * model is configured (guardedFirstSend), so a copy here is of a request
+   * that went on the wire exactly once. The post-block fallback is sent this
+   * copy with only its model changed (in CM's request; the adapter then
+   * serializes it for the fallback model, see requestWithModel), or
+   * nothing: a job with no copy here
+   * (none could be taken, the block was of a send with retries on, or the
+   * process has restarted since) is quarantined. In memory only, and
+   * bounded (BLOCKED_REQUEST_COPIES_MAX, the oldest dropped first).
+   */
+  private readonly blockedRequestCopies = new Map<string, { request: NormalizedRequest; hash: string }>();
+  private static readonly BLOCKED_REQUEST_COPIES_MAX = 64;
+
+  /** Keep the copy a blocked first send was made from (blockedRequestCopies). */
+  private keepBlockedRequestCopy(key: string, copy: { request: NormalizedRequest; hash: string }): void {
+    this.blockedRequestCopies.delete(key);
+    this.blockedRequestCopies.set(key, copy);
+    while (this.blockedRequestCopies.size > AutobiographicalStrategy.BLOCKED_REQUEST_COPIES_MAX) {
+      this.blockedRequestCopies.delete(this.blockedRequestCopies.keys().next().value!);
+    }
+  }
+
+  /**
+   * The copy kept for `key` (blockedRequestCopies) when it is still the
+   * request `hash` names, unchanged since its send; otherwise undefined.
+   */
+  private blockedRequestCopy(key: string, hash: string | undefined): NormalizedRequest | undefined {
+    const kept = this.blockedRequestCopies.get(key);
+    if (!kept || hash === undefined || kept.hash !== hash) return undefined;
+    try {
+      return sha256Json(kept.request) === kept.hash ? kept.request : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether a job's send is made from a deep copy, with membrane's own
+   * retries off: its first send (no send of the job counted before it,
+   * `sendsBefore` 0), when a fallback model is configured, so a block of it
+   * may be followed by the fallback model's one send. One `complete` is
+   * then one request on the wire, and the copy is the request it carried.
+   */
+  private guardedFirstSend(sendsBefore: number | undefined): boolean {
+    return sendsBefore === 0 && !!this.config.compressionFallbackModel && !this.externalWork;
+  }
 
   /**
    * Live merge-quarantine records keyed by sha256(sourceIds). Loaded from
@@ -3777,12 +4187,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * cancellation. That check is what tells it from the generation's own
    * cancellation, since endGeneration() ends the generation before it aborts
    * the calls.
+   *
+   * `noRetry` passes membrane `retry: false` (membrane ^0.8.0 has it): a
+   * failed send is not sent again by membrane's own retry loop. It is used
+   * for the one request the fallback model gets after a provider policy
+   * block (fallbackAfterBlock); postBlockSendWithheld says when membrane
+   * would send it more than once, and then it is not sent at all.
    */
-  private async callProvider(membrane: Membrane, request: NormalizedRequest): Promise<NormalizedResponse> {
+  private async callProvider(membrane: Membrane, request: NormalizedRequest, noRetry = false): Promise<NormalizedResponse> {
     const call = new AbortController();
     this.callsOut.add(call);
     try {
-      return await membrane.complete(request, { formatter: this.nativeFormatter, signal: call.signal });
+      return await membrane.complete(request, {
+        formatter: this.nativeFormatter, signal: call.signal, ...(noRetry ? { retry: false } : {}),
+      });
     } finally {
       this.callsOut.delete(call);
     }
@@ -3791,12 +4209,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * callProvider for an L1 or merge compression request, where a provider's
    * structured policy block comes back as the refusal it stands for
-   * (providerPolicyRefusal), so it meets the refusal handling every rung and
-   * merge attempt already has. Any other failure is thrown as it was.
+   * (providerPolicyRefusal), marked as a block: the ladder and the merge
+   * attempts record it as a refusal and send nothing more to its model
+   * (isProviderPolicyBlock). Any other failure is thrown as it was.
+   * `noRetry`: see callProvider.
    */
-  private async callCompressionProvider(membrane: Membrane, request: NormalizedRequest): Promise<NormalizedResponse> {
+  private async callCompressionProvider(membrane: Membrane, request: NormalizedRequest, noRetry = false): Promise<NormalizedResponse> {
     try {
-      return await this.callProvider(membrane, request);
+      return await this.callProvider(membrane, request, noRetry);
     } catch (error) {
       const refusal = providerPolicyRefusal(error);
       if (refusal === undefined) throw error;
@@ -3836,6 +4256,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.headWindowStartId = null;
     this._cachedHeadStartIndex = null;
     this.compressionRefusalQuarantine.clear();
+    this.blockedRequestCopies.clear();
     this.warnedQuarantineSkips.clear();
     this.pins = [];
     this.pinIdCounter = 0;
@@ -5100,11 +5521,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return typeof category === 'string' ? category : undefined;
   }
 
-  /** A refusal answer's category as an L1 outcome record keeps it (refusalCategoryLabel), or nothing. */
-  private refusalCategoryField(response: unknown): Pick<CompressionRefusalOutcomeRecord, 'refusalCategory'> {
+  /**
+   * A refusal answer's category as an L1 outcome record keeps it
+   * (refusalCategoryLabel), or nothing, and whether it was a provider policy
+   * block (isProviderPolicyBlock), with the name of the model `sentTo`, which
+   * returned it, and, for a block of a family's canonical request as
+   * planned, which of the chunk's attempts it was (`attempt`: blockedAttempt).
+   */
+  private refusalCategoryField(
+    response: unknown, sentTo: string, attempt?: number,
+  ): Pick<CompressionRefusalOutcomeRecord, 'refusalCategory' | 'policyBlock' | 'blockedModel' | 'blockedAttempt'> {
     const category = response && typeof response === 'object'
       ? refusalCategoryLabel(this.refusalCategory(response as NormalizedResponse)) : undefined;
-    return category === undefined ? {} : { refusalCategory: category };
+    return {
+      ...(category === undefined ? {} : { refusalCategory: category }),
+      ...(isProviderPolicyBlock(response)
+        ? { policyBlock: true as const, blockedModel: sentTo, ...(attempt !== undefined ? { blockedAttempt: attempt } : {}) }
+        : {}),
+    };
   }
 
   private compressionResponseStopReason(response: unknown): string | undefined {
@@ -5887,6 +6321,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         generationId: item.generationId,
         record: item.record,
         outcomes: item.outcomes,
+        ...(item.sentRequests !== undefined ? { sentRequests: item.sentRequests } : {}),
         ...(item.pendingAlert ? { pendingAlert: item.pendingAlert } : {}),
         sentAlertKeys: [...item.sentAlertKeys],
       }));
@@ -5985,7 +6420,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // never sent, and not a rung its failures decided, which no provider
         // gave as an answer.
         span.answeredAttempts += active.outcomes.filter(
-          (entry) => entry.outcome !== 'admission_rejected' && !isFailureDecision(entry),
+          (entry) => entry.outcome !== 'admission_rejected' && !isFailureDecision(entry) && entry.errorType !== PRIOR_POLICY_BLOCK,
         ).length;
         span.quarantinedAt = Math.min(span.quarantinedAt, active.record.created);
         if (active.record.created >= (newest.get(hash) ?? -Infinity)) {
@@ -6562,6 +6997,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     outcomes: CompressionRefusalOutcomeRecord[],
     familyOpen: () => boolean,
     spanInWindow: () => boolean,
+    sentRequests?: number,
   ): Promise<'left' | 'written' | 'held' | 'dropped' | undefined> {
     if (!this.store) return undefined;
     let exhaustion: 'left' | 'written' | 'held' | 'dropped' | undefined;
@@ -6585,7 +7021,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return;
       }
       const exhausted = this.appendCompressionQuarantineEvent({
-        kind: 'exhausted', key: record.key, record, outcomes, created: Date.now(),
+        kind: 'exhausted', key: record.key, record, outcomes,
+        ...(sentRequests !== undefined ? { sentRequests } : {}),
+        created: Date.now(),
       }, source);
       exhaustion = 'written';
       if (!this.isCompressionBranchCurrent(source)) return;
@@ -6888,6 +7326,88 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * Provider policy blocks known for this chunk from its other request
+   * families, whatever their model: their quarantine records, and their
+   * progress (the family's own is the ladder's). A family is keyed by the
+   * request config, so a config change mints a new family for the same
+   * chunk, and a quarantined chunk earns a fresh attempt under it. A block
+   * is terminal for the model that returned it whatever the config says,
+   * so the ladder takes these as its own:
+   * - `blockedModels`: the name of every model that blocked the chunk
+   *   (outcome.blockedModel). The new family sends none of them anything,
+   *   as compression model or as fallback model.
+   * - `unnamedBlock`: a block's record names no model (written before the
+   *   names were kept). Which model blocked the chunk is unknown, and
+   *   neither the family's model nor the config now is evidence of it (the
+   *   two models may have been swapped since), so the new family sends no
+   *   model anything.
+   * - `refusalCategory`: a block's category, for each blocked model.
+   * - `fallbackSpent`: a family that saw a block also asked the fallback
+   *   model. The new family asks no fallback model after a block.
+   * - `splitPieceBlocked`: a family's block was of a split-stitch piece.
+   *   The chunk is then never sent whole to any model again, so the new
+   *   family sends no model anything.
+   * - `laterAttemptBlock`: a family's block was not of the chunk's first
+   *   attempt (its blockedAttempt is not 0, or it has none). The new family
+   *   asks no fallback model after the block.
+   * - `otherRequestBlock`: a family's blocked request is not the new
+   *   family's canonical request with only its model changed
+   *   (`canonicalHashFor` gives the hash of the new family's canonical
+   *   request sent to a named model): the tools, the system prompt or any
+   *   other part of the request differ. The fallback model would be sent a
+   *   request that was never blocked, so the new family asks no fallback
+   *   model after the block.
+   * - `sends`: how many of the chunk's requests these families put to a
+   *   model (familySends), failed sends included. A block in the new family
+   *   is of a later attempt when any was.
+   * An operator's clear of a record lifts what it held, as it lifts the
+   * quarantine.
+   */
+  private priorPolicyBlocks(
+    chunkSourceHash: string, familyKey: string, canonicalHashFor: (model: string) => string,
+  ): {
+    blockedModels: string[]; unnamedBlock: boolean; refusalCategories: Map<string, string>; fallbackSpent: boolean;
+    splitPieceBlocked: boolean; laterAttemptBlock: boolean; otherRequestBlock: boolean; sends: number;
+  } {
+    const families: Array<{ outcomes: CompressionRefusalOutcomeRecord[]; sentRequests?: number; fallbackSent?: boolean }> = [];
+    for (const active of this.readCompressionQuarantineProjection().values()) {
+      if (active.record.familyKey === familyKey || active.record.chunkSourceHash !== chunkSourceHash) continue;
+      families.push({ outcomes: active.outcomes, sentRequests: active.sentRequests });
+    }
+    for (const entry of this.readCompressionFamilyProgress().values()) {
+      if (entry.familyKey === familyKey || entry.chunkSourceHash !== chunkSourceHash) continue;
+      families.push({
+        outcomes: outcomeList(entry.outcomes), sentRequests: sentCount(entry.sentRequests),
+        fallbackSent: typeof entry.fallbackSentHash === 'string',
+      });
+    }
+    const found = {
+      blockedModels: [] as string[], unnamedBlock: false, refusalCategories: new Map<string, string>(),
+      fallbackSpent: false, splitPieceBlocked: false, laterAttemptBlock: false, otherRequestBlock: false, sends: 0,
+    };
+    for (const family of families) {
+      found.sends += familySends(family.outcomes, family.sentRequests);
+      const blocks = family.outcomes.filter((outcome) => outcome.policyBlock === true);
+      if (blocks.length === 0) continue;
+      for (const block of blocks) {
+        const name = typeof block.blockedModel === 'string' ? block.blockedModel : undefined;
+        if (block.curveLabel === 'split-stitch') found.splitPieceBlocked = true;
+        if (block.blockedAttempt !== 0) found.laterAttemptBlock = true;
+        if (name === undefined || block.requestHash !== canonicalHashFor(name)) found.otherRequestBlock = true;
+        if (name === undefined) {
+          found.unnamedBlock = true;
+          continue;
+        }
+        if (!found.blockedModels.some((known) => sameCompressionModel(known, name))) found.blockedModels.push(name);
+        if (block.refusalCategory !== undefined && !found.refusalCategories.has(name)) found.refusalCategories.set(name, block.refusalCategory);
+      }
+      // Its one send after the block, answered or marked spent before it went out (fallbackSentHash).
+      if (family.fallbackSent || family.outcomes.some((outcome) => outcome.curveLabel === 'fallback-model')) found.fallbackSpent = true;
+    }
+    return found;
+  }
+
+  /**
    * Durable before the next rung's call: written and synced, so a crash
    * after it never re-pays a request whose answer it records. Only work on
    * the current branch writes; stale-branch work leaves nothing.
@@ -6906,6 +7426,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     canonicalProviderInputTokens: number | undefined,
     sourceOnlyProviderInputTokens: number | undefined,
     sourceIds: readonly string[],
+    sentRequests?: number,
+    fallbackSentHash?: string,
   ): void {
     if (!this.store || !this.isCompressionBranchCurrent(source)) return;
     const progress = this.readCompressionFamilyProgress();
@@ -6916,13 +7438,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const outcome of outcomes) if (!merged.has(answerKey(outcome))) merged.set(answerKey(outcome), { ...outcome });
     const tokens = canonicalProviderInputTokens ?? existing?.canonicalProviderInputTokens;
     const sourceOnlyTokens = sourceOnlyProviderInputTokens ?? existing?.sourceOnlyProviderInputTokens;
+    // Sends only ever add up: another writer's count for this family is kept when it is higher.
+    const known = sentCount(existing?.sentRequests);
+    const sent = sentRequests === undefined ? known : Math.max(sentRequests, known ?? 0);
     progress.set(record.familyKey, {
       familyKey: record.familyKey,
       chunkSourceHash: record.chunkSourceHash,
+      model: record.model,
       sourceIds: [...sourceIds],
       outcomes: [...merged.values()],
       ...(tokens !== undefined ? { canonicalProviderInputTokens: tokens } : {}),
       ...(sourceOnlyTokens !== undefined ? { sourceOnlyProviderInputTokens: sourceOnlyTokens } : {}),
+      ...(sent !== undefined ? { sentRequests: sent } : {}),
+      // Once spent, spent: another writer's mark for this family is kept.
+      ...((fallbackSentHash ?? existing?.fallbackSentHash) !== undefined
+        ? { fallbackSentHash: fallbackSentHash ?? existing!.fallbackSentHash }
+        : {}),
       updated: Date.now(),
     });
     this.writeCompressionFamilyProgress(progress, source);
@@ -6958,6 +7489,67 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       changed = true;
     }
     if (changed) this.writeCompressionFamilyProgress(progress, source);
+  }
+
+  /**
+   * The model that may get the one request that follows a provider policy
+   * block, or why none may (`withheld`, for the block's log line; absent
+   * when no fallback model is configured): the work is then quarantined.
+   * It is compressionFallbackModel when one is configured, its name names
+   * none of `blockedModels` (sameCompressionModel), every model that has
+   * blocked this request, under any config, and membrane will put the
+   * request on the wire exactly once (postBlockSendWithheld). Configuring
+   * it is the operator's permission to send it the blocked request once.
+   * The callers ask only when the block was of the first send of the L1
+   * or merge job, as recorded at the block (the L1 ladder's
+   * onlyFirstAttemptBlocked; a merge entry's blockedAttempt), with every
+   * send counted before it goes out, and only when the request built for
+   * the fallback model is the blocked request with only its model changed
+   * (L1: the canonical as built when the ladder began, onlyThisRequestBlocked
+   * and the kept copy's hash, so a host's in-place change during that
+   * ladder isn't seen; a merge: built again at the send and compared with
+   * the entry's blockedRequestHash). The callers then send it the copy the
+   * blocked send was made from, with only its model changed in CM's
+   * request (not compared on the wire: requestWithModel), or nothing when
+   * this process holds none
+   * (withBlockedRequestCopy), and mark that send spent, durably, before it
+   * goes out (fallbackSentHash; a merge entry's fallbackSent).
+   * `blockedModels` undefined: a block of this request names no model (a
+   * record written before the names were kept), so which model blocked it
+   * can't be told, and no model is sent anything. CM sees model names only,
+   * and membrane resolves no alias before it sends, so a fallback name that
+   * aliases to a blocked model would get that one send (a known limit; the
+   * operator's configuration).
+   */
+  private fallbackAfterBlock(
+    blockedModels: readonly string[] | undefined, membrane: unknown,
+  ): FallbackAfterBlock {
+    const fallback = this.config.compressionFallbackModel;
+    if (!fallback) return {};
+    if (blockedModels === undefined) {
+      return { withheld: `compressionFallbackModel ${fallback} is not asked: the block's record names no model, so CM can't tell which one blocked it` };
+    }
+    const barred = blockedModels.find((blocked) => sameCompressionModel(fallback, blocked));
+    if (barred !== undefined) {
+      return { withheld: `compressionFallbackModel ${fallback} is ${barred}, which blocked this request, so it is not asked` };
+    }
+    const transport = postBlockSendWithheld(membrane);
+    if (transport !== undefined) return { withheld: `compressionFallbackModel ${fallback} is not asked: ${transport}` };
+    return { model: fallback };
+  }
+
+  /**
+   * A fallback decision (fallbackAfterBlock) that names a model only when
+   * `copy`, the blocked request as its send carried it
+   * (blockedRequestCopies), is held: the fallback model is sent that copy
+   * with only its model changed, or nothing.
+   */
+  private withBlockedRequestCopy(decision: FallbackAfterBlock, copy: NormalizedRequest | undefined): FallbackAfterBlock {
+    if (decision.model === undefined || copy !== undefined) return decision;
+    return {
+      withheld: `compressionFallbackModel ${decision.model} is not asked: CM holds no copy of the blocked request as it was sent ` +
+        `(one is taken, in memory, only at a first send made with membrane's retries off, and none outlives the process)`,
+    };
   }
 
   /**
@@ -8669,6 +9261,32 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * Count a send of a queued merge's group on its entry (sentRequests),
+   * written and synced before the call, so a send that fails for any
+   * reason (a 503, a timeout, a crash while it was out) counts: a block
+   * after it is a later attempt's (recordMergeRejection's blockedAttempt).
+   * Gives the number of the group's sends before this one, never less than
+   * the attempts the entry counted, or undefined when the entry is no
+   * longer queued. `fallbackAfterBlock`: the send is the fallback model's
+   * one send after a block, and the same write marks it spent
+   * (fallbackSent) before it goes out, so a crash or exit while it is out
+   * leaves it spent: executeMerge never sends it again.
+   */
+  private noteMergeSend(entry: (typeof this.mergeQueue)[number], fallbackAfterBlock = false): number | undefined {
+    const key = mergeFailureKey(entry);
+    const queue = this.reconcileMergeQueue();
+    const at = queue.findIndex((item) => mergeFailureKey(item) === key);
+    if (at < 0) return undefined;
+    const saved = queue[at]!;
+    const before = Math.max(sentCount(saved.sentRequests) ?? 0, saved.attempts ?? 0);
+    this.writeMergeQueue(queue.map((item, i) => i === at
+      ? { ...item, sentRequests: before + 1, ...(fallbackAfterBlock ? { fallbackSent: true } : {}) }
+      : item));
+    this.store?.sync();
+    return before;
+  }
+
+  /**
    * Bounded-retry accounting for a merge whose response was rejected by the
    * terminal-disposition gate. The attempt counter lives ON the persisted
    * queue entry, so restarts don't reset the policy. At the limit, the merge
@@ -8676,7 +9294,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * never silent loss.
    */
   protected recordMergeRejection(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean },
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean; lastRefusalCategory?: string; policyBlocked?: boolean; blockedModels?: string[]; blockedAttempt?: number; blockedRequestHash?: string; sentRequests?: number; fallbackSent?: boolean },
     rejection: MergeDispositionRejection,
   ): void {
     this.requireBranchMutation('recordMergeRejection');
@@ -8697,15 +9315,69 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // raw→refusal→fallback→tool_use→raw oscillation).
     if (rejection.stopReason === 'refusal') updated.hadRefusal = true;
     if (rejection.outcome !== 'refusal') updated.hadNonRefusal = true;
+    // The last refusal's category: a refusal that gave none leaves none.
+    if (rejection.outcome === 'refusal') {
+      if (rejection.refusalCategory !== undefined) updated.lastRefusalCategory = rejection.refusalCategory;
+      else delete updated.lastRefusalCategory;
+    }
     const limit = Math.max(1, this.config.mergeAttemptLimit ?? 5);
+    // A provider policy block is terminal for the model that returned it
+    // (isProviderPolicyBlock): no further attempt of that model, whatever
+    // the attempt count. The fallback model gets its one attempt only after
+    // a block of the group's first attempt (blockedAttempt 0), only when it
+    // is none of the models that have blocked the group, and only when
+    // executeMerge, at the send, still finds it eligible
+    // (fallbackAfterBlock).
+    const blocked = rejection.policyBlock;
+    // Kept on the entry, durable: no model that has blocked the group is
+    // asked for it again, whatever the config says by then (executeMerge).
+    if (blocked) {
+      updated.policyBlocked = true;
+      // An entry blocked before the names were kept stays unnamed: which
+      // model blocked it is unknown, so no model is asked (mergeBlockedModels).
+      const known = mergeBlockedModels(merge);
+      const name = rejection.blockedModel;
+      if (known !== undefined) {
+        updated.blockedModels = name === undefined || known.some((blockedModel) => sameCompressionModel(blockedModel, name))
+          ? known : [...known, name];
+      }
+      // Which attempt was blocked, recorded at the block: the number of the
+      // group's requests put to a model before the blocked one (its
+      // sendIndex, counted before each send, so a send that failed for any
+      // reason, a 503 or a timeout, is in it), and never less than the
+      // attempts the entry counted (0: the group's first send). Only a
+      // block of the first send's own request lets the fallback model have
+      // its one attempt; a block of a later send, of a resend within an
+      // attempt (the copy with the reasoning stripped), of an unnamed
+      // model, a block with no send counted, or a second block, leaves
+      // none, and the group is quarantined with no send. So is an entry
+      // blocked before the index was kept. The blocked request's hash, as
+      // sent, is kept with it: the fallback model is sent that request with
+      // only its model changed, or nothing (executeMerge).
+      if (merge.policyBlocked !== true && name !== undefined && !rejection.blockedResend && rejection.sendIndex !== undefined) {
+        updated.blockedAttempt = Math.max(rejection.sendIndex, merge.attempts ?? 0);
+        updated.blockedRequestHash = rejection.requestHash;
+      } else {
+        delete updated.blockedAttempt;
+        delete updated.blockedRequestHash;
+      }
+    }
+    const blockedNames = blocked ? mergeBlockedModels(updated) : [];
+    const fallbackEligible = !!this.config.compressionFallbackModel && blockedNames !== undefined &&
+      updated.blockedAttempt === 0 &&
+      !blockedNames.some((blockedModel) => sameCompressionModel(blockedModel, this.config.compressionFallbackModel));
     // Synced, like the transient path's run write: a crash must not undo the
     // attempt the policy counts, the run's end, or a quarantine.
-    if (updated.attempts >= limit) {
+    if (updated.attempts >= limit || blocked || merge.fallbackModel === true) {
       // Fallback-model rung (compressionFallbackModel): every attempt the
-      // compression model made was refused, so the entry gets one more, which
-      // executeMerge sends as the first attempt's request with only the model
-      // changed. Whatever rejects that one quarantines the group.
-      if (this.config.compressionFallbackModel && !updated.fallbackModel && !updated.hadNonRefusal) {
+      // compression model made was refused, or one was blocked by provider
+      // policy, so the entry gets one more, which executeMerge sends as the
+      // first attempt's request with only the model changed. Whatever
+      // rejects that one quarantines the group.
+      if (
+        this.config.compressionFallbackModel && !updated.fallbackModel &&
+        (blocked ? fallbackEligible : !updated.hadNonRefusal)
+      ) {
         updated.fallbackModel = true;
         this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
         this.store?.sync();
@@ -8728,10 +9400,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** Move an exhausted merge into the durable quarantine and receipt it. */
   protected quarantineMerge(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number },
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastRefusalCategory?: string },
     rejection: MergeDispositionRejection,
     limit: number,
   ): void {
+    // The last refusal's, as the queue entry kept it; this rejection's when
+    // the entry kept none (an entry written before it was kept).
+    const lastRefusalCategory = merge.lastRefusalCategory ?? rejection.refusalCategory;
     const record: MergeQuarantineRecord = {
       key: sha256Json(merge.sourceIds),
       level: merge.level,
@@ -8740,7 +9415,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       lastOutcome: rejection.outcome,
       ...(rejection.stopReason !== undefined ? { lastStopReason: rejection.stopReason } : {}),
       ...(rejection.errorType !== undefined ? { lastErrorType: rejection.errorType } : {}),
-      ...(rejection.refusalCategory !== undefined ? { lastRefusalCategory: rejection.refusalCategory } : {}),
+      ...(lastRefusalCategory !== undefined ? { lastRefusalCategory } : {}),
       lastRequestHash: rejection.requestHash,
       quarantinedAt: Date.now(),
     };
@@ -10237,7 +10912,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // Withdrawn by the host, or its call cancelled by the host: no
         // attempt, no streak; the merge stays at the head of the queue for
         // the next tick.
-        if (compressionFailureKind(error) === 'abort') throw error;
+        // The fallback model's one attempt after a block (merge.policyBlocked)
+        // is spent by any failure of its call: the group is quarantined, and
+        // the call isn't made again. A deferral by the caller's provider
+        // admission made no call, and waits as any merge's does.
+        const fallbackAfterBlockFailed = (transport: string): boolean => {
+          if (merge.policyBlocked !== true || merge.fallbackModel !== true || !this.isCompressionBranchCurrent(sourceBranch)) return false;
+          this.mergeFailureOrder.delete(mergeFailureKey(merge));
+          this.recordMergeRejection(merge, new MergeDispositionRejection(
+            merge.level, 'provider_error',
+            sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport }), undefined, transport,
+          ));
+          return true;
+        };
+        if (compressionFailureKind(error) === 'abort') {
+          // A cancellation of a call already out: the request may have
+          // reached the provider. A host's withdrawal made no call.
+          if (!isCompressionWithdrawn(error)) fallbackAfterBlockFailed('after-policy-block-abort');
+          throw error;
+        }
         // Terminal-disposition rejection: the LLM answered, but with a
         // refusal / truncation / tool call / empty — bounded-retry policy,
         // not a crash. Anything else (429, network, timeout) keeps the
@@ -10307,6 +11000,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // interrupt, the run is decided before any pause: the failure that
         // decides it is the merge's own, not the lane's, so it pauses nothing.
         if (failureKind === 'transient') {
+          if (!isAdmissionDeferral(error) && fallbackAfterBlockFailed(`after-policy-block-${compressionFailureClass(error)}`)) return;
           // The fallback-model rung doesn't wait out a long hold of its model
           // (fallbackModelHeldUntil): its attempt is rejected as one its
           // failures decided, which quarantines the group as the fallback
@@ -13100,6 +13794,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     /** Responses the provider gave for a carrier-stripped copy (runAttempt's
      *  degraded path), whose count is the copy's, not the planned request's. */
     const countedStripped = new WeakSet<object>();
+    /**
+     * Which of the chunk's attempts each response answered: the number of
+     * the chunk's requests put to a model before its own (noteSend), in
+     * this family and in its others, failed sends included.
+     */
+    const sendIndexOf = new WeakMap<object, number>();
     /** Split-stitch only: the accepted request hash of every fold part, so a
      *  stitched mint persists each leaf's preimage (its own `requestHash` is
      *  a composite over the parts, not a request). */
@@ -13117,7 +13817,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       ): Promise<unknown> => {
         failedAttempt = undefined;
         attemptStripped = false;
-        attemptRequest = this.prepareCompressionCandidate(attemptRequest, curveLabel);
+        // The fallback model's one send after a block is the blocked send's
+        // copy, prepared as it was sent, with only its model changed: it is
+        // not prepared again.
+        if (!isFallbackAfterBlock(curveLabel)) attemptRequest = this.prepareCompressionCandidate(attemptRequest, curveLabel);
         // Each attempt, a ladder's next rung included, checks before it calls
         // the provider: a strategy let go of between two attempts starts no
         // further call.
@@ -13181,11 +13884,44 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const carrierKnownRejected = knownOutcomes.has(`${carrierLabel}\u0000${attemptHash}`) &&
           requestCarriesReasoning(attemptRequest);
         let providerAnswered = false;
+        // The chunk's first send, its canonical, with a fallback model
+        // configured (guardedFirstSend), goes out from a deep copy with
+        // membrane's own retries off: one complete is one request on the
+        // wire, and the copy is the request it carried, which a block keeps
+        // for the fallback model (blockedRequestCopies).
+        const guarded = !carrierKnownRejected && curveLabel === 'canonical' && this.guardedFirstSend(sendsSoFar());
+        const sentCopy = guarded ? deepRequestCopy(attemptRequest) : undefined;
+        if (sentCopy && sentCopy.hash === attemptHash) {
+          attemptRequest = sentCopy.request;
+          acceptedRequest = attemptRequest;
+        }
+        // The fallback model's one send after a block is marked spent in the
+        // same write that counts it (fallbackSentHash), before it goes out.
+        const fallbackAfterBlock = !carrierKnownRejected && isFallbackAfterBlock(curveLabel);
+        if (fallbackAfterBlock) fallbackSentHash = attemptHash;
+        // Counted and written before the call, outside its catch: a local
+        // failure of that write is no failure of the provider's. A carrier
+        // rejection known from progress sends nothing, and counts nothing.
+        const sendIndex = carrierKnownRejected ? undefined : noteSend();
         try {
           if (carrierKnownRejected) {
             throw Object.assign(new Error('carrier rejection known from progress'), { name: 'CompressionKnownCarrierRejection' });
           }
-          response = await this.callCompressionProvider(ctx.membrane!, attemptRequest);
+          // When the spent mark isn't in the family's durable progress (the
+          // write was not made: the family was dropped meanwhile, or its
+          // branch is no longer current), the send isn't made either.
+          if (fallbackAfterBlock && !this.externalWork && !fallbackSpentDurably(attemptHash)) {
+            throw Object.assign(new Error('the fallback send after a block could not be marked spent before it went out'), {
+              name: 'CompressionFallbackUnrecorded',
+            });
+          }
+          response = await this.callCompressionProvider(ctx.membrane!, attemptRequest, fallbackAfterBlock || guarded);
+          if (sendIndex !== undefined && response && typeof response === 'object') sendIndexOf.set(response, sendIndex);
+          // The canonical goes to the family's model: a block of it keeps the
+          // copy it was sent from, under that model.
+          if (sentCopy && attemptRequest === sentCopy.request && isProviderPolicyBlock(response)) {
+            this.keepBlockedRequestCopy(blockedRequestKey({ chunkSourceHash: quarantineRecord.chunkSourceHash, model }), sentCopy);
+          }
           providerAnswered = true;
           // Keep main's local resume boundary, including carrier retry and
           // error-model attribution, without tracing it as a provider failure.
@@ -13203,11 +13939,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // failure classified as a request-attributable rejection qualifies,
           // which a host's withdrawal never is, whatever it carries: a
           // transient one that merely mentions thinking interrupts the ladder.
-          if (!known && (
+          // The fallback model's one request after a block gets no stripped
+          // second request: the rejection is the rung's outcome.
+          if (isFallbackAfterBlock(curveLabel) || (!known && (
             compressionFailureKind(error) !== 'rejection' ||
             !isCarrierTransportRejection(error) ||
             !requestCarriesReasoning(attemptRequest)
-          )) {
+          ))) {
             throw error;
           }
           // The carrier call has been classified. Fallback setup/progress
@@ -13238,6 +13976,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           failedAttempt = undefined;
           acceptedRequest = stripReasoningFromRequest(attemptRequest);
           attemptStripped = true;
+          noteSend();
           try {
             response = await this.callCompressionProvider(ctx.membrane!, acceptedRequest);
             // Later local errors are not failures of this settled provider call.
@@ -13332,6 +14071,169 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        * doesn't keep, where the ladder made them.
        */
       const familyRecord: CompressionRefusalOutcomeRecord[] = [...progressOutcomes];
+      /**
+       * How many of this family's requests have been put to a model
+       * (CompressionFamilyProgress.sentRequests): counted and written before
+       * each send (noteSend), so one that fails for any reason counts.
+       */
+      let familySentRequests = familySends(progressOutcomes, sentCount(progress?.sentRequests));
+      /** The hash of this family's canonical request sent to `name`, with nothing else changed: a block's record of this very request has it. */
+      const canonicalHashFor = (name: string): string =>
+        name === model ? canonicalRequestHash : sha256Json({ ...request, config: { ...request.config, model: name } });
+      /** Blocks known for this chunk from its other families, of any model (priorPolicyBlocks): a config change doesn't lift them. */
+      const prior = this.priorPolicyBlocks(quarantineRecord.chunkSourceHash, quarantineRecord.familyKey, canonicalHashFor);
+      /**
+       * Why this chunk may be sent to no model at all, or undefined. A block
+       * whose record names no model (written before the names were kept), in
+       * this family or another: which model blocked it can't be told, and
+       * neither the family's model nor the config now is evidence of it. Or
+       * a block of a split piece in another family: the chunk is never sent
+       * whole to any model after it. The canonical is then not sent, nothing
+       * else is, and the chunk is quarantined.
+       */
+      const sealed = (): string | undefined => {
+        if (prior.unnamedBlock || familyRecord.some((noted) => noted.policyBlock === true && typeof noted.blockedModel !== 'string')) {
+          return 'a block of this chunk is recorded without the name of the model that returned it';
+        }
+        if (prior.splitPieceBlocked) return 'a split piece of this chunk was blocked under another request config';
+        return undefined;
+      };
+      /**
+       * Every model that has blocked this chunk by provider policy
+       * (isProviderPolicyBlock), in this family (outcome.blockedModel) or in
+       * another (priorPolicyBlocks), by name. No request of the chunk goes to
+       * any of them again, as compression model or as fallback model, whatever
+       * the config says now.
+       */
+      const blockedModels = (): string[] => {
+        const names = [...prior.blockedModels];
+        for (const noted of familyRecord) {
+          if (noted.policyBlock !== true || typeof noted.blockedModel !== 'string') continue;
+          const name = noted.blockedModel;
+          if (!names.some((known) => sameCompressionModel(known, name))) names.push(name);
+        }
+        return names;
+      };
+      /** Whether `name` may not be sent this chunk: it has blocked it (blockedModels), or the chunk is sealed. */
+      const barred = (name: string): boolean =>
+        sealed() !== undefined || blockedModels().some((blocked) => sameCompressionModel(blocked, name));
+      /**
+       * Whether a provider policy block (isProviderPolicyBlock) answered a
+       * request of this family, now or in its progress, or the compression
+       * model blocked this chunk in another family, or the chunk is sealed:
+       * terminal for the model that returned it. The ladder sends no further
+       * rung of the compression model (hoists, recall variants,
+       * source-only-final, split-stitch, the plain-prose retry); the
+       * fallback-model rung alone may follow, once, and only after a block
+       * of the canonical input itself (fallbackDecision), never for a sealed
+       * chunk. A block of the fallback model ends the ladder.
+       */
+      const policyBlocked = (): boolean => barred(model) || familyRecord.some((noted) => noted.policyBlock === true);
+      /**
+       * Whether the fallback model's one request after a block is spent: this
+       * family asked it (any fallback-model outcome, whatever request it was
+       * asked), or a family of this chunk that saw a block did
+       * (priorPolicyBlocks).
+       */
+      const fallbackSpent = (): boolean =>
+        prior.fallbackSpent || familyRecord.some((noted) => noted.curveLabel === 'fallback-model');
+      /**
+       * Whether every block known for this chunk, in this family and in its
+       * others (prior.laterAttemptBlock), was of the chunk's first attempt,
+       * as recorded at the block (blockedAttempt 0). A block of any later
+       * attempt (after the chunk's first request was answered, in this
+       * family or another; of a recall variant, a hoist, source-only-final,
+       * a split piece, a tool_use or plain-prose retry, the canonical's
+       * stripped copy) lets no fallback send follow.
+       */
+      const onlyFirstAttemptBlocked = (): boolean => !prior.laterAttemptBlock && familyRecord.every((noted) =>
+        noted.policyBlock !== true || noted.blockedAttempt === 0);
+      /**
+       * Whether every block known for this chunk was of the very request
+       * the fallback model would be sent, with only its model different: a
+       * block in this family is of its canonical request (the request the
+       * rung sends), and one in another family must have the hash of this
+       * family's canonical sent to the model that blocked it
+       * (prior.otherRequestBlock). This family's canonical is the one built
+       * when this ladder began: when it differs from a blocked request by
+       * more than its model (tools, system prompt or anything else changed
+       * before this ladder built it), the fallback model is sent nothing.
+       * A change made in place while this ladder runs isn't seen here; the
+       * fallback is then sent the blocked send's copy (blockedSendCopy).
+       */
+      const onlyThisRequestBlocked = (): boolean => !prior.otherRequestBlock;
+      /**
+       * Count a send of this family and write it, synced, before the call
+       * (persistProgress), so a send that fails for any reason, or that a
+       * crash interrupts, makes any later block of the chunk a later
+       * attempt's. Returns the number of the chunk's sends before this one.
+       * Work an operator runs by hand (externalWork) puts nothing to a
+       * model, and counts and writes nothing.
+       */
+      const noteSend = (): number => {
+        const before = sendsSoFar();
+        if (this.externalWork) return before;
+        familySentRequests++;
+        persistProgress();
+        return before;
+      };
+      /** How many of the chunk's requests have been put to a model, in this family and its others. */
+      const sendsSoFar = (): number => prior.sends + familySentRequests;
+      /**
+       * The hash of the fallback model's one request after a block, once it
+       * is marked spent (CompressionFamilyProgress.fallbackSentHash): set
+       * just before that send's count is written, so the mark is durable
+       * before the request goes out.
+       */
+      let fallbackSentHash: string | undefined = typeof progress?.fallbackSentHash === 'string' ? progress.fallbackSentHash : undefined;
+      /**
+       * Whether the family's durable progress holds the fallback send's
+       * spent mark for `hash`. A strategy with no store keeps nothing across
+       * a restart, so there is nothing to mark.
+       */
+      const fallbackSpentDurably = (hash: string): boolean =>
+        !this.store || this.readCompressionFamilyProgress().get(quarantineRecord.familyKey)?.fallbackSentHash === hash;
+      /**
+       * The blocked request as its send carried it (blockedRequestCopies):
+       * the copy the chunk's guarded first send was made from, when that
+       * send was blocked by the one model that has blocked this chunk, and
+       * it is the request whose block is recorded (this family's canonical
+       * sent to that model). Undefined when this process holds none.
+       */
+      const blockedSendCopy = (): NormalizedRequest | undefined => {
+        const names = blockedModels();
+        if (names.length !== 1) return undefined;
+        const name = names[0]!;
+        return this.blockedRequestCopy(
+          blockedRequestKey({ chunkSourceHash: quarantineRecord.chunkSourceHash, model: name }), canonicalHashFor(name),
+        );
+      };
+      /**
+       * The fallback model's decision after a block (this.fallbackAfterBlock):
+       * none while nothing is blocked or once its one request is spent, and
+       * none, with the reason, for a sealed chunk, a block of any attempt
+       * but the chunk's first (onlyFirstAttemptBlocked), or a block of a
+       * request other than the one the fallback model would be sent
+       * (onlyThisRequestBlocked).
+       */
+      const fallbackDecision = (): FallbackAfterBlock => {
+        if (!policyBlocked() || fallbackSpent()) return {};
+        if (sealed() !== undefined) return this.fallbackAfterBlock(undefined, ctx.membrane);
+        const fallback = this.config.compressionFallbackModel;
+        if (!onlyFirstAttemptBlocked()) {
+          return fallback
+            ? { withheld: `compressionFallbackModel ${fallback} is not asked: the block was not of the chunk's first attempt` }
+            : {};
+        }
+        if (!onlyThisRequestBlocked()) {
+          return fallback
+            ? { withheld: `compressionFallbackModel ${fallback} is not asked: the blocked request differs from this one by more than its model` }
+            : {};
+        }
+        return this.withBlockedRequestCopy(this.fallbackAfterBlock(blockedModels(), ctx.membrane), blockedSendCopy());
+      };
+      /** Whether the rung on `curveLabel` is the fallback model's one request after a block: membrane doesn't retry it, nor does CM. */
+      const isFallbackAfterBlock = (curveLabel: string): boolean => curveLabel === 'fallback-model' && policyBlocked();
       let progressCanonicalInputTokens = progress?.canonicalProviderInputTokens;
       // source-only-final's count, the base its hoist is admitted against.
       let progressSourceOnlyInputTokens = progress?.sourceOnlyProviderInputTokens;
@@ -13408,7 +14310,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!familyOpen()) return;
         this.recordCompressionFamilyProgress(
           sourceBranch, quarantineRecord, progressOutcomes, progressCanonicalInputTokens, progressSourceOnlyInputTokens,
-          chunk.messages.map((message) => message.id),
+          chunk.messages.map((message) => message.id), familySentRequests, fallbackSentHash,
         );
         progressSeen = true;
       };
@@ -13455,6 +14357,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         requestHash: string,
         stripped: boolean = false,
       ): CompressionRefusalOutcomeRecord => {
+        // The fallback model's one request after a block (fallbackAfterBlock)
+        // is not sent again, by CM or by membrane (noRetry): any failure of
+        // it decides the rung, with no pause, and the ladder ends in
+        // quarantine. A no-call deferral sent nothing, so the ladder waits
+        // for it as for any rung.
+        if (isFallbackAfterBlock(curveLabel) && !isNoCallDeferral(error)) {
+          return { curveLabel, requestHash, outcome: 'provider_error', errorType: `after-policy-block-${compressionFailureClass(error)}` };
+        }
         // The fallback-model rung doesn't wait out a long hold of its model
         // (fallbackModelHeldUntil): it ends here with a decided outcome, so
         // nothing is thrown, the lane isn't paused, and the ladder goes on as
@@ -13554,7 +14464,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             });
           }
           const kind = compressionFailureKind(error);
-          if (kind === 'abort') throw error;
+          if (kind === 'abort') {
+            // The request may have reached the provider: the fallback model's
+            // one request after a block is spent all the same.
+            if (isFallbackAfterBlock(curveLabel)) {
+              noteOutcome({ curveLabel, requestHash, outcome: 'provider_error', errorType: 'after-policy-block-abort', ...annotation });
+            }
+            throw error;
+          }
           const stripped = attemptStripped;
           const decided: CompressionRefusalOutcomeRecord = kind === 'rejection'
             ? {
@@ -13634,6 +14551,138 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        * reuses it rather than paying for it again.
        */
       let answeredRung: { curveLabel: string; requestHash: string } | undefined;
+      /**
+       * The fallback-model rung (compressionFallbackModel): the canonical
+       * request once more, with only its model changed. Its answer is
+       * persisted as any rung's is, but as text alone, without its reasoning
+       * blocks; the entry's provenance names the model. A failure of its call
+       * that says nothing about the request pauses the lane and the ladder
+       * resumes here, unless it says the model is held for long: then the
+       * rung is decided at once and the ladder goes on (interrupt). After a
+       * block (isFallbackAfterBlock) any failure decides it, and membrane
+       * doesn't retry it. Its known outcome is reused, so a family sends it
+       * at most once. Gives the valid answer, or undefined.
+       */
+      const askFallbackModel = async (fallbackModel: string): Promise<NormalizedResponse | undefined> => {
+        let won: NormalizedResponse | undefined;
+        const curveLabel = 'fallback-model';
+        // After a block, the blocked send's copy (blockedSendCopy), deep
+        // copied again, with only its model changed: the request CM handed
+        // membrane for the blocked model, whatever the host changed in place
+        // since (the adapter serializes it for the fallback model, so the
+        // wire body can differ; see requestWithModel). No rebuild is compared
+        // with it within this ladder: the canonical was built when the ladder
+        // began. fallbackDecision names a model only while that copy is held.
+        const blockedCopy = policyBlocked() ? blockedSendCopy() : undefined;
+        if (policyBlocked() && blockedCopy === undefined) return undefined;
+        const fallbackModelRequest: NormalizedRequest = blockedCopy
+          ? requestWithModel(blockedCopy, fallbackModel)
+          : { ...request, config: { ...request.config, model: fallbackModel } };
+        const requestHash = sha256Json(fallbackModelRequest);
+        if (!knownOutcomes.has(`${curveLabel}\u0000${requestHash}`)) {
+          this.diag.warn(
+            `[autobiographical] L1 compression of chunk ${chunk.index} ` +
+              `${policyBlocked() ? 'blocked by provider policy on' : 'refused on every rung by'} ${model}: ` +
+              `sending the canonical request to compressionFallbackModel ${fallbackModel}`,
+          );
+        }
+        const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
+          fallbackModelRequest, curveLabel, canonicalRecallIds, canonicalRecallLevels, canonicalCoverageHash,
+        ));
+        let rungOutcome: string;
+        if (result.kind === 'decided') {
+          rungOutcome = result.outcome.outcome;
+        } else {
+          const trace = attemptTraces[attemptTraces.length - 1]!;
+          trace.model = fallbackModel;
+          const assessment = this.assessFallbackCompressionResponse(result.response);
+          if (assessment.outcome === 'valid') {
+            trace.outcome = 'success';
+            won = assessment.response;
+            response = assessment.response;
+            successfulTrace = trace;
+          } else {
+            trace.outcome = assessment.outcome;
+            noteOutcome({
+              curveLabel, requestHash, outcome: assessment.outcome,
+              ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
+              ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
+              ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response, fallbackModel) : {}),
+            });
+          }
+          rungOutcome = trace.outcome;
+          logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns);
+        }
+        if (result.kind === 'answered' || !result.reused) {
+          this.diag.warn(
+            fallbackModelHeld !== undefined
+              ? `[autobiographical] fallback model ${fallbackModel} is held ${heldUntilText(fallbackModelHeld)}: its rung is skipped for ` +
+                `chunk ${chunk.index}, which goes on as after its refusal (no pause)`
+              : `[autobiographical] fallback model ${fallbackModel} for chunk ${chunk.index}: ${rungOutcome}`,
+          );
+          logCompressionCall({
+            event: 'compression:fallback-model',
+            operation: 'compress_l1',
+            metadata: {
+              quarantine_key: quarantineRecord.key, model, fallback_model: fallbackModel, requestHash, outcome: rungOutcome,
+              ...(fallbackModelHeld !== undefined
+                ? { held_until: Number.isFinite(fallbackModelHeld) ? new Date(fallbackModelHeld).toISOString() : null }
+                : {}),
+            },
+          }, this.ns);
+        }
+        return won;
+      };
+      // A block of the compression model known from another family of this
+      // chunk (priorPolicyBlocks), whatever model that family had: the
+      // canonical is not sent. It is noted as that block, a refusal kept as
+      // `prior-policy-block`, and the ladder goes on as after a block of its
+      // own. It is noted as a block of the chunk's first attempt
+      // (blockedAttempt 0) only when every prior block was, and was of this
+      // family's canonical request with only its model different
+      // (otherRequestBlock).
+      // The fallback model's one send after a block was marked spent before
+      // it went out (fallbackSentHash), and no answer to it is recorded: the
+      // process ended, or the ladder was interrupted, while it was out. It is
+      // not sent again: the rung is noted as decided, and the ladder ends in
+      // quarantine.
+      if (fallbackSentHash !== undefined && !familyRecord.some((noted) => noted.curveLabel === 'fallback-model')) {
+        noteOutcome({
+          curveLabel: 'fallback-model', requestHash: fallbackSentHash, outcome: 'provider_error',
+          errorType: 'after-policy-block-unsettled',
+        });
+        this.diag.warn(
+          `[autobiographical] L1 compression of chunk ${chunk.index}: the fallback model's one send after a block went out ` +
+            `with no answer recorded (the process ended or was interrupted while it was out); it is not sent again, and the chunk is quarantined`,
+        );
+      }
+      const priorBlockOfModel = prior.blockedModels.find((blocked) => sameCompressionModel(blocked, model));
+      if (priorBlockOfModel !== undefined && !knownOutcomes.has(`canonical\u0000${canonicalRequestHash}`)) {
+        const category = prior.refusalCategories.get(priorBlockOfModel);
+        noteOutcome({
+          curveLabel: 'canonical', requestHash: canonicalRequestHash, outcome: 'refusal', stopReason: 'refusal',
+          errorType: PRIOR_POLICY_BLOCK, policyBlock: true, blockedModel: model,
+          ...(prior.laterAttemptBlock || prior.otherRequestBlock ? {} : { blockedAttempt: 0 }),
+          ...(category !== undefined ? { refusalCategory: category } : {}),
+        });
+        this.diag.warn(
+          `[autobiographical] L1 compression of chunk ${chunk.index}: ${model} blocked it by provider policy under ` +
+            `another request config; the canonical is not sent`,
+        );
+      }
+      // A sealed chunk (sealed()) is sent to no model: the canonical is
+      // noted as a block known from before, naming no model, as the block
+      // that sealed it may not either, and the ladder ends in quarantine.
+      const seal = sealed();
+      if (seal !== undefined && !knownOutcomes.has(`canonical\u0000${canonicalRequestHash}`)) {
+        noteOutcome({
+          curveLabel: 'canonical', requestHash: canonicalRequestHash, outcome: 'refusal', stopReason: 'refusal',
+          errorType: PRIOR_POLICY_BLOCK, policyBlock: true,
+        });
+        this.diag.warn(
+          `[autobiographical] L1 compression of chunk ${chunk.index}: ${seal}; nothing is sent to any model, and the chunk is quarantined`,
+        );
+      }
       const canonicalStep = await ladderStep('canonical', canonicalRequestHash, () => runAttempt(
         request,
         'canonical',
@@ -13653,7 +14702,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             requestHash: canonicalRequestHash,
             outcome: canonicalStopReason === 'refusal' ? 'refusal' : 'incomplete',
             ...(canonicalStopReason !== undefined ? { stopReason: canonicalStopReason } : {}),
-            ...(canonicalStopReason === 'refusal' ? this.refusalCategoryField(response) : {}),
+            // A block of the canonical request as planned records which of
+            // the chunk's attempts it was (blockedAttempt); a block of its
+            // copy with the reasoning stripped (countedStripped), a resend,
+            // records none.
+            ...(canonicalStopReason === 'refusal'
+              ? this.refusalCategoryField(
+                response, model,
+                !!response && typeof response === 'object' && !countedStripped.has(response) ? sendIndexOf.get(response) : undefined,
+              )
+              : {}),
           });
         }
       } else if (canonicalStep.outcome.outcome === 'provider_error') {
@@ -13708,7 +14766,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: noToolsHash,
               outcome: retryStopReason === 'refusal' ? 'refusal' : 'incomplete',
               ...(retryStopReason !== undefined ? { stopReason: retryStopReason } : {}),
-              ...(retryStopReason === 'refusal' ? this.refusalCategoryField(retryStep.response) : {}),
+              ...(retryStopReason === 'refusal' ? this.refusalCategoryField(retryStep.response, model) : {}),
             });
           }
         } else if (retryStep.outcome.outcome === 'provider_error') {
@@ -13751,7 +14809,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 requestHash: toolslessHash,
                 outcome: toolslessStop === 'refusal' ? 'refusal' : 'incomplete',
                 ...(toolslessStop !== undefined ? { stopReason: toolslessStop } : {}),
-                ...(toolslessStop === 'refusal' ? this.refusalCategoryField(toolslessStep.response) : {}),
+                ...(toolslessStop === 'refusal' ? this.refusalCategoryField(toolslessStep.response, model) : {}),
               });
             }
           } else if (toolslessStep.outcome.outcome === 'provider_error') {
@@ -13802,6 +14860,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           metadata: canonicalMetadata,
         }, this.ns, quarantineRecord.chunkSourceHash);
         let fallbackResponse: NormalizedResponse | undefined;
+        if (policyBlocked()) {
+          const withheld = fallbackDecision().withheld;
+          this.diag.warn(
+            `[autobiographical] L1 compression of chunk ${chunk.index} blocked by provider policy: ` +
+              `no further request goes to the model that returned it` + (withheld ? ` (${withheld})` : ''),
+          );
+        }
 
         // One bounded attempt of a tool-prose-hoisted request. Same receipts
         // as the source-only final rung; provider errors never escalate. It
@@ -13897,7 +14962,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               curveLabel, requestHash, outcome: assessment.outcome,
               ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
               ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
-              ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response) : {}),
+              ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response, model) : {}),
             };
             noteOutcome(outcome);
           }
@@ -13912,7 +14977,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // 22/22 passed with only this rewrite). Keeps the full canonical
         // context, so a win here costs no voice. Refusal-gated: a truncated or
         // tool_use canonical is not this rung's problem.
-        if (canonicalOutcome === 'refusal') {
+        if (canonicalOutcome === 'refusal' && !policyBlocked()) {
           const hoistedCanonical = this.toolProseHoistedRequest(request);
           if (hoistedCanonical) {
             await runToolProseRung(
@@ -13929,8 +14994,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // A canonical rejection skips the recall variants: each reuses the
         // canonical's head, middle, chunk, tools, system and config and only
         // expands recall, so it is the same rejected request made larger.
-        for (const planned of canonicalRejection ? [] : fallbackPlan) {
-          if (fallbackResponse) break;
+        // A policy block skips them too, and ends them where one answers.
+        for (const planned of canonicalRejection || policyBlocked() ? [] : fallbackPlan) {
+          if (fallbackResponse || policyBlocked()) break;
           const variant = variants.find((candidate) =>
             candidate.parent.id === planned.parentId && candidate.requestHash === planned.requestHash,
           );
@@ -14027,7 +15093,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: variant.requestHash,
               outcome: 'refusal',
               stopReason: assessment.stopReason,
-              ...this.refusalCategoryField(variantResponse),
+              ...this.refusalCategoryField(variantResponse, model),
               admittedTokens,
               budgetTokens: contextBudget,
             };
@@ -14064,7 +15130,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // (Sol, #106 review: a thrown server_error on source-only-final still
         // bought a fourth call).
         let sourceOnlyOutcome: CompressionAttemptOutcome | 'incomplete' | undefined;
-        if (!fallbackResponse && sourceOnlyFallbackRequest) {
+        if (!fallbackResponse && sourceOnlyFallbackRequest && !policyBlocked()) {
           const curveLabel = 'source-only-final';
           const requestHash = sha256Json(sourceOnlyFallbackRequest);
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
@@ -14093,7 +15159,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 curveLabel, requestHash, outcome: assessment.outcome,
                 ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
                 ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
-                ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response) : {}),
+                ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response, model) : {}),
               };
               noteOutcome(outcome);
             }
@@ -14106,7 +15172,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // Refusal-gated like the canonical hoist: any other way that attempt
         // ended is not this rung's problem. A canonical rejection allows only
         // source-only-final itself (one extra call at most).
-        if (!fallbackResponse && !canonicalRejection && sourceOnlyFallbackRequest && sourceOnlyOutcome === 'refusal') {
+        if (!fallbackResponse && !canonicalRejection && sourceOnlyFallbackRequest && sourceOnlyOutcome === 'refusal' && !policyBlocked()) {
           const hoistedSourceOnly = this.toolProseHoistedRequest(sourceOnlyFallbackRequest);
           if (hoistedSourceOnly) {
             await runToolProseRung(
@@ -14121,77 +15187,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // ---- fallback-model rung (compressionFallbackModel) ----
         // Every rung that keeps the agent's own model writing the memory in
         // full was refused: send the canonical request once more with only
-        // its model changed. Refusal-gated on the whole ladder so far: a rung
-        // that ended any other way (a provider error, a truncated or empty
-        // generation) keeps the ladder as it was. A recall variant or hoist
-        // that admission kept from being sent answered nothing, and the
-        // transport's rejection of reasoning carriers is followed by the same
-        // rung's stripped request, so neither stands in the way. Its answer is
-        // persisted as any rung's is, but as text alone, without its reasoning
-        // blocks; the entry's provenance names the model. A failure of its
-        // call that says nothing about the request pauses the lane and the
-        // ladder resumes here, unless it says the model is held for long: then
-        // the rung is decided at once and the ladder goes on (interrupt).
+        // its model changed (askFallbackModel). Refusal-gated on the whole
+        // ladder so far: a rung that ended any other way (a provider error, a
+        // truncated or empty generation) keeps the ladder as it was. A recall
+        // variant or hoist that admission kept from being sent answered
+        // nothing, and the transport's rejection of reasoning carriers is
+        // followed by the same rung's stripped request, so neither stands in
+        // the way.
+        //
+        // After a policy block the rung follows at once, whatever else the
+        // ladder had seen, when fallbackAfterBlock names a model: only after
+        // a block of the chunk's first attempt (onlyFirstAttemptBlocked). It
+        // is the only request that goes out after the block. A block of any
+        // other request quarantines the chunk with no send. A model that has
+        // blocked this chunk is not asked as the fallback model either
+        // (barred).
         const fallbackModel = this.config.compressionFallbackModel;
-        if (
-          !fallbackResponse && fallbackModel && canonicalOutcome === 'refusal' &&
+        if (policyBlocked()) {
+          const decision = fallbackDecision();
+          if (!fallbackResponse && decision.model) {
+            fallbackResponse = await askFallbackModel(decision.model);
+          } else if (!fallbackResponse && decision.withheld) {
+            this.diag.warn(`[autobiographical] L1 compression of chunk ${chunk.index}: ${decision.withheld}; the chunk is quarantined`);
+          }
+        } else if (
+          !fallbackResponse && fallbackModel && !barred(fallbackModel) && !prior.fallbackSpent && canonicalOutcome === 'refusal' &&
           familyRecord.every((noted) =>
             noted.outcome === 'refusal' || noted.outcome === 'admission_rejected' || noted.curveLabel.endsWith(':carrier-rejected'))
         ) {
-          const curveLabel = 'fallback-model';
-          const fallbackModelRequest: NormalizedRequest = { ...request, config: { ...request.config, model: fallbackModel } };
-          const requestHash = sha256Json(fallbackModelRequest);
-          if (!knownOutcomes.has(`${curveLabel}\u0000${requestHash}`)) {
-            this.diag.warn(
-              `[autobiographical] L1 compression of chunk ${chunk.index} refused on every rung by ${model}: ` +
-                `sending the canonical request to compressionFallbackModel ${fallbackModel}`,
-            );
-          }
-          const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
-            fallbackModelRequest, curveLabel, canonicalRecallIds, canonicalRecallLevels, canonicalCoverageHash,
-          ));
-          let rungOutcome: string;
-          if (result.kind === 'decided') {
-            rungOutcome = result.outcome.outcome;
-          } else {
-            const trace = attemptTraces[attemptTraces.length - 1]!;
-            trace.model = fallbackModel;
-            const assessment = this.assessFallbackCompressionResponse(result.response);
-            if (assessment.outcome === 'valid') {
-              trace.outcome = 'success';
-              fallbackResponse = assessment.response;
-              response = assessment.response;
-              successfulTrace = trace;
-            } else {
-              trace.outcome = assessment.outcome;
-              noteOutcome({
-                curveLabel, requestHash, outcome: assessment.outcome,
-                ...(assessment.stopReason !== undefined ? { stopReason: assessment.stopReason } : {}),
-                ...(assessment.outcome === 'provider_error' ? { errorType: assessment.errorType } : {}),
-                ...(assessment.outcome === 'refusal' ? this.refusalCategoryField(result.response) : {}),
-              });
-            }
-            rungOutcome = trace.outcome;
-            logCompressionCall({ event: 'compression:curve-attempt', operation: 'compress_l1', metadata: trace }, this.ns);
-          }
-          if (result.kind === 'answered' || !result.reused) {
-            this.diag.warn(
-              fallbackModelHeld !== undefined
-                ? `[autobiographical] fallback model ${fallbackModel} is held ${heldUntilText(fallbackModelHeld)}: its rung is skipped for ` +
-                  `chunk ${chunk.index}, which goes on as after its refusal (no pause)`
-                : `[autobiographical] fallback model ${fallbackModel} for chunk ${chunk.index}: ${rungOutcome}`,
-            );
-            logCompressionCall({
-              event: 'compression:fallback-model',
-              operation: 'compress_l1',
-              metadata: {
-                quarantine_key: quarantineRecord.key, model, fallback_model: fallbackModel, requestHash, outcome: rungOutcome,
-                ...(fallbackModelHeld !== undefined
-                  ? { held_until: Number.isFinite(fallbackModelHeld) ? new Date(fallbackModelHeld).toISOString() : null }
-                  : {}),
-              },
-            }, this.ns);
-          }
+          fallbackResponse = await askFallbackModel(fallbackModel);
         }
         // ---- split-stitch rung (compressionSplitFallback) ----
         // Last rung before quarantine. Observed 2026-09-05 (princess, Bedrock/Sonnet-4.5):
@@ -14212,14 +15236,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // ends the rung, like the per-attempt cap.
         const splitLeafHash = sha256Json(chunk.messages.map((message) => message.id));
         const knownSplit = knownOutcomes.get(`split-stitch\u0000${splitLeafHash}`);
-        if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
+        if (!fallbackResponse && !canonicalRejection && !policyBlocked() && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
           // The rung already ended deterministically for this family.
           logCompressionCall({
             event: 'compression:curve-attempt-reused',
             operation: 'compress_l1',
             metadata: { quarantine_key: quarantineRecord.key, curveLabel: 'split-stitch', requestHash: splitLeafHash, outcome: knownSplit.outcome },
           }, this.ns, quarantineRecord.chunkSourceHash);
-        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest) {
+        } else if (!fallbackResponse && !canonicalRejection && !policyBlocked() && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest) {
           const leafHash = splitLeafHash;
           const textOf = (m: { content: ContentBlock[] }): string =>
             m.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join('\n');
@@ -14272,6 +15296,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           let modelReportedLeaves = 0;
           const splitStart = Date.now();
           let abortReason: string | undefined;
+          /** A piece's provider policy block, as its refusal outcome records it. */
+          let splitBlock: Pick<CompressionRefusalOutcomeRecord, 'refusalCategory' | 'policyBlock'> | undefined;
           const MAX_SPLIT_CALLS = this.config.compressionSplitMaxCallsPerChunk ?? 40;
           const WINDOW_MS = 10 * 60_000;
           const MAX_WINDOW_CALLS = this.config.compressionSplitMaxCallsPer10Min ?? 80;
@@ -14381,6 +15407,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             } else {
               trace.outcome = assessment.outcome;
               if (assessment.outcome === 'provider_error') { trace.errorType = assessment.errorType; abortReason = `provider-error:${assessment.errorType ?? 'unclassified'}`; return false; }
+              // A provider policy block of a piece is terminal for the model
+              // (isProviderPolicyBlock): no smaller pieces, and no further
+              // piece goes to it. The block is noted now, durable before any
+              // other send. A piece is not the canonical input, so no
+              // fallback send follows it: the chunk is quarantined.
+              if (isProviderPolicyBlock(res)) {
+                splitBlock = this.refusalCategoryField(res, model);
+                noteOutcome({ curveLabel: 'split-stitch', requestHash: leafHash, outcome: 'refusal', ...splitBlock });
+                abortReason = 'policy-block';
+                return false;
+              }
             }
             }
             // Refused (or empty): split at a lawful boundary, never inside a tool round.
@@ -14502,20 +15539,23 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               curveLabel: 'split-stitch',
               requestHash: leafHash,
               outcome: rejectedAs !== undefined ? 'provider_error' : 'refusal',
-              ...(abortReason ? { errorType: rejectedAs ?? abortReason } : {}),
+              ...(splitBlock ?? (abortReason ? { errorType: rejectedAs ?? abortReason } : {})),
             };
+            // A piece's block was noted when it came (a no-op then).
             noteOutcome(splitOutcome);
             this.diag.error(`[autobiographical] split-stitch abandoned for chunk ${chunk.index}: ${reason} after ${calls} call(s), ${parts.length} piece(s) discarded (receipts only)`);
             logCompressionCall({ event: 'compression:split-stitch-abandoned', operation: 'compress_l1', metadata: { quarantine_key: quarantineRecord.key, leaf_hash: leafHash, reason, calls, attempted, piecesDiscarded: parts.length } }, this.ns, quarantineRecord.chunkSourceHash);
           }
         }
+        // A block of a split piece ended the rung with no further send: a
+        // piece is not the canonical input, so no fallback send follows it.
         if (!fallbackResponse) {
           if (!this.isCompressionBranchCurrent(sourceBranch)) {
             this.logCompressionBranchDiscard(sourceBranch, 'before_exhaustion', quarantineRecord);
             return;
           }
           if (this.spanLeftWindowMidRequest(chunk)) return;
-          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow);
+          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow, familySentRequests);
           if (!this.isCompressionBranchCurrent(sourceBranch)) return;
           settleExhaustion(exhaustion);
           return;
@@ -14563,7 +15603,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           : undefined;
       const proseRequest = withPlainProseLine(request);
       const proseRequestHash = sha256Json(proseRequest);
-      if (!summaryText.trim() && !sourceOnlyFinalWon && !toolProseWonTrace) {
+      if (!summaryText.trim() && !sourceOnlyFinalWon && !toolProseWonTrace && !policyBlocked()) {
         // The canonical answered, but with nothing usable: a deterministic
         // answer like any other, kept so a resumed ladder never pays for it
         // again. The plain-prose retry is then a rung of the same ladder: its
@@ -14601,12 +15641,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               requestHash: proseRequestHash,
               outcome: proseStop === 'end_turn' ? 'unusable_empty' : proseStop === 'refusal' ? 'refusal' : 'incomplete',
               ...(proseStop !== undefined ? { stopReason: proseStop } : {}),
-              ...(proseStop === 'refusal' ? this.refusalCategoryField(proseStep.response) : {}),
+              ...(proseStop === 'refusal' ? this.refusalCategoryField(proseStep.response, model) : {}),
             };
             noteOutcome(proseOutcome);
           }
         } else {
           proseOutcome = proseStep.outcome;
+        }
+        // A block of the plain-prose retry is not of the chunk's first
+        // attempt (onlyFirstAttemptBlocked): no fallback send follows it,
+        // and the chunk is quarantined below.
+        if (proseOutcome?.policyBlock === true) {
+          const withheld = fallbackDecision().withheld;
+          if (withheld) this.diag.warn(`[autobiographical] L1 compression of chunk ${chunk.index}: ${withheld}; the chunk is quarantined`);
         }
       }
 
@@ -14655,7 +15702,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 proseOutcome ?? { curveLabel: 'canonical-plain-prose', outcome: 'unusable_empty', requestHash: proseRequestHash },
               ];
           for (const outcome of ended) noteOutcome(outcome);
-          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow);
+          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow, familySentRequests);
           if (this.isCompressionBranchCurrent(sourceBranch)) settleExhaustion(exhaustion);
         }
         return;
@@ -15577,8 +16624,49 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // The fallback-model rung (see recordMergeRejection) sends the request of
     // a first attempt, so it counts as one for everything an attempt count
     // changes below.
-    const fallbackModel = this.mergeQueue[0]?.sourceIds === sourceIds && this.mergeQueue[0]?.fallbackModel === true
-      ? this.config.compressionFallbackModel
+    const headEntry = this.mergeQueue[0]?.sourceIds === sourceIds ? this.mergeQueue[0] : undefined;
+    // An entry whose group a model blocked by provider policy
+    // (recordMergeRejection) sends no model that has blocked it anything
+    // more, whatever the config says now (its blockedModels): only the
+    // fallback model's one attempt, when the block was of the group's first
+    // attempt (blockedAttempt 0, as recorded at the block) and
+    // fallbackAfterBlock still names it (configured, none of the blocked
+    // models, and a transport that sends it once). It is sent the copy of
+    // the blocked request that its send was made from (blockedRequestCopies),
+    // with only its model changed, so it is withheld when this process holds
+    // no such copy (the block was of a send with membrane's retries on, no
+    // copy could be taken, or the process restarted since), and when the
+    // entry records its one send as spent (fallbackSent, written before
+    // that send went out: an exit or a crash while it was out). Otherwise
+    // the block is rejected again here with no call, and tick quarantines
+    // the group. An operator's text (externalWork) calls no model.
+    const afterBlock = headEntry?.policyBlocked === true && !this.externalWork?.by;
+    const blockedCopyKey = headEntry ? blockedRequestKey({ merge: headEntry }) : undefined;
+    const blockDecision: FallbackAfterBlock | undefined = !afterBlock
+      ? undefined
+      : headEntry!.fallbackModel !== true
+        ? {}
+        : headEntry!.blockedAttempt !== 0
+          ? { withheld: `compressionFallbackModel is not asked: the block was not of the first attempt` }
+          : headEntry!.fallbackSent === true
+            ? { withheld: `compressionFallbackModel's one send after the block is recorded as sent (the process ended or was interrupted while it was out): it is not sent again` }
+            : this.withBlockedRequestCopy(
+              this.fallbackAfterBlock(mergeBlockedModels(headEntry!), ctx.membrane),
+              this.blockedRequestCopy(blockedCopyKey!, headEntry!.blockedRequestHash),
+            );
+    if (blockDecision !== undefined && blockDecision.model === undefined) {
+      this.diag.warn(
+        `[autobiographical] L${targetLevel} merge was blocked by provider policy on ` +
+          `${mergeBlockedModels(headEntry!)?.join(', ') ?? 'a model its record does not name'}: ` +
+          `nothing is sent` + (blockDecision.withheld ? ` (${blockDecision.withheld})` : ''),
+      );
+      throw new MergeDispositionRejection(
+        targetLevel, 'refusal', sha256Json({ level: targetLevel, sourceIds, transport: PRIOR_POLICY_BLOCK }), 'refusal',
+        undefined, headEntry!.lastRefusalCategory, true,
+      );
+    }
+    const fallbackModel = headEntry?.fallbackModel === true
+      ? (blockDecision !== undefined ? blockDecision.model : this.config.compressionFallbackModel)
       : undefined;
     const mergeAttempts =
       !fallbackModel && this.mergeQueue[0]?.sourceIds === sourceIds ? (this.mergeQueue[0]?.attempts ?? 0) : 0;
@@ -16006,17 +17094,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // so an omission here compounds upward through every level of the
     // pyramid.
     const requestModel = fallbackModel ?? this.requireCompressionModel();
-    if (fallbackModel) {
-      this.diag.warn(
-        `[autobiographical] L${targetLevel} merge refused on every attempt by ${this.config.compressionModel}: ` +
-          `sending the first attempt's request to compressionFallbackModel ${fallbackModel}`,
-      );
-      logCompressionCall({
-        event: 'merge:fallback-model',
-        operation: `merge_l${targetLevel}`,
-        metadata: { target_level: targetLevel, source_ids: sourceIds, model: this.config.compressionModel, fallback_model: fallbackModel },
-      }, this.ns);
-    }
     const request: NormalizedRequest = {
       // Served FIRST, ahead of the head — the live activation's own layout
       // (system prompt -> head -> middle). Conditionally spread rather than
@@ -16066,13 +17143,57 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // — same rationale as the L1 site's 'canonical-toolless' stage.
     const toollessEscalation =
       retryAfterToolUse && (this.mergeQueue[0]?.attempts ?? 0) >= 2;
-    const dispatchRequest = this.prepareCompressionCandidate(
+    let dispatchRequest = this.prepareCompressionCandidate(
       toollessEscalation ? withoutToolsParam(request) : request, `merge-l${targetLevel}`,
     );
     if (toollessEscalation) {
       this.diag.warn(
         `[autobiographical] L${targetLevel} merge retry ${this.mergeQueue[0]?.attempts} — escalating to tools-less request`,
       );
+    }
+    // After a block, the fallback model is sent the blocked request with
+    // only its model changed in CM's request (requestWithModel: compared
+    // before the adapter serializes it, not on the wire), or nothing. The
+    // request is built again here,
+    // from the context as it is now: when the tools, the system prompt or
+    // anything else of it changed since the block, it is not the request
+    // that was blocked (its blockedRequestHash, as sent, under the model
+    // that blocked it), and the group is quarantined with no send.
+    if (afterBlock && fallbackModel) {
+      const blockedBy = mergeBlockedModels(headEntry!) ?? [];
+      const blockedHash = headEntry!.blockedRequestHash;
+      const blockedCopy = this.blockedRequestCopy(blockedCopyKey!, blockedHash);
+      const sameRequest = typeof blockedHash === 'string' && blockedBy.length === 1 && blockedCopy !== undefined &&
+        sha256Json({ ...dispatchRequest, config: { ...dispatchRequest.config, model: blockedBy[0] } }) === blockedHash;
+      if (!sameRequest) {
+        this.diag.warn(
+          `[autobiographical] L${targetLevel} merge was blocked by provider policy on ${blockedBy.join(', ') || 'a model its record does not name'}: ` +
+            `nothing is sent (compressionFallbackModel ${fallbackModel} is not asked: ` +
+            (blockedCopy === undefined
+              ? 'CM no longer holds the copy of the blocked request as it was sent)'
+              : 'the request built now differs from the blocked request by more than its model)'),
+        );
+        throw new MergeDispositionRejection(
+          targetLevel, 'refusal', sha256Json({ level: targetLevel, sourceIds, transport: PRIOR_POLICY_BLOCK }), 'refusal',
+          undefined, headEntry!.lastRefusalCategory, true,
+        );
+      }
+      // What goes out is the copy the blocked send was made from, deep
+      // copied again, with only its model changed: not the request built
+      // here, whose tools or messages a host may have changed in place since
+      // (blockDecision found the copy held).
+      dispatchRequest = requestWithModel(blockedCopy!, fallbackModel);
+    }
+    if (fallbackModel) {
+      this.diag.warn(
+        `[autobiographical] L${targetLevel} merge refused on every attempt, or blocked by provider policy, by ${this.config.compressionModel}: ` +
+          `sending the first attempt's request to compressionFallbackModel ${fallbackModel}`,
+      );
+      logCompressionCall({
+        event: 'merge:fallback-model',
+        operation: `merge_l${targetLevel}`,
+        metadata: { target_level: targetLevel, source_ids: sourceIds, model: this.config.compressionModel, fallback_model: fallbackModel },
+      }, this.ns);
     }
 
     const callStart = Date.now();
@@ -16126,9 +17247,37 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Request preparation may have run a host hook since the entry check.
       if (!mergeStillCurrent('its request is not sent')) return false;
       let response: NormalizedResponse;
+      // Counted and written before the call (noteMergeSend): a send that
+      // fails for any reason makes any later block of the group a later
+      // attempt's. An operator's work (externalWork) puts nothing to a
+      // model, and counts nothing. The fallback model's one send after a
+      // block is marked spent by the same write, before it goes out; when
+      // that write can't be made (the entry is no longer queued), it is not
+      // sent.
+      const sendIndex = headEntry && !this.externalWork ? this.noteMergeSend(headEntry, afterBlock) : undefined;
+      if (afterBlock && fallbackModel && !this.externalWork) {
+        if (sendIndex === undefined) {
+          throw new MergeDispositionRejection(
+            targetLevel, 'refusal', sha256Json({ level: targetLevel, sourceIds, transport: PRIOR_POLICY_BLOCK }), 'refusal',
+            undefined, headEntry?.lastRefusalCategory, true,
+          );
+        }
+        this.blockedRequestCopies.delete(blockedCopyKey!);
+      }
+      // The group's first send, with a fallback model configured
+      // (guardedFirstSend), goes out from a deep copy with membrane's own
+      // retries off: one complete is one request on the wire, and the copy
+      // is the request it carried, which a block keeps for the fallback
+      // model (blockedRequestCopies).
+      const guarded = !afterBlock && this.guardedFirstSend(sendIndex);
+      const sentCopy = guarded ? deepRequestCopy(dispatchRequest) : undefined;
+      if (sentCopy) {
+        dispatchRequest = sentCopy.request;
+        acceptedRequest = dispatchRequest;
+      }
       try {
         sends++;
-        response = await this.callCompressionProvider(ctx.membrane, dispatchRequest);
+        response = await this.callCompressionProvider(ctx.membrane, dispatchRequest, afterBlock || guarded);
       } catch (error) {
         noteDispatchedModel(error, dispatchRequest);
         // An error on work that lost its currency is discarded as its result
@@ -16147,7 +17296,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // the carrier blocks → retry once text-only, loudly. Only a failure
         // classified as a request-attributable rejection qualifies, which a
         // host's withdrawal never is, whatever it carries.
+        // The fallback model's one attempt after a block gets no stripped
+        // second request: the rejection is the attempt's.
         if (
+          afterBlock ||
           compressionFailureKind(error) !== 'rejection' ||
           !isCarrierTransportRejection(error) ||
           !requestCarriesReasoning(dispatchRequest)
@@ -16171,6 +17323,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // with no yield or callback between the check and dispatch.
         if (!mergeStillCurrent('its carrier retry is not sent')) return false;
         acceptedRequest = retryRequest;
+        if (headEntry && !this.externalWork) this.noteMergeSend(headEntry);
         try {
           sends++;
           response = await this.callCompressionProvider(ctx.membrane, acceptedRequest);
@@ -16231,8 +17384,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             model: requestModel,
           },
         }, this.ns);
+        const blocked = assessment.outcome === 'refusal' && isProviderPolicyBlock(response);
+        // A block of the guarded first send's own request keeps the copy it
+        // was made from, for the fallback model's one send.
+        if (blocked && sentCopy && acceptedRequest === dispatchRequest && requestHash === sentCopy.hash && headEntry) {
+          this.keepBlockedRequestCopy(blockedCopyKey!, sentCopy);
+        }
         throw new MergeDispositionRejection(
           targetLevel, assessment.outcome, requestHash, stopReason, errorType, refusalCategory,
+          blocked, blocked ? requestModel : undefined, blocked && acceptedRequest !== dispatchRequest, sendIndex,
         );
       }
 

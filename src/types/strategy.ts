@@ -2726,6 +2726,94 @@ export interface AutobiographicalConfig {
    * bounded attempt without a manual clear; a quarantined merge still needs
    * `clearMergeQuarantine`. Unset by default: the memories are then written
    * by the compression model alone.
+   *
+   * After a provider policy block (a `cyber_policy` error), the chunk or
+   * merge is quarantined, and this model is sent the blocked request once
+   * (with only its model changed in CM's request, and membrane's
+   * `retry: false`) only when all of these hold; in every other case it is
+   * sent nothing:
+   * - the block was of the first send of the L1 or merge job, as recorded
+   *   at the block: no request of the chunk (under any config) or of the
+   *   merge group had been put to a model before it. CM counts each send,
+   *   durably, before it goes out, so a send that failed for any reason (a
+   *   503, a timeout, a cancellation, a crash while it was out) counts as
+   *   well as one that was answered. For L1 the blocked send must also be
+   *   a family's canonical request as planned. A block of any later send
+   *   (after a failed send, a max_tokens or any other answer, under the
+   *   same or another config), of a recall-curve variant, a hoist,
+   *   source-only-final, a split-stitch piece, a tool_use or plain-prose
+   *   retry, or of the request's copy with its reasoning stripped lets no
+   *   fallback send follow, and neither does a second block;
+   * - the blocked send went out with membrane's own retries off. While
+   *   this model is set, the job's first send goes with `retry: false`, so
+   *   one `complete` is one request on the wire (a 503 then reaches CM,
+   *   whose own resend is counted as a later send). A block of a first send
+   *   made while this model was unset, with membrane's retries on, gets no
+   *   fallback send after a reopen that sets it;
+   * - CM holds the copy that send was made from. The first send is made
+   *   from a deep copy of the request (tools, system prompt, messages,
+   *   config), kept in memory on a block. This model is sent that copy with
+   *   only its model changed, so a host's in-place change of its tool
+   *   definitions or messages while the send was out doesn't reach it. No
+   *   copy, and no fallback send, when the request can't be deep copied
+   *   (it holds a function or a Proxy) or the process has restarted since
+   *   the block;
+   * - the request built for it is still the blocked request with only its
+   *   model changed. A merge builds the request again at this model's
+   *   send, from the context as it is then, and compares its hash with the
+   *   blocked request's as it was sent. An L1 ladder builds the chunk's
+   *   canonical once, when it begins: a later ladder (a later tick, another
+   *   request family of the chunk) compares that build with the kept copy
+   *   and the block's record, but within the ladder that saw the block
+   *   nothing is built again, and this model is sent the copy whatever the
+   *   host changed in place since. If anything else differs (tools set by
+   *   `setToolDefinitions`, the system prompt, the recalled memories, the
+   *   sources), the chunk or merge is quarantined and this model is sent
+   *   nothing;
+   * - its name names no model that has blocked this request, under any
+   *   config (equal ignoring case, or once a route prefix such as
+   *   `openrouter/` is left out);
+   * - every record of a block of this request names the model that
+   *   returned it, and keeps which attempt it blocked (a record written
+   *   before that was kept gets no fallback send; one that names no model seals
+   *   the chunk or merge: no model is sent anything);
+   * - this model has not had its one send after a block of this request.
+   *   That send is marked spent durably, in the synced write that counts
+   *   it, before it goes out: after an exit or a crash while it was out,
+   *   the reopened store quarantines the chunk or merge and never sends it
+   *   again (and when the mark can't be written, the send isn't made);
+   * - the membrane object CM calls is exactly an unmodified instance of
+   *   membrane's own `Membrane` class: not a subclass, not a wrapper (a
+   *   Proxy), with no own or patched `complete`, `stream` or other method
+   *   of the class, and no `beforeRequest` hook;
+   * - its adapter is exactly an unmodified instance of one of membrane's
+   *   own adapter classes (not a subclass, not a host adapter), with no
+   *   credential resolver (`credentials`, or a function `authToken`) and no
+   *   cache keepalive on the `complete` lane: membrane would otherwise send
+   *   it again after an HTTP 401, or replay it.
+   * After a block of a split-stitch piece, the chunk is sent to no model
+   * again, under any config. Configuring it is the permission for that one
+   * send. That send is not retried, and any failure of it quarantines the
+   * chunk or merge. Known limits: "only its model changed" holds for the
+   * request CM hands membrane, compared before the adapter serializes it.
+   * The adapter serializes it for this model, so the body on the wire can
+   * differ from the blocked one in fields that depend on the model (with
+   * membrane 0.9.0's `OpenAICompatibleAdapter`, gpt-4o is sent
+   * `max_tokens` and gpt-5 `max_completion_tokens`); CM does not establish
+   * wire equivalence. CM checks the classes and their methods,
+   * not the values an adapter holds (an SDK client or a header callback a
+   * host set). CM cannot detect a patch made before CM was loaded: it takes
+   * membrane's methods as they are when it loads as the standard ones. If
+   * a host replaces `Membrane.prototype.complete` (or another method, or
+   * an adapter's) before importing CM, CM treats the replacement as
+   * standard, and the one send can then go out more than once: for
+   * example, a block and then the fallback send answered by an HTTP 401
+   * that the patched method retries. Patch nothing of membrane before CM
+   * loads if you set this.
+   * CM sees only model names, and membrane resolves no alias before it
+   * sends, so a name that aliases to the compression model (a proxy, a
+   * router, a provider-side alias) would get that one send. Avoiding that is
+   * the operator's configuration responsibility.
    */
   compressionFallbackModel?: string;
   /**
