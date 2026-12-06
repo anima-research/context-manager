@@ -148,11 +148,16 @@ as a repair fallback: it can waive holds while leaving inspection unreadable.
 
 `configuredModel` is this strategy's current configured compression model;
 `recordedModel` belongs to the historical record. Neither establishes an
-actually used upstream model. `recordedProvider`, `recordedCategory`,
+actually used upstream model. `recordedProvider`,
 `configuredProvider` and `configuredCredentialAlias` are explicitly `null`:
-this strategy has no authoritative stored correspondence for them. In
-particular, provider refusal categories are not retained in these native
-quarantine outcomes. A host with a separate compression route must supply
+this strategy has no authoritative stored correspondence for them.
+`recordedCategory` is `cyber` on a record that a provider's policy block
+ended (membrane's error with `providerErrorCode` `cyber_policy`, typed
+`safety`, `invalid_request` or `unknown`), and `null` otherwise: no other
+provider refusal category is retained in these native quarantine outcomes.
+Surface `cyber` as the reason the family ended. Clearing such a record
+drops the family's record of the block too, so the chunk can be sent to the
+blocked model again. A host with a separate compression route must supply
 its own nonsecret configuration and actual-request observations later, without
 pretending configuration is actual use or correlating an unrelated call.
 

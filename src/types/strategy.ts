@@ -2728,13 +2728,19 @@ export interface AutobiographicalConfig {
    * by the compression model alone.
    *
    * A provider's policy block (membrane's error with `providerErrorCode`
-   * `cyber_policy`) is handled apart from a refusal: the blocked model is not
-   * sent that chunk or merge again (best-effort; the block is kept with the
-   * chunk's ladder progress or on the merge's queue entry), and the work goes
-   * to this model on its whole ladder (an L1's rungs, a merge's attempts).
-   * Unset, set to the compression model, or blocked too, the work is
-   * quarantined with refusal category `cyber`. A fallback doesn't lift a
-   * block that covers the whole account.
+   * `cyber_policy`, typed `safety`, `invalid_request` or `unknown`; on any
+   * other type the code is handled as that type is without it: an ordinary
+   * rejection for `context_length` or `unsupported`, a transient failure for
+   * `server` and the other retryable types) is handled
+   * apart from a refusal, on whichever rung it comes: the blocked model is
+   * not sent that chunk or merge again (best-effort; the block is kept with
+   * the chunk's ladder progress or on the merge's queue entry), and the work
+   * goes to this model at once, on its whole ladder (an L1's rungs, a merge's
+   * `mergeAttemptLimit` attempts), not only once after every refusal. An L1
+   * whose block is recorded goes to this model first: the compression model
+   * is not sent its canonical request. Unset, set to the compression model,
+   * or blocked too, the work is quarantined with refusal category `cyber`.
+   * A fallback doesn't lift a block that covers the whole account.
    */
   compressionFallbackModel?: string;
   /**
@@ -2760,7 +2766,9 @@ export interface AutobiographicalConfig {
   /**
    * Total model context budget used to admit refusal-curve compression
    * requests, including the request input and the configured output reserve.
-   * The canonical request remains unchanged and is always attempted first;
+   * The canonical request remains unchanged and is always attempted first
+   * (unless a provider's policy block of the compression model is recorded
+   * for the chunk: see `compressionFallbackModel`);
    * the recall-curve variants and the tool-prose hoists
    * (`compressionToolProseFallback`) are gated. Before authoritative canonical
    * usage exists, admission uses a conservative complete normalized-request

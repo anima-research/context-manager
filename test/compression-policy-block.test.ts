@@ -72,6 +72,12 @@ class ProbeStrategy extends AutobiographicalStrategy {
   entries(): SummaryEntry[] { return [...this.summaries]; }
   queue() { return this.mergeQueue.map((item) => ({ ...item })); }
   pause(): unknown { return (this as unknown as { compressionPause: unknown }).compressionPause; }
+  chunkList(): Chunk[] { return this.chunks; }
+  splitAttempted() { return this.lastSplitAttempted; }
+  /** compressChunkHierarchical, noting which of its callbacks it called. */
+  runNoting(chunk: Chunk, ctx: StrategyContext, noted: string[]): Promise<void> {
+    return this.compressChunkHierarchical(chunk, ctx, () => noted.push('quarantine-skip'), () => noted.push('request-stopped'), () => noted.push('joined-work-discarded'));
+  }
 }
 function managerContext(manager: ContextManager): StrategyContext {
   return (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
@@ -328,6 +334,97 @@ describe('policy block: L1', () => {
     assert.equal(fx.strategy.entries().at(-1)!.content, 'memory after the clear');
     await fx.manager.close();
   });
+
+  describe('a block first met past the canonical request', () => {
+    it('on source-only-final, with a fallback: the chunk goes to the fallback, with no failure or quarantine', async () => {
+      // The fallback refuses its canonical: on its own ladder it goes on to its source-only-final,
+      // where main's fallback rung would hand the split pieces back to the blocked model.
+      const mock = byModel({ [OWN]: [REFUSAL, { throw: blocked() }, ok('must not be asked')], [OTHER]: [REFUSAL, ok('memory by the fallback')] });
+      const fx = await buildL1(mock.membrane, OTHER);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(mock.models(), [OWN, OWN, OTHER, OTHER], "canonical, source-only-final (blocked), then the fallback's canonical and source-only-final");
+      assert.equal(fx.strategy.entries().at(-1)!.content, 'memory by the fallback');
+      assert.equal(fx.target.compressed, true);
+      assert.equal(quarantined(fx.strategy).length, 0);
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+
+    it('on source-only-final, with no fallback: quarantined with category cyber, and no split piece is sent or counted', async () => {
+      const mock = byModel({ [OWN]: [REFUSAL, { throw: blocked() }, ok('must not be asked')] });
+      const fx = await buildL1(mock.membrane);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(mock.models(), [OWN, OWN]);
+      assert.equal(fx.target.compressed, false);
+      const records = quarantined(fx.strategy);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.recordedCategory, 'cyber');
+      const split = fx.strategy.splitAttempted();
+      assert.equal(split?.calls, 0, 'the skipped piece took no call');
+      assert.equal(split?.errors, 0, 'nor counts as an error');
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+
+    it('on a split piece, with a fallback: the chunk goes to the fallback, with no failure or quarantine', async () => {
+      const mock = byModel({
+        [OWN]: [REFUSAL, REFUSAL, { throw: blocked() }, ok('must not be asked')],
+        [OTHER]: [REFUSAL, ok('memory by the fallback')],
+      });
+      const fx = await buildL1(mock.membrane, OTHER);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(mock.models(), [OWN, OWN, OTHER, OWN, OTHER],
+        "canonical, source-only-final, the fallback rung, a split piece (blocked), then the fallback's own ladder");
+      assert.equal(fx.strategy.entries().at(-1)!.content, 'memory by the fallback');
+      assert.equal(fx.target.compressed, true);
+      assert.equal(quarantined(fx.strategy).length, 0);
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+
+    it('on a split piece, with no fallback: quarantined with category cyber, and no further piece is sent', async () => {
+      const mock = byModel({ [OWN]: [REFUSAL, REFUSAL, { throw: blocked('unknown') }, ok('must not be asked')] });
+      const fx = await buildL1(mock.membrane);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(mock.models(), [OWN, OWN, OWN]);
+      assert.equal(fx.target.compressed, false);
+      const records = quarantined(fx.strategy);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.recordedCategory, 'cyber');
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+  });
+
+  describe("the detector's boundary", () => {
+    it('cyber_policy on a transient error type is a transient failure: the lane pauses, and nothing moves to the fallback', async () => {
+      const serverBlock = Object.assign(new Error('zz cyber_policy on a server error'), { type: 'server', providerErrorCode: 'cyber_policy', httpStatus: 500, retryable: true });
+      const mock = byModel({ [OWN]: [{ throw: serverBlock }], [OTHER]: [ok('must not be asked')] });
+      const fx = await buildL1(mock.membrane, OTHER);
+      await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), /zz cyber_policy on a server error/);
+      assert.deepEqual(mock.models(), [OWN]);
+      assert.notEqual(fx.strategy.pause(), null, 'the lane pauses');
+      assert.equal(quarantined(fx.strategy).length, 0);
+      await fx.manager.close();
+    });
+
+    it('a safety or invalid_request error with another provider code, or none, is an ordinary provider error', async () => {
+      for (const code of ['other_policy', undefined]) {
+        for (const type of ['safety', 'invalid_request'] as const) {
+          const error = Object.assign(new Error('zz rejected'), { type, retryable: false, httpStatus: 400, ...(code ? { providerErrorCode: code } : {}) });
+          const mock = byModel({ [OWN]: [{ throw: error }], [OTHER]: [ok('must not be asked')] });
+          const fx = await buildL1(mock.membrane, OTHER);
+          await fx.strategy.run(fx.target, managerContext(fx.manager));
+          const name = `${type}, code ${code}`;
+          assert.ok(mock.models().every((model) => model === OWN), `${name}: nothing goes to the fallback`);
+          const records = quarantined(fx.strategy);
+          assert.equal(records.length, 1, name);
+          assert.equal(records[0]!.recordedCategory, null, name);
+          await fx.manager.close();
+        }
+      }
+    });
+  });
 });
 
 function mergeStrategy(options: Record<string, unknown>): ProbeStrategy {
@@ -442,12 +539,198 @@ describe('policy block: merges', () => {
     const strategy = mergeStrategy({});
     const manager = await ContextManager.open({ path: a.path, strategy, membrane: second.membrane as never });
     assert.equal(strategy.queue()[0]?.blockedModel, OWN, 'the premise: the entry is reloaded with its block');
-    for (let i = 0; i < 3; i++) await strategy.tick(managerContext(manager));
+    const logged: string[] = [];
+    const original = console.error;
+    console.error = (...parts: unknown[]) => { logged.push(parts.map(String).join(' ')); };
+    try {
+      for (let i = 0; i < 3; i++) await strategy.tick(managerContext(manager));
+    } finally { console.error = original; }
     assert.deepEqual(second.models(), [], 'the blocked model is not sent the merge');
     const status = strategy.getMergeQuarantineStatus();
     assert.equal(status.count, 1);
     assert.equal(status.records[0]!.lastRefusalCategory, 'cyber');
+    assert.equal(status.records[0]!.attempts, 0, 'nothing was sent, so no attempt is counted');
+    assert.equal(status.records[0]!.lastRequestHash, undefined, 'and no request hash is kept');
     assert.equal(strategy.queue().length, 0);
+    const line = logged.find((l) => l.includes('[merge-quarantine]'));
+    assert.match(line ?? '', /category=cyber/, 'the quarantine line names the category');
+    assert.match(line ?? '', /clearing forgets the block/, 'and warns that a clear forgets the block');
     await manager.close();
+  });
+});
+
+/** Two instances on one store, the second joining the first's in-flight L1 call, which the compression model blocks. */
+async function until(cond: () => boolean, what: string, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+describe('policy block: a joined L1 call', () => {
+  async function joined(other: (calls: number) => Promise<unknown>) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const models: string[] = [];
+    let otherCalls = 0;
+    const membrane = {
+      complete: async (request: NormalizedRequest) => {
+        const model = modelOf(request);
+        models.push(model);
+        if (model === OWN) {
+          await gate;
+          throw blocked();
+        }
+        return other(++otherCalls);
+      },
+    } as never;
+    const first = await buildL1(membrane, OTHER, freshPath(), { split: false });
+    const second = new ProbeStrategy({ ...(l1Config(OTHER) as object), compressionSplitFallback: false } as never);
+    const secondManager = await ContextManager.open({ store: first.manager.getStore(), strategy: second, membrane });
+    const secondChunk = chunkOf(secondManager, first.ids);
+    const noted: string[] = [];
+    const runs = Promise.allSettled([
+      first.strategy.run(first.target, managerContext(first.manager)),
+      second.runNoting(secondChunk, managerContext(secondManager), noted),
+    ]);
+    // The second joins while the blocked call is held: its own run would send nothing else first.
+    await until(() => models.length >= 1, 'the blocked call');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    const [producer, waiter] = await runs;
+    return { models, producer: producer!, waiter: waiter!, secondChunk, noted, close: async () => { await secondManager.close(); await first.manager.close(); } };
+  }
+
+  it("the waiter takes up the fallback's L1, which lands only after the block", async () => {
+    const fx = await joined(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return ok('memory by the fallback');
+    });
+    assert.deepEqual(fx.models, [OWN, OTHER], 'one call to each model: the waiter sent none');
+    assert.equal(fx.producer.status, 'fulfilled');
+    assert.equal(fx.waiter.status, 'fulfilled');
+    assert.equal(fx.secondChunk.compressed, true, "the waiter has the fallback's L1");
+    await fx.close();
+  });
+
+  it("the fallback's failure reaches the waiter, which rethrows it", async () => {
+    const fx = await joined(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      throw overload();
+    });
+    assert.deepEqual(fx.models, [OWN, OTHER]);
+    assert.equal(fx.producer.status, 'rejected');
+    assert.equal(fx.waiter.status, 'rejected', 'the waiter does not settle as a success');
+    assert.match(String((fx.waiter as PromiseRejectedResult).reason), /zz overloaded/);
+    await fx.close();
+  });
+
+  it('a fallback run that writes no L1 hands the chunk back to the waiter\'s tick', async () => {
+    const fx = await joined(async () => REFUSAL);
+    assert.equal(fx.producer.status, 'fulfilled');
+    assert.equal(fx.waiter.status, 'fulfilled');
+    assert.equal(fx.secondChunk.compressed, false);
+    assert.deepEqual(fx.noted, ['joined-work-discarded'], 'the chunk goes back to its tick, to meet the quarantine itself');
+    await fx.close();
+  });
+});
+
+describe('policy block: external work', () => {
+  /** Chunks compressed by tick, each blocked for the compression model, with no fallback: all quarantined. */
+  async function blockedStore() {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }] });
+    const strategy = new ProbeStrategy(l1Config());
+    const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: mock.membrane });
+    for (let i = 0; i < 12; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [text(`raw-${i} ` + 'substantive '.repeat(12))]);
+    await manager.compile();
+    for (let i = 0; i < 4; i++) await manager.tick();
+    return { mock, strategy, manager };
+  }
+
+  it("an L1's export and dry-run import reach the request as on main, writing nothing; the import applies", async () => {
+    const fx = await blockedStore();
+    const records = quarantined(fx.strategy);
+    assert.ok(records.length >= 1 && records.every((record) => record.recordedCategory === 'cyber'), 'setup: blocked chunks are quarantined');
+    const chunk = fx.strategy.chunkList().find((c) => !c.compressed && c.recordId !== undefined)!;
+    assert.ok(chunk, 'setup: a quarantined chunk record');
+    const sent = fx.mock.calls.length;
+    const store = fx.manager.getStore();
+    const before = store.currentSequence();
+
+    const { item, request } = await fx.manager.exportMemoryRequest({ chunkRecordId: chunk.recordId! });
+    assert.equal(modelOf(request), OWN, 'the request the chunk would be sent as');
+    assert.equal(store.currentSequence(), before, 'the export writes nothing');
+
+    const dry = await fx.manager.importExternalMemory(item, 'an operator memory', { by: 'operator' });
+    assert.equal(dry.applied, false);
+    assert.equal(store.currentSequence(), before, 'the dry run writes nothing');
+
+    const applied = await fx.manager.importExternalMemory(item, 'an operator memory', { by: 'operator' }, { apply: true });
+    assert.equal(applied.applied, true);
+    assert.equal(fx.strategy.entries().find((s) => s.id === applied.summaryId)?.content, 'an operator memory');
+    assert.equal(fx.mock.calls.length, sent, 'no provider call');
+    await fx.manager.close();
+  });
+
+  it("a blocked merge's export and dry-run import reach the request as on main, writing nothing", async () => {
+    const first = byModel({ [OWN]: [{ throw: blocked() }] });
+    const a = await buildMerge(first.membrane, { compressionFallbackModel: OTHER });
+    await a.tick(1);
+    assert.equal(a.strategy.queue()[0]!.blockedModel, OWN, 'the premise: the block is on the queue entry');
+    await a.manager.close();
+
+    // Reopened without the fallback: the queued merge would go to the blocked model.
+    const second = byModel({ [OWN]: [ok('must not be asked')] });
+    const strategy = mergeStrategy({});
+    const manager = await ContextManager.open({ path: a.path, strategy, membrane: second.membrane as never });
+    const store = manager.getStore();
+    const before = store.currentSequence();
+    const { item, request } = await manager.exportMemoryRequest({ level: 2 });
+    assert.equal(modelOf(request), OWN);
+    assert.deepEqual(item.sourceIds, ['L1-100', 'L1-101']);
+    const dry = await manager.importExternalMemory(item, 'an operator merge', { by: 'operator' });
+    assert.equal(dry.applied, false);
+    assert.equal(store.currentSequence(), before, 'nothing is written');
+    assert.equal(strategy.queue()[0]?.attempts ?? 0, 0, 'no attempt is counted');
+    assert.equal(strategy.getMergeQuarantineStatus().count, 0, 'nothing is quarantined');
+    assert.deepEqual(second.models(), [], 'no provider call');
+    await manager.close();
+  });
+  it("after a merge's block and one fallback refusal, export and import read no block: main's shape, and main's item imports", async () => {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }], [OTHER]: [REFUSAL] });
+    const fx = await buildMerge(mock.membrane, { compressionFallbackModel: OTHER });
+    await fx.tick(2);
+    assert.deepEqual(mock.models(), [OWN, OTHER], 'setup: the block, then one refusal by the fallback');
+    const entry = fx.strategy.queue()[0]!;
+    assert.equal(entry.blockedModel, OWN, 'setup: the block is on the queue entry');
+    assert.equal(entry.fallbackModel, true);
+    assert.equal(entry.attempts, 1, 'setup: the fallback refusal counted an attempt');
+    const sent = mock.calls.length;
+    const store = fx.manager.getStore();
+    const before = store.currentSequence();
+
+    const { item, request } = await fx.manager.exportMemoryRequest({ level: 2 });
+    assert.equal(store.currentSequence(), before, 'the export writes nothing');
+
+    // Main reads no blockedModel (it has no such field): the same entry without it is main's state.
+    const queued = (fx.strategy as unknown as { mergeQueue: Array<{ blockedModel?: string }> }).mergeQueue[0]!;
+    delete queued.blockedModel;
+    const main = await fx.manager.exportMemoryRequest({ level: 2 });
+    queued.blockedModel = OWN;
+    assert.deepEqual(request, main.request, "the export is main's request");
+    assert.deepEqual(item, main.item, "the export is main's item");
+    assert.equal(modelOf(request), OTHER);
+    const shown = JSON.stringify(request.messages);
+    assert.ok(shown.includes('raw-0') && shown.includes('raw-3'), 'the sources are expanded to their raw messages, as on main');
+
+    const dry = await fx.manager.importExternalMemory(main.item, 'an operator merge', { by: 'operator' });
+    assert.equal(dry.applied, false);
+    assert.equal(store.currentSequence(), before, 'the dry run writes nothing');
+    const applied = await fx.manager.importExternalMemory(main.item, 'an operator merge', { by: 'operator' }, { apply: true });
+    assert.equal(applied.applied, true, "main's item imports");
+    assert.equal(fx.strategy.entries().find((s) => s.id === applied.summaryId)?.content, 'an operator merge');
+    assert.equal(mock.calls.length, sent, 'no provider call');
+    await fx.manager.close();
   });
 });

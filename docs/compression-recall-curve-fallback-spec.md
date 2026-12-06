@@ -40,8 +40,8 @@ This demonstrates a prefix/KV-shape boundary, not a content-presence boundary. E
 
 ## Non-negotiable invariants
 
-1. **Canonical first.** Always issue the current canonical compression request unchanged. Fallback activates only after the canonical stage ends without a summary: a refusal or an incomplete answer takes the bounded curve, and a rejection attributable to the request, or a rung decided by its failures (see 10), goes to source-only-final once when that rung is configured, and otherwise exhausts the family.
-2. **Same as-of model.** Do not use a neutral observer or alternate model/provider. The one exception is opt-in: with `compressionFallbackModel` set (it is unset by default), a ladder whose every answer was a refusal sends the canonical request once more with only its model changed, after source-only-final and its hoist and before split-stitch. The memory that model writes is stored as text alone, without its reasoning blocks, and the entry's `provenance.model` names it. A merge gets the same once every one of its attempts was refused: its first attempt's request, with only the model changed, after the last attempt and before quarantine. A failed call that says the fallback model is held for longer than the lane's backoff ceiling, or with no end, decides the rung at once, as `provider_error:persistent-<class>` and with no pause of the lane, so a hold on that model never stops other compression; a shorter wait pauses the lane and the rung is asked again.
+1. **Canonical first.** Always issue the current canonical compression request unchanged. Fallback activates only after the canonical stage ends without a summary: a refusal or an incomplete answer takes the bounded curve, and a rejection attributable to the request, or a rung decided by its failures (see 10), goes to source-only-final once when that rung is configured, and otherwise exhausts the family. A provider's policy block is the exception (see Provider policy block): once a block of the chunk is recorded, the canonical request goes to `compressionFallbackModel` with only its model changed, or is not sent at all.
+2. **Same as-of model.** Do not use a neutral observer or alternate model/provider. The one exception is opt-in: with `compressionFallbackModel` set (it is unset by default), a ladder whose every answer was a refusal sends the canonical request once more with only its model changed, after source-only-final and its hoist and before split-stitch. The memory that model writes is stored as text alone, without its reasoning blocks, and the entry's `provenance.model` names it. A merge gets the same once every one of its attempts was refused: its first attempt's request, with only the model changed, after the last attempt and before quarantine. A failed call that says the fallback model is held for longer than the lane's backoff ceiling, or with no end, decides the rung at once, as `provider_error:persistent-<class>` and with no pause of the lane, so a hold on that model never stops other compression; a shorter wait pauses the lane and the rung is asked again. A provider's policy block is the other exception: it moves the work to that model on its whole ladder (see Provider policy block).
 3. **No semantic omission.** Preserve head, raw middle, target chunk, tool cycles, instruction, and all leaf-history coverage selected by the canonical recall frontier.
 4. **No private-state sanitization.** Do not remove, redact, deduplicate, or placeholder `think`, `skip_reply`, thinking, tool, or other state as part of this feature.
 5. **Authored nodes only.** Alternate curves may use only summaries already authored and persisted by this instance. No mechanical or external summary may be introduced.
@@ -147,6 +147,50 @@ attributable to the request skips the variants and the canonical hoist: it goes
 to source-only-final once when that rung is configured, and otherwise exhausts
 the family.
 
+A provider's policy block is not routed as a provider error: see Provider
+policy block.
+
+### Provider policy block
+
+A provider's policy block is membrane's error with `providerErrorCode`
+`cyber_policy`, typed `safety`, `invalid_request` or `unknown` (the last is
+the in-band form). On any other type the code changes nothing: the error is
+handled as its type is, so `context_length` or `unsupported` is an ordinary
+request-attributable provider error and `server` (like the other retryable
+types) a transient failure. Another code on `safety` or `invalid_request` is
+an ordinary request-attributable provider error too. A block is a refusal of
+category `cyber` by the provider, of the model the request named, and never
+a reasoning-carrier rejection, whatever its message says.
+
+On any rung of an L1 ladder (the canonical stage, a variant, source-only-final,
+a hoist, the fallback-model rung or a split piece):
+
+- the blocked model is recorded in the chunk's family progress
+  (`blockedModels`), and later rungs that name it are not sent: they are
+  answered as the block was. The record is best-effort, not race-proof;
+- where `compressionFallbackModel` is set, is another model and is not
+  blocked itself, the ladder stops and the chunk runs again at once on that
+  model, through its whole ladder (canonical, variants, source-only-final,
+  split), with no fallback-model rung. Its memory is stored as text alone.
+  A later run that finds the block recorded starts there, and the
+  compression model is not sent the canonical request;
+- otherwise the family exhausts, with `category: 'cyber'` on its record
+  (`recordedCategory` in inspection). A block of the ordinary fallback-model
+  rung exhausts it at once, with no split.
+
+The record outlives the family's quarantine. It goes when the chunk mints,
+when that family's quarantine is cleared (by an operator, or the paid-off
+sweep), or when the progress sweep finds it 30 days old or its span paid off.
+
+A merge's block moves its queue entry to `compressionFallbackModel`
+(`fallbackModel: true`, `blockedModel`), with a fresh `mergeAttemptLimit` of
+attempts, or quarantines the group with `lastRefusalCategory: 'cyber'`. The
+entry's blocked model is not sent the merge again while the entry is queued.
+
+Work an operator runs (`exportMemoryRequest`, `importExternalMemory`) sends
+nothing to a provider, so it reads no block and builds its request as it
+would with none.
+
 ### Optional later variants
 
 Only after single-node direct expansions are tested:
@@ -170,7 +214,8 @@ ways:
   set and every answer before it was a refusal), and split-stitch;
 - the canonical stage (the canonical, or its no-tools or tools-less retry)
   throws a request-attributable provider error (`context_length`,
-  `invalid_request`, `safety`, `unsupported`), or one its failures decided:
+  `invalid_request`, `safety`, `unsupported`; a provider's policy block is
+  not one, see Provider policy block), or one its failures decided:
   no hoist, variant or split is tried, since each variant only adds recall
   to the canonical request. Source-only-final is tried once where it is
   configured, and the family exhausts if it ends without a summary, or at
