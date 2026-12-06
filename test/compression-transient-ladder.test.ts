@@ -457,9 +457,7 @@ describe('compression ladder: a transient failure spends no rung by itself', () 
     assert.deepEqual(l1RunsOf(fx.strategy), [], 'and starts no run');
     assert.equal(progressSlot(fx.manager).length, 0);
     await fx.manager.switchBranch(main);
-    // Main keeps only what it wrote while it was current: the send counted
-    // before the call (sentRequests), and no outcome of the discarded failure.
-    assert.deepEqual((progressSlot(fx.manager) as Array<{ outcomes: unknown[]; sentRequests?: number }>).map((entry) => [entry.outcomes, entry.sentRequests]), [[[], 1]]);
+    assert.equal(progressSlot(fx.manager).length, 0);
     fx.manager.close();
   });
 });
@@ -1222,8 +1220,7 @@ describe('every rung keeps its own identity across a resume', () => {
       l1RunsOf(fx.strategy)[0]!.failures = 3;
       fx.strategy.land(mock.membrane);
       seam.recordCompressionFamilyProgress = function (...args) {
-        // The write after the carrier rejection, not the send count written before the call.
-        if (mock.calls.length === 2 && writeHits++ === 0) throw localError;
+        if (writeHits++ === 0) throw localError;
         write.apply(this, args);
       };
       await assert.rejects(fx.strategy.run(fx.target(), managerContext(fx.manager)), error => error === localError);

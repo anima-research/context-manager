@@ -234,7 +234,7 @@ describe('Merge terminal-disposition gate', () => {
     try {
       await fx.manager.tick();
       const expected = [
-        { level: 2, sourceIds: fx.sourceIds, attempts: 1, lastStopReason: 'max_tokens', lastOutcome: 'incomplete', hadNonRefusal: true, sentRequests: 1 },
+        { level: 2, sourceIds: fx.sourceIds, attempts: 1, lastStopReason: 'max_tokens', lastOutcome: 'incomplete', hadNonRefusal: true },
         { level: 2, sourceIds: next },
       ];
       assert.deepEqual(fx.strategy.mergeQueueView(), expected);

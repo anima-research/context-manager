@@ -19,15 +19,9 @@ export interface CompressionQuarantineRecordView {
   frontierHash: string | null;
   created: number | null;
   recordedModel: string | null;
-  /** No historical provider/credential is inferred from a model or aggregate. */
+  /** No historical category/provider/credential is inferred from a model or aggregate. */
   recordedProvider: null;
-  /**
-   * The refusal category (such as `cyber`) only when every refusal outcome in
-   * this record recorded one and all agree on it; null otherwise, including
-   * when any refusal outcome recorded none (records written before categories
-   * were kept) and when the record has no refusal outcome. Per outcome in
-   * `outcomes`.
-   */
+  /** The refusal category the record was written with: `cyber` for a provider's policy block; null when none was recorded. */
   recordedCategory: string | null;
   sourceIds: string[] | null;
   sourceIdsComplete: boolean;
@@ -40,12 +34,7 @@ export interface CompressionQuarantineRecordView {
     contextBudgetTokens: number | null;
     sourceOnlyFallbackEnabled: boolean | null;
   };
-  /**
-   * `refusalCategory`: a refusal outcome's recorded category, or null (none
-   * recorded, or not a refusal). Optional, so a producer written before it was
-   * added still satisfies this type; absent reads as null.
-   */
-  outcomes: { outcome: string; stopReason: string | null; refusalCategory?: string | null; requestHash: string | null }[];
+  outcomes: { outcome: string; stopReason: string | null; requestHash: string | null }[];
   outcomesComplete: boolean;
   sameSourceRecords: number;
   /** Current accounting/fallback config matches this recorded request regime, NOT necessarily today’s prepared request hash or cap; not eligibility. */

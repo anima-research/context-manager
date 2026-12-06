@@ -4996,8 +4996,7 @@ describe('tool-prose hoist admission', () => {
       const record = seam.recordCompressionFamilyProgress;
       let failed = false;
       seam.recordCompressionFamilyProgress = function (...args) {
-        // The write after the carrier rejection, not the send count written before the call.
-        if (!failed && mock.calls.length === 1) {
+        if (!failed) {
           failed = true;
           throw Object.assign(new Error('local setup failure'), { type: 'invalid_request', retryable: false, httpStatus: 400 });
         }

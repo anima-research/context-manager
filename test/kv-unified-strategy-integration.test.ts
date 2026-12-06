@@ -1512,8 +1512,6 @@ for (const shape of ['adjacent', 'disconnected', 'held', 'boxed', 'boxed-disconn
 
 const pressureBudget = (maxTokens: number) => ({ maxTokens, reserveForResponse: 0 });
 const exactPair = [{ level: 2, sourceIds: ['L1-a', 'L1-b'] }];
-/** The exact pair's entry once its request has been put to a model (sentRequests, counted before the send). */
-const sentPair = [{ ...exactPair[0]!, sentRequests: 1 }];
 const acceptedMerge = {
   stopReason: 'end_turn',
   content: [{ type: 'text', text: 'synthetic consolidated memory' }],
@@ -1706,7 +1704,7 @@ test('repeated pressure compiles do not undo transient merge rotation before the
   for (let i = 0; i < 2; i++) {
     assert.equal(fx.manager.previewContext(fx.grace)?.producedCount, 1, 'the duplicate is offered again');
     await fx.manager.compile(fx.grace);
-    assert.deepEqual(fx.selected.persistedQueue(), [...sentPair, fresh], 'rotation is not written');
+    assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, fresh], 'rotation is not written');
   }
 
   await fx.manager.tick();
@@ -1718,7 +1716,7 @@ test('repeated pressure compiles do not undo transient merge rotation before the
   assert.deepEqual(summaries.find((summary) => summary.level === 3)?.sourceIds, fresh.sourceIds,
     'the next tick lands the fresh L3, not the failed L2');
   assert.deepEqual(fx.selected.queued(), exactPair);
-  assert.deepEqual(fx.selected.persistedQueue(), sentPair);
+  assert.deepEqual(fx.selected.persistedQueue(), exactPair);
 });
 
 test('rotated merge reconciliation keeps durable changes and does not persist the rotation on append', async (t) => {
@@ -1741,8 +1739,8 @@ test('rotated merge reconciliation keeps durable changes and does not persist th
   });
   assert.throws(() => fx.selected.queueFixtureL3('L2-wall3', 'L2-wall4'), failure);
   write.mock.restore();
-  assert.deepEqual(fx.selected.persistedQueue(), [...sentPair, fresh, added]);
-  assert.deepEqual(fx.selected.liveQueue(), [fresh, ...sentPair, added], 'confirmed append preserves live order');
+  assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, fresh, added]);
+  assert.deepEqual(fx.selected.liveQueue(), [fresh, ...exactPair, added], 'confirmed append preserves live order');
 
   // Model a sibling removing the third group and updating the failed pair.
   const retry = { ...exactPair[0]!, attempts: 1, lastStopReason: 'max_tokens', hadNonRefusal: true };
@@ -1873,7 +1871,7 @@ test('repeated pressure compiles preserve a sibling retry after a topology refus
   await sibling.tick();
   const retry = [{
     ...exactPair[0]!, attempts: 1, lastOutcome: 'incomplete',
-    lastStopReason: 'max_tokens', hadNonRefusal: true, sentRequests: 1,
+    lastStopReason: 'max_tokens', hadNonRefusal: true,
   }];
   assert.deepEqual(other.persistedQueue(), retry);
   assert.deepEqual(other.persistedQuarantine(), []);
@@ -2037,7 +2035,7 @@ test('pressure merge skips the carrier retry while a newly held source waits for
   await fx.queue();
   await fx.manager.tick();
   assert.equal(calls, 1, 'no stripped retry over held input');
-  assert.deepEqual(fx.selected.persistedQueue(), sentPair, 'no attempt counted, exact work still durable (its send is)');
+  assert.deepEqual(fx.selected.persistedQueue(), exactPair, 'no attempt counted, exact work still durable');
   assert.equal(fx.selected.getMergeQuarantineStatus().count, 0);
   await fx.manager.tick();
   assert.equal(calls, 1, 'still held at the next tick');
@@ -2155,8 +2153,7 @@ for (const timing of ['no quarantine', 'before tick', 'before carrier retry', 'b
     const before = fx.selected.persistedSummaries();
     const unrelated = [{ level: 3, sourceIds: ['L2-wall', 'L2-wall2'], attempts: 1 }];
     const quarantine = async () => {
-      // During the call, the head's send is counted (sentRequests); before the tick, nothing was sent.
-      assert.deepEqual(other.persistedQueue(), timing === 'before tick' ? exactPair : sentPair);
+      assert.deepEqual(other.persistedQueue(), exactPair);
       await sibling.tick();
       assert.equal(siblingCalls, 1);
       assert.deepEqual(other.persistedQueue(), []);
@@ -2601,7 +2598,7 @@ test('discarding a refused head preserves the rotation of surviving merges', asy
   t.mock.timers.setTime(Date.now() + AutobiographicalStrategy.COMPRESSION_PAUSE_BASE_MS + 1);
   await fx.manager.tick();
   assert.deepEqual(fx.selected.queued(), [later, ...exactPair]);
-  assert.deepEqual(fx.selected.persistedQueue(), [...sentPair, later]);
+  assert.deepEqual(fx.selected.persistedQueue(), [...exactPair, later]);
 });
 
 test('threshold production skips a live-leaf gap and merges the legal group in the same run', async t => {
