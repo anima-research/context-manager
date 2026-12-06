@@ -6,6 +6,7 @@
  */
 import type { ContentBlock } from '@animalabs/membrane';
 import { releaseEditedRawForms } from './raw-forms.js';
+import { lazyBlobOf } from './lazy-media.js';
 
 /**
  * True for a block a provider receives as an image: an `image` block, or a
@@ -24,6 +25,9 @@ export function isImageBlock(block: { type?: unknown }): boolean {
 export function inlineImageBytes(block: unknown): number {
   const image = block as { data?: unknown; source?: { data?: unknown; url?: unknown } };
   const src = image.source;
+  // A source read lazily from the store knows its length without reading its data.
+  const lazy = lazyBlobOf(src);
+  if (lazy) return lazy.base64Length();
   if (typeof src?.data === 'string') return src.data.length;
   if (typeof src?.url === 'string' && src.url.slice(0, 5).toLowerCase() === 'data:') {
     const comma = src.url.indexOf(',');
@@ -35,11 +39,17 @@ export function inlineImageBytes(block: unknown): number {
 /**
  * What identifies an image whatever copies of its block are made: a base64
  * source's data, a URL source's URL, or a generated image's data; otherwise
- * its source object, or the block itself.
+ * its source object, or the block itself. A source read lazily from the
+ * store (lazy-media.ts) is identified by its blob's hash instead, without
+ * reading its data, and so is every copy of its block that shares that
+ * source; a copy of the source itself is a plain one, identified by its
+ * data, which no hash key equals.
  */
 export function imagePayload(block: ContentBlock): unknown {
   const image = block as { data?: unknown; source?: { data?: unknown; url?: unknown } };
   const src = image.source;
+  const lazy = lazyBlobOf(src);
+  if (lazy) return lazy.key;
   if (typeof src?.data === 'string') return src.data;
   if (typeof src?.url === 'string') return src.url;
   if (typeof image.data === 'string') return image.data;
