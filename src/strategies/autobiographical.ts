@@ -14462,10 +14462,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               // at every other rung, whatever membrane typed it; a piece
               // skipped for one says so.
               const policyBlock = isCompressionPolicyBlock(error);
-              if (policyBlock) noteModelBlocked(error);
               const errorType = policyBlock ? 'cyber_policy' : compressionErrorType(error) ?? (error instanceof Error ? error.name : typeof error);
               traceFailedAttempt(errorType);
               abortReason = policyBlock ? (charged ? 'cyber_policy' : 'cyber_policy:not-sent') : `provider-error:${errorType}`;
+              // Last: where the fallback takes the chunk it throws, and the
+              // rung's catch below records the piece's outcome first.
+              if (policyBlock) noteModelBlocked(error);
               return false;
             }
             const assessment = this.assessFallbackCompressionResponse(res);
@@ -14551,9 +14553,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             complete = await fold(0, chunk.messages.length - 1, false);
           } catch (error) {
             if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
-            if (error instanceof CompressionModelBlocked) throw error;
             // The attempt's receipt stands either way.
             this.lastSplitAttempted = { ...attempted, complete: false };
+            // A piece's block sends the chunk to the fallback: the rung's
+            // outcome (cyber_policy) is recorded as where there is none.
+            if (error instanceof CompressionModelBlocked) {
+              noteOutcome({ curveLabel: 'split-stitch', requestHash: leafHash, outcome: 'refusal', errorType: abortReason ?? 'cyber_policy' });
+              throw error;
+            }
             if (compressionFailureKind(error) === 'abort') throw error;
             // Interrupted, or waiting for the window: the ladder's deterministic
             // answers are kept (not this attempt's settled pieces), and the

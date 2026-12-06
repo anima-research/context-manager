@@ -2732,13 +2732,16 @@ export interface AutobiographicalConfig {
    * other type the code is handled as that type is without it: an ordinary
    * rejection for `context_length` or `unsupported`, a transient failure for
    * `server` and the other retryable types) is handled
-   * apart from a refusal, on whichever rung it comes: the blocked model is
+   * apart from a refusal, on whichever rung of an L1 or merge it comes (a
+   * transition summary's block reaches its caller unchanged): the blocked model is
    * not sent that chunk or merge again (best-effort; the block is kept with
    * the chunk's ladder progress or on the merge's queue entry), and the work
    * goes to this model at once, on its whole ladder (an L1's rungs, a merge's
    * `mergeAttemptLimit` attempts), not only once after every refusal. An L1
-   * whose block is recorded goes to this model first: the compression model
-   * is not sent its canonical request. Unset, set to the compression model,
+   * with a block recorded for the compression model goes to this model
+   * first: the compression model is not sent its canonical request. A block
+   * recorded for this model alone (met on its ordinary fallback-model rung)
+   * leaves the compression model first. Unset, set to the compression model,
    * or blocked too, the work is quarantined with refusal category `cyber`.
    * A fallback doesn't lift a block that covers the whole account.
    */

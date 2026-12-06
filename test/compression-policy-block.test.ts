@@ -74,6 +74,17 @@ class ProbeStrategy extends AutobiographicalStrategy {
   pause(): unknown { return (this as unknown as { compressionPause: unknown }).compressionPause; }
   chunkList(): Chunk[] { return this.chunks; }
   splitAttempted() { return this.lastSplitAttempted; }
+  link(child: SummaryEntry, parentId: string): void { this.setMergedInto(child, parentId); }
+  /** The split-stitch outcomes recorded, in ladder progress and in quarantine records: their errorType. */
+  splitReasons(): Array<string | undefined> {
+    type Outcome = { curveLabel: string; errorType?: string };
+    const self = this as unknown as {
+      readCompressionFamilyProgress(): Map<string, { outcomes: Outcome[] }>;
+      readCompressionQuarantineProjection(a: boolean, b: boolean): Map<string, { outcomes: Outcome[] }>;
+    };
+    return [...self.readCompressionFamilyProgress().values(), ...self.readCompressionQuarantineProjection(true, true).values()]
+      .flatMap((entry) => entry.outcomes).filter((outcome) => outcome.curveLabel === 'split-stitch').map((outcome) => outcome.errorType);
+  }
   /** compressChunkHierarchical, noting which of its callbacks it called. */
   runNoting(chunk: Chunk, ctx: StrategyContext, noted: string[]): Promise<void> {
     return this.compressChunkHierarchical(chunk, ctx, () => noted.push('quarantine-skip'), () => noted.push('request-stopped'), () => noted.push('joined-work-discarded'));
@@ -362,6 +373,7 @@ describe('policy block: L1', () => {
       const split = fx.strategy.splitAttempted();
       assert.equal(split?.calls, 0, 'the skipped piece took no call');
       assert.equal(split?.errors, 0, 'nor counts as an error');
+      assert.deepEqual(fx.strategy.splitReasons(), ['cyber_policy:not-sent']);
       assert.equal(fx.strategy.pause(), null);
       await fx.manager.close();
     });
@@ -375,10 +387,26 @@ describe('policy block: L1', () => {
       await fx.strategy.run(fx.target, managerContext(fx.manager));
       assert.deepEqual(mock.models(), [OWN, OWN, OTHER, OWN, OTHER],
         "canonical, source-only-final, the fallback rung, a split piece (blocked), then the fallback's own ladder");
+      // The fallback's ladder doesn't reach its split rung: the receipt is the blocked piece's.
+      const split = fx.strategy.splitAttempted();
+      assert.equal(split?.calls, 1, 'the blocked piece took its call');
+      assert.equal(split?.errors, 1, 'and counts as an error');
+      assert.equal(split?.complete, false);
       assert.equal(fx.strategy.entries().at(-1)!.content, 'memory by the fallback');
       assert.equal(fx.target.compressed, true);
       assert.equal(quarantined(fx.strategy).length, 0);
       assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+
+    it("on a split piece, with a fallback that then fails: the piece's cyber_policy split outcome is kept", async () => {
+      const mock = byModel({ [OWN]: [REFUSAL, REFUSAL, { throw: blocked() }, ok('must not be asked')], [OTHER]: [REFUSAL, { throw: overload() }] });
+      const fx = await buildL1(mock.membrane, OTHER);
+      await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), /zz overloaded/);
+      assert.deepEqual(mock.models(), [OWN, OWN, OTHER, OWN, OTHER]);
+      // Nothing minted, so the blocked family's progress stands (a mint ends it).
+      assert.deepEqual(fx.strategy.splitReasons(), ['cyber_policy'], "the blocked piece's split outcome is recorded");
+      assert.deepEqual(fx.strategy.splitAttempted(), { calls: 1, refused: 0, errors: 1, inputTokens: 0, outputTokens: 0, complete: false });
       await fx.manager.close();
     });
 
@@ -391,6 +419,70 @@ describe('policy block: L1', () => {
       const records = quarantined(fx.strategy);
       assert.equal(records.length, 1);
       assert.equal(records[0]!.recordedCategory, 'cyber');
+      assert.deepEqual(fx.strategy.splitReasons(), ['cyber_policy']);
+      assert.equal(fx.strategy.splitAttempted()?.errors, 1);
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+  });
+
+  describe('with recall variants enabled', () => {
+    /** Two L2 recalls over four L1s, then a chunk of four messages: the ladder has recall variants (expand:L2-…) after the canonical. */
+    async function buildRecall(membrane: unknown, fallbackModel?: string) {
+      const strategy = new ProbeStrategy({ ...(l1Config(fallbackModel) as object), compressionRefusalCurveFallbacks: 2 } as never);
+      const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: membrane as never });
+      const earlier: string[] = [];
+      for (let i = 0; i < 8; i++) earlier.push(manager.addMessage(i % 2 ? 'Claude' : 'User', [text(`earlier-${i} ` + 'substantive '.repeat(12))]));
+      const entry = (id: string, level: number, sourceIds: string[], first: string, last: string): SummaryEntry => ({
+        id, level, content: `authored ${id}`, tokens: 20, sourceLevel: level - 1, sourceIds, sourceRange: { first, last }, created: Number(id.replace(/\D/g, '')),
+      });
+      const children = [0, 2, 4, 6].map((at, i) => entry(`L1-10${i}`, 1, [earlier[at]!, earlier[at + 1]!], earlier[at]!, earlier[at + 1]!));
+      for (const child of children) strategy.seed(child);
+      const parents = [entry('L2-200', 2, ['L1-100', 'L1-101'], earlier[0]!, earlier[3]!), entry('L2-201', 2, ['L1-102', 'L1-103'], earlier[4]!, earlier[7]!)];
+      for (const parent of parents) strategy.seed(parent);
+      children.forEach((child, i) => strategy.link(child, parents[i < 2 ? 0 : 1]!.id));
+      const ids: string[] = [];
+      for (let i = 0; i < 4; i++) ids.push(manager.addMessage(i % 2 ? 'Claude' : 'User', [text(`raw-${i} ` + 'substantive '.repeat(12))]));
+      return { manager, strategy, ids, target: chunkOf(manager, ids) };
+    }
+    const recalls = (request: NormalizedRequest): string[] => request.messages.flatMap((message) => message.content.flatMap((block) =>
+      block.type === 'text' ? [/^\[CM\] Recall memory (.+)\.$/.exec(block.text)?.[1]].filter((id): id is string => id !== undefined) : []));
+
+    it('a block first met on a recall variant goes to the fallback, whose ladder reaches split-stitch; the blocked model is not asked again', async () => {
+      const mock = byModel({
+        [OWN]: [REFUSAL, { throw: blocked() }, ok('must not be asked')],
+        // The fallback refuses its canonical, both variants and source-only-final: its split pieces answer.
+        [OTHER]: [REFUSAL, REFUSAL, REFUSAL, REFUSAL, ok('a split piece')],
+      });
+      const fx = await buildRecall(mock.membrane, OTHER);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(mock.models(), [OWN, OWN, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER],
+        "canonical, a variant (blocked), then the fallback's canonical, two variants, source-only-final and two split pieces");
+      assert.deepEqual(mock.calls.map(recalls), [
+        ['L2-200', 'L2-201'], ['L2-200', 'L1-102', 'L1-103'],
+        ['L2-200', 'L2-201'], ['L2-200', 'L1-102', 'L1-103'], ['L1-100', 'L1-101', 'L2-201'],
+        [], [], [],
+      ], 'the premise: the block came on a recall variant, and the fallback ran its own variants');
+      const entry = fx.strategy.entries().at(-1)!;
+      assert.equal(entry.content, 'a split piece\n\na split piece', 'split-stitch wrote the memory');
+      assert.equal(entry.provenance?.model, OTHER);
+      assert.equal(fx.target.compressed, true);
+      assert.deepEqual(fx.strategy.splitAttempted(), { calls: 2, refused: 0, errors: 0, inputTokens: 200, outputTokens: 74, complete: true });
+      assert.equal(quarantined(fx.strategy).length, 0);
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+
+    it('a block first met on a recall variant, with no fallback: quarantined with category cyber, and nothing more is sent', async () => {
+      const mock = byModel({ [OWN]: [REFUSAL, { throw: blocked('unknown') }, ok('must not be asked')] });
+      const fx = await buildRecall(mock.membrane);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.deepEqual(mock.models(), [OWN, OWN], 'no later variant, source-only-final or split piece is sent');
+      assert.equal(fx.target.compressed, false);
+      const records = quarantined(fx.strategy);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.recordedCategory, 'cyber');
+      assert.deepEqual(fx.strategy.splitReasons(), ['cyber_policy:not-sent']);
       assert.equal(fx.strategy.pause(), null);
       await fx.manager.close();
     });
@@ -568,6 +660,30 @@ async function until(cond: () => boolean, what: string, ms = 10_000): Promise<vo
   }
 }
 
+/**
+ * Count lookups in the compression in-flight registry that find a call
+ * already in flight: a second instance joining it. The registry is
+ * module-private, so this watches Map lookups by its key's shape (five
+ * \u0000-joined parts, the second the quarantine ledger) that return a pending
+ * result, as compression-recall-curve.test.ts does. Restore it before
+ * anything else runs.
+ */
+function observeInFlightJoins(): { count: () => number; restore: () => void } {
+  const realGet = Map.prototype.get;
+  let joins = 0;
+  Map.prototype.get = function (this: Map<unknown, unknown>, key: unknown) {
+    const value = realGet.call(this, key);
+    if (
+      typeof key === 'string' &&
+      key.split('\u0000').length === 5 &&
+      key.split('\u0000')[1]!.endsWith('autobio:compression-refusal-quarantine-events') &&
+      value instanceof Promise
+    ) joins++;
+    return value;
+  };
+  return { count: () => joins, restore: () => { Map.prototype.get = realGet; } };
+}
+
 describe('policy block: a joined L1 call', () => {
   async function joined(other: (calls: number) => Promise<unknown>) {
     let release!: () => void;
@@ -590,13 +706,19 @@ describe('policy block: a joined L1 call', () => {
     const secondManager = await ContextManager.open({ store: first.manager.getStore(), strategy: second, membrane });
     const secondChunk = chunkOf(secondManager, first.ids);
     const noted: string[] = [];
-    const runs = Promise.allSettled([
-      first.strategy.run(first.target, managerContext(first.manager)),
-      second.runNoting(secondChunk, managerContext(secondManager), noted),
-    ]);
-    // The second joins while the blocked call is held: its own run would send nothing else first.
-    await until(() => models.length >= 1, 'the blocked call');
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const joins = observeInFlightJoins();
+    let runs: Promise<PromiseSettledResult<void>[]>;
+    try {
+      runs = Promise.allSettled([
+        first.strategy.run(first.target, managerContext(first.manager)),
+        second.runNoting(secondChunk, managerContext(secondManager), noted),
+      ]);
+      // The blocked call is held until the second has joined it.
+      await until(() => models.length >= 1 && joins.count() >= 1, 'the second instance joining the blocked call');
+    } finally {
+      joins.restore();
+    }
+    assert.deepEqual(models, [OWN], 'the premise: the waiter joined the one call, and sent none');
     release();
     const [producer, waiter] = await runs;
     return { models, producer: producer!, waiter: waiter!, secondChunk, noted, close: async () => { await secondManager.close(); await first.manager.close(); } };

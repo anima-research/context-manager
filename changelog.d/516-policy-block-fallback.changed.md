@@ -1,13 +1,15 @@
-- A provider's policy block of a compression request (membrane's error with
-  `providerErrorCode` `cyber_policy`, typed `safety`, `invalid_request` or
-  `unknown`) is now a refusal of category `cyber`, not a provider error or a
+- A provider's policy block of an L1 or merge compression request
+  (membrane's error with `providerErrorCode` `cyber_policy`, typed `safety`,
+  `invalid_request` or `unknown`) is now a refusal of category `cyber`, not a provider error or a
   transient failure (#516). The blocked model is not sent that chunk or merge
   again, best-effort, while the block is recorded, and the work goes to
   `compressionFallbackModel` on its normal ladder. With no fallback, a
   fallback equal to the blocked model, or a fallback that blocks too, the
   work is quarantined: an L1 record's `recordedCategory` and a merge record's
   `lastRefusalCategory` read `cyber`. A model's own refusal is handled as
-  before.
+  before, and so is a transition summary (`generateTransitionSummary`, as
+  `resetHeadWindow` asks for one): its block reaches the caller unchanged,
+  with no fallback, and the next one goes to the compression model again.
   - **How long the block is recorded.** For an L1, with the chunk's ladder
     progress, through its quarantine. It ends when the chunk mints, when that
     family's quarantine is cleared (by an operator or by the paid-off sweep),

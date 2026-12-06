@@ -172,8 +172,11 @@ a hoist, the fallback-model rung or a split piece):
   blocked itself, the ladder stops and the chunk runs again at once on that
   model, through its whole ladder (canonical, variants, source-only-final,
   split), with no fallback-model rung. Its memory is stored as text alone.
-  A later run that finds the block recorded starts there, and the
-  compression model is not sent the canonical request;
+  A later run that finds the compression model's block recorded starts
+  there, and the compression model is not sent the canonical request. A
+  block recorded for the fallback model alone (met on the ordinary
+  fallback-model rung) leaves a later ladder starting on the compression
+  model, with the fallback's rungs skipped;
 - otherwise the family exhausts, with `category: 'cyber'` on its record
   (`recordedCategory` in inspection). A block of the ordinary fallback-model
   rung exhausts it at once, with no split.
@@ -186,6 +189,9 @@ A merge's block moves its queue entry to `compressionFallbackModel`
 (`fallbackModel: true`, `blockedModel`), with a fresh `mergeAttemptLimit` of
 attempts, or quarantines the group with `lastRefusalCategory: 'cyber'`. The
 entry's blocked model is not sent the merge again while the entry is queued.
+
+A transition summary (`generateTransitionSummary`) is outside this: its
+block reaches the caller unchanged, with no fallback and no record.
 
 Work an operator runs (`exportMemoryRequest`, `importExternalMemory`) sends
 nothing to a provider, so it reads no block and builds its request as it
