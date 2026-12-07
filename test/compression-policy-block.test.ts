@@ -92,6 +92,40 @@ class ProbeStrategy extends AutobiographicalStrategy {
     return this.compressChunkHierarchical(chunk, ctx, () => noted.push('quarantine-skip'), () => noted.push('request-stopped'), () => noted.push('joined-work-discarded'));
   }
 }
+/** Switch the manager to a fork of its branch in the gap after the strategy's blocked run settles, before the rerun. */
+function switchBranchBeforeRerun(strategy: ProbeStrategy, manager: ContextManager): void {
+  const fork = manager.getStore().createBranchAt('rerun-fork', manager.currentBranch().name, manager.getStore().currentSequence()).name;
+  const self = strategy as unknown as { compressChunkOnce(...args: unknown[]): Promise<void> };
+  const once = self.compressChunkOnce;
+  self.compressChunkOnce = async function (this: unknown, ...args: unknown[]) {
+    try {
+      await once.apply(this, args);
+    } catch (error) {
+      if ((error as Error).name === 'CompressionModelBlocked') await manager.switchBranch(fork);
+      throw error;
+    }
+  };
+}
+/** Make the store's branch read throw once, in the gap after the strategy's blocked run settles, before the rerun. */
+function throwBranchReadBeforeRerun(strategy: ProbeStrategy, manager: ContextManager): void {
+  const store = manager.getStore() as unknown as { currentBranch(): unknown };
+  const self = strategy as unknown as { compressChunkOnce(...args: unknown[]): Promise<void> };
+  const once = self.compressChunkOnce;
+  self.compressChunkOnce = async function (this: unknown, ...args: unknown[]) {
+    try {
+      await once.apply(this, args);
+    } catch (error) {
+      if ((error as Error).name === 'CompressionModelBlocked') {
+        const read = store.currentBranch;
+        store.currentBranch = function (this: unknown) {
+          store.currentBranch = read;
+          throw new Error('zz branch read failed');
+        };
+      }
+      throw error;
+    }
+  };
+}
 function managerContext(manager: ContextManager): StrategyContext {
   return (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
 }
@@ -362,6 +396,46 @@ describe('policy block: L1', () => {
     await fx.strategy.run(fx.target, managerContext(fx.manager));
     assert.deepEqual(mock.models(), [OWN, OWN]);
     assert.equal(fx.strategy.entries().at(-1)!.content, 'memory after the clear');
+    await fx.manager.close();
+  });
+
+  it("clearing one family's quarantine leaves another family's block: the chunk is not sent to the blocked model", async () => {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }, ok('must not be asked')] });
+    const fx = await buildL1(mock.membrane);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    const [first] = quarantined(fx.strategy);
+    fx.manager.editSummaryText('L1-100', 'edited recall', { by: 'operator' } as never, { apply: true });
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    const records = quarantined(fx.strategy);
+    assert.equal(records.length, 2, 'the premise: two families of the chunk, each quarantined');
+    // The edited recall's family is cleared; the first family keeps its quarantine and its block.
+    await fx.strategy.clearCompressionRefusalQuarantine(records.find((record) => record.key !== first!.key)!.key);
+    assert.deepEqual(quarantined(fx.strategy).map((record) => record.key), [first!.key]);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN], "the other family's block holds: no send to the blocked model");
+    await fx.manager.close();
+  });
+
+  it('both models blocked, all quarantines cleared: inspection is empty, and the next run starts on the fallback', async () => {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }, ok('must not be asked')], [OTHER]: [{ throw: blocked() }, ok('memory by the fallback')] });
+    const fx = await buildL1(mock.membrane, OTHER);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN, OTHER]);
+    for (const record of quarantined(fx.strategy)) await fx.strategy.clearCompressionRefusalQuarantine(record.key);
+    assert.deepEqual(quarantined(fx.strategy), []);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN, OTHER, OTHER], 'the compression model\'s block outlasts the clear');
+    assert.equal(fx.strategy.entries().at(-1)!.content, 'memory by the fallback');
+    await fx.manager.close();
+  });
+
+  it('a branch switch after the block, before the rerun: the chunk is discarded, with no rerun on the branch switched to', async () => {
+    const mock = byModel({ [OWN]: [{ throw: blocked() }], [OTHER]: [ok('must not be asked')] });
+    const fx = await buildL1(mock.membrane, OTHER);
+    switchBranchBeforeRerun(fx.strategy, fx.manager);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.deepEqual(mock.models(), [OWN], 'no rerun on the branch switched to');
+    assert.ok(!fx.strategy.entries().some((entry) => entry.content === 'must not be asked'));
     await fx.manager.close();
   });
 
@@ -724,7 +798,7 @@ function observeInFlightJoins(): { count: () => number; restore: () => void } {
 }
 
 describe('policy block: a joined L1 call', () => {
-  async function joined(other: (calls: number) => Promise<unknown>) {
+  async function joined(other: (calls: number) => Promise<unknown>, options: { switchBeforeRerun?: boolean; throwBranchRead?: boolean } = {}) {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const models: string[] = [];
@@ -741,6 +815,8 @@ describe('policy block: a joined L1 call', () => {
       },
     } as never;
     const first = await buildL1(membrane, OTHER, freshPath(), { split: false });
+    if (options.switchBeforeRerun) switchBranchBeforeRerun(first.strategy, first.manager);
+    if (options.throwBranchRead) throwBranchReadBeforeRerun(first.strategy, first.manager);
     const second = new ProbeStrategy({ ...(l1Config(OTHER) as object), compressionSplitFallback: false } as never);
     const secondManager = await ContextManager.open({ store: first.manager.getStore(), strategy: second, membrane });
     const secondChunk = chunkOf(secondManager, first.ids);
@@ -759,7 +835,10 @@ describe('policy block: a joined L1 call', () => {
     }
     assert.deepEqual(models, [OWN], 'the premise: the waiter joined the one call, and sent none');
     release();
-    const [producer, waiter] = await runs;
+    // A waiter left pending fails the test rather than hanging it.
+    let timer!: ReturnType<typeof setTimeout>;
+    const hung = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('a run never settled')), 5_000); });
+    const [producer, waiter] = await Promise.race([runs, hung]).finally(() => clearTimeout(timer));
     return { models, producer: producer!, waiter: waiter!, secondChunk, noted, close: async () => { await secondManager.close(); await first.manager.close(); } };
   }
 
@@ -793,6 +872,26 @@ describe('policy block: a joined L1 call', () => {
     assert.equal(fx.waiter.status, 'fulfilled');
     assert.equal(fx.secondChunk.compressed, false);
     assert.deepEqual(fx.noted, ['joined-work-discarded'], 'the chunk goes back to its tick, to meet the quarantine itself');
+    await fx.close();
+  });
+
+  it('a branch switch before the rerun settles the waiter as the blocked run would be: no rerun, no failure', async () => {
+    const fx = await joined(async () => ok('must not be asked'), { switchBeforeRerun: true });
+    assert.deepEqual(fx.models, [OWN], 'nothing goes to the fallback');
+    assert.equal(fx.producer.status, 'fulfilled');
+    assert.equal(fx.waiter.status, 'fulfilled', 'the waiter is settled, not left waiting');
+    assert.equal(fx.secondChunk.compressed, false);
+    await fx.close();
+  });
+
+  it('a branch read that throws before the rerun rejects the producer and the waiter: neither is left pending', async () => {
+    const fx = await joined(async () => ok('must not be asked'), { throwBranchRead: true });
+    assert.deepEqual(fx.models, [OWN], 'nothing goes to the fallback');
+    assert.equal(fx.producer.status, 'rejected');
+    assert.match(String((fx.producer as PromiseRejectedResult).reason), /zz branch read failed/);
+    assert.equal(fx.waiter.status, 'rejected', 'the waiter is settled with the failure, not left waiting');
+    assert.match(String((fx.waiter as PromiseRejectedResult).reason), /zz branch read failed/);
+    assert.equal(fx.secondChunk.compressed, false);
     await fx.close();
   });
 });

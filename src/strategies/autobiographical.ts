@@ -500,6 +500,12 @@ function isCompressionPolicyBlock(error: unknown): boolean {
  */
 class CompressionModelBlocked extends Error {
   override name = 'CompressionModelBlocked';
+  constructor(
+    message: string,
+    /** The blocked run's branch: the rerun goes only while it is current. */
+    readonly sourceBranch: CompressionOperationBranch,
+    readonly record: CompressionRefusalQuarantineRecord,
+  ) { super(message); }
   /** Settles the in-flight call the blocked run registered, which its waiters joined, once the rerun ends. */
   settleJoined?: (result: CompressionInFlightResult) => void;
 }
@@ -12103,6 +12109,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // finds no L1 hands its chunk back to its tick (the run's family, on
       // the fallback model, is not the one the waiter would find quarantined).
       try {
+        // A branch switch or reinitialization since the block discards the
+        // chunk's work, as it does the blocked run's: no rerun. The check
+        // reads the store, and can throw: inside this try, so a waiter is
+        // settled with that failure too.
+        if (!this.isCompressionBranchCurrent(error.sourceBranch)) {
+          this.logCompressionBranchDiscard(error.sourceBranch, 'before_fallback_rerun', error.record);
+          error.settleJoined?.({ discarded: true });
+          return;
+        }
         await this.compressChunkOnce(chunk, ctx, ...callbacks);
       } catch (rerunError) {
         const failed = { error: rerunError, membrane: ctx.membrane };
@@ -13521,7 +13536,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           `[autobiographical] L1 compression of chunk ${chunk.index} blocked by provider policy (cyber_policy) for ${blockedModel}: ` +
             (rerun ? `the chunk goes to compressionFallbackModel ${next}` : 'that model is not sent it again while a family of the chunk records the block (best-effort)'),
         );
-        if (rerun) throw new CompressionModelBlocked(`chunk ${chunk.index} blocked for ${blockedModel}`);
+        if (rerun) throw new CompressionModelBlocked(`chunk ${chunk.index} blocked for ${blockedModel}`, sourceBranch, quarantineRecord);
       };
       /**
        * An answer ends its rung's runs of failures, on both request shapes,
