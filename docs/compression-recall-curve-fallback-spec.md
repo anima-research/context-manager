@@ -41,7 +41,7 @@ This demonstrates a prefix/KV-shape boundary, not a content-presence boundary. E
 ## Non-negotiable invariants
 
 1. **Canonical first.** Always issue the current canonical compression request unchanged. Fallback activates only after the canonical stage ends without a summary: a refusal or an incomplete answer takes the bounded curve, and a rejection attributable to the request, or a rung decided by its failures (see 10), goes to source-only-final once when that rung is configured, and otherwise exhausts the family. A provider's policy block is the exception (see Provider policy block): once the compression model's block of the chunk is recorded, the canonical request goes to `compressionFallbackModel` with only its model changed, or is not sent at all. A block recorded for the fallback model alone leaves the canonical request going to the compression model.
-2. **Same as-of model.** Do not use a neutral observer or alternate model/provider. The one exception is opt-in: with `compressionFallbackModel` set (it is unset by default), a ladder whose every answer was a refusal sends the canonical request once more with only its model changed, after source-only-final and its hoist and before split-stitch. The memory that model writes is stored as text alone, without its reasoning blocks, and the entry's `provenance.model` names it. A merge gets the same once every one of its attempts was refused: its first attempt's request, with only the model changed, after the last attempt and before quarantine. A failed call that says the fallback model is held for longer than the lane's backoff ceiling, or with no end, decides the rung at once, as `provider_error:persistent-<class>` and with no pause of the lane, so a hold on that model never stops other compression; a shorter wait pauses the lane and the rung is asked again. A provider's policy block is the other exception: it moves the work to that model on its whole ladder (see Provider policy block).
+2. **Same as-of model.** Do not use a neutral observer or alternate model/provider. The one exception is opt-in: with `compressionFallbackModel` set (it is unset by default), a ladder whose every answer was a refusal sends the canonical request once more with only its model changed, after source-only-final and its hoist and before split-stitch, unless a family of the chunk recorded that model blocked (see Provider policy block): then that rung is not sent, and the family exhausts as after its block. The memory that model writes is stored as text alone, without its reasoning blocks, and the entry's `provenance.model` names it. A merge gets the same once every one of its attempts was refused: its first attempt's request, with only the model changed, after the last attempt and before quarantine. A failed call that says the fallback model is held for longer than the lane's backoff ceiling, or with no end, decides the rung at once, as `provider_error:persistent-<class>` and with no pause of the lane, so a hold on that model never stops other compression; a shorter wait pauses the lane and the rung is asked again. A provider's policy block is the other exception: it moves the work to that model on its whole ladder (see Provider policy block).
 3. **No semantic omission.** Preserve head, raw middle, target chunk, tool cycles, instruction, and all leaf-history coverage selected by the canonical recall frontier.
 4. **No private-state sanitization.** Do not remove, redact, deduplicate, or placeholder `think`, `skip_reply`, thinking, tool, or other state as part of this feature.
 5. **Authored nodes only.** Alternate curves may use only summaries already authored and persisted by this instance. No mechanical or external summary may be introduced.
@@ -184,6 +184,47 @@ a hoist, the fallback-model rung or a split piece):
 The record outlives the family's quarantine. It goes when the chunk mints,
 when that family's quarantine is cleared (by an operator, or the paid-off
 sweep), or when the progress sweep finds it 30 days old or its span paid off.
+The chunk's model is chosen from the blocks of all its families, and each
+family that runs while a block is recorded copies it into its own record, so
+a block lasts while any family of the chunk records it: clearing one family's
+quarantine leaves a block another family recorded or copied. A family that
+ended without a quarantine keeps its record, with nothing to clear: the one
+that met the compression model's block and ran the chunk again on the
+fallback, or one a transient failure stopped. So even clearing every
+quarantine record can leave the block.
+
+What a block can cost. After a block the fallback runs the same full ladder
+the compression model would, on the content the provider just blocked: the
+canonical request and its tool-call retries (`canonical-no-tools`,
+`canonical-toolless`), recall variants, tool-prose hoists, a carrier-stripped
+resend of each request the transport rejects for its reasoning blocks,
+source-only-final, split pieces, and the plain-prose resend
+(`canonical-plain-prose`) of an answer that strips to empty. So the number of
+fallback sends for one blocked chunk is that of a full ladder, not one or two,
+and it can reach dozens. As an example of a bad configuration: with three
+admitted recall variants, both tool-prose hoists, split with placeholders at
+the default cap of 40 pieces and every answer a refusal, a review counted 48
+sends (the blocked one included). That is an example, not a ceiling: other
+outcomes send more. A block from the fallback ends its sends, and the work is
+quarantined (best-effort, as every block record: see Known limits below). A
+run that a transient failure interrupts runs again later: its decided rungs
+are reused, but an interrupted split rung starts over, as on any ladder.
+Without this handling the same `invalid_request` was an ordinary provider
+error, and its ladder ended after the canonical and source-only-final
+requests. For a merge, `mergeAttemptLimit` counts its rejected attempts on the
+fallback, not its sends. Each run of the merge sends its request and, if the
+transport rejects the reasoning it carries, that request once more without it.
+A transient provider failure (a 529, a timeout) pauses the lane, and the same
+request is sent again on a later tick; it counts a rejected attempt only if it
+persists on that merge while other compression lands on its route, so these
+resends are not bounded by `mergeAttemptLimit`. But a fallback failure that
+holds the model past the lane's longest backoff (a `retry-after` over ten
+minutes) pauses nothing and is not resent: it counts one rejected attempt and
+quarantines the merge at once. Nothing counts these sends or caps them across
+chunks. `compressionFallbackModel` should therefore name a model on another
+provider or account: on the same account a policy-sensitive chunk is submitted
+many times more, and the provider's revocation risk, which can cover the whole
+organization, falls on that account.
 
 A merge's block moves its queue entry to `compressionFallbackModel`
 (`fallbackModel: true`, `blockedModel`), with a fresh `mergeAttemptLimit` of
@@ -198,6 +239,20 @@ entry's attempts and quarantines the group.
 
 A transition summary (`generateTransitionSummary`) is outside this: its
 block reaches the caller unchanged, with no fallback and no record.
+
+Known limits. Merges are not coalesced across instances. Two instances on one
+store can both send the head merge to the compression model. If the first
+one's block moves the entry to the fallback, the second one's late block of
+the same model quarantines the group (`cyber`), and its warning names the
+fallback as the model that blocked. In the R2 probe the late block came
+before the fallback was asked, so the fallback never saw the request; that
+is one schedule, not a guarantee, and the fallback can be asked, and refuse,
+before the late block lands.
+Nothing more is sent to the blocked model; the cost is a quarantine to clear,
+and clearing it forgets the block. An L1 block is noted against the model
+read through its error object, so a host that rejects two concurrent calls
+with one error object can have a block recorded against the other call's
+model, and the model that blocked can be sent the chunk again.
 
 Work an operator runs (`exportMemoryRequest`, `importExternalMemory`) sends
 nothing to a provider, so it reads no block and builds its request as it

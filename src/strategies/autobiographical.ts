@@ -6224,7 +6224,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.diag.error(
       `[compression-quarantine] ⚠️ ${status.spans.length} span(s) in compression quarantine ` +
         `(${status.count} record(s)) — unresolved raw spans may exhaust the context budget; stale holds may remain after coverage. ` +
-        `Operator action required (inspect refusing content; branch, pin, or clear). ` +
+        `Operator action required (inspect refusing content; branch, pin, or clear; clearing a record a policy block ended forgets that family's block). ` +
         `spans: ${spans.join('; ')}. keys=${status.keys.map(k => k.slice(0, 12)).join(',')}`,
     );
     try {
@@ -13519,7 +13519,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const rerun = next !== model && !blockedModels.has(next);
         this.diag.warn(
           `[autobiographical] L1 compression of chunk ${chunk.index} blocked by provider policy (cyber_policy) for ${blockedModel}: ` +
-            (rerun ? `the chunk goes to compressionFallbackModel ${next}` : 'that model is not sent it again'),
+            (rerun ? `the chunk goes to compressionFallbackModel ${next}` : 'that model is not sent it again while a family of the chunk records the block (best-effort)'),
         );
         if (rerun) throw new CompressionModelBlocked(`chunk ${chunk.index} blocked for ${blockedModel}`);
       };
@@ -14266,7 +14266,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (!knownOutcomes.has(`${curveLabel}\u0000${requestHash}`)) {
             this.diag.warn(
               `[autobiographical] L1 compression of chunk ${chunk.index} refused on every rung by ${model}: ` +
-                `sending the canonical request to compressionFallbackModel ${fallbackModel}`,
+                `the canonical request goes to compressionFallbackModel ${fallbackModel}, unless a family of the chunk records that model blocked`,
             );
           }
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
