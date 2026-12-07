@@ -224,7 +224,7 @@ test('without thinkingLambda, or with it at 0, thinking costs nothing and the re
 test('a thinkingLambda or half-life that is not a number the option takes is refused at the compile', async () => {
   const cases: Array<[Record<string, unknown>, RegExp]> = [
     [{ thinkingLambda: -1 }, /kvUnified\.thinkingLambda must be a finite number of 0 or more, got -1/],
-    [{ thinkingLambda: Number.NaN }, /kvUnified\.thinkingLambda must be a finite number of 0 or more/],
+    [{ thinkingLambda: Number.NaN }, /kvUnified\.thinkingLambda must be a finite number of 0 or more, got NaN/],
     [{ thinkingLambda: '1' }, /kvUnified\.thinkingLambda must be a finite number of 0 or more, got "1"/],
     [{ thinkingLambda: 1, thinkingHalfLifeTokens: 0 }, /kvUnified\.thinkingHalfLifeTokens must be a finite number above 0, got 0/],
     [{ thinkingLambda: 1, thinkingHalfLifeTokens: 'far' }, /kvUnified\.thinkingHalfLifeTokens must be a finite number above 0, got "far"/],
@@ -239,29 +239,34 @@ test('a thinkingLambda or half-life that is not a number the option takes is ref
   }
 });
 
-test('a pressureMergeMaxCandidates that is not an integer of 0 or more is refused at the compile, where before it turned pressure merges off or was floored', async () => {
+test('a pressureMergeMaxCandidates that is not an integer of 0 or more is refused at construction and at the compile, with the value as written', async () => {
   const cases: Array<[Record<string, unknown>, RegExp]> = [
     [{ pressureMergeMaxCandidates: -1 }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got -1/],
-    [{ pressureMergeMaxCandidates: Number.NaN }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got null/],
-    [{ pressureMergeMaxCandidates: Number.POSITIVE_INFINITY }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got null/],
+    [{ pressureMergeMaxCandidates: Number.NaN }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got NaN/],
+    [{ pressureMergeMaxCandidates: Number.POSITIVE_INFINITY }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got Infinity/],
     [{ pressureMergeMaxCandidates: 2.5 }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got 2\.5/],
     [{ pressureMergeMaxCandidates: '16' }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got "16"/],
+    [{ pressureMergeMaxCandidates: null }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got null/],
   ];
   for (const [kvUnified, message] of cases) {
-    if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true });
-    const manager = await ContextManager.open({ path: STORE, strategy: new Probe(kvUnified, 100_000) });
-    manager.addMessage('User', [text('U1')]);
-    manager.addMessage('Claude', [thought(1), text('A1')]);
-    await assert.rejects(manager.compile(BIG, [], bind({ dropBlock: true })), message, JSON.stringify(kvUnified));
-    manager.close();
+    assert.throws(() => new Probe(kvUnified, 100_000), message, JSON.stringify(kvUnified));
   }
+  // The compile reads the cap again, for a config an override swapped in after construction.
+  if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true });
+  const strategy = new Probe({ pressureMergeMaxCandidates: 16 }, 100_000);
+  (strategy as unknown as { config: { kvUnified: Record<string, unknown> } }).config.kvUnified.pressureMergeMaxCandidates = -1;
+  const manager = await ContextManager.open({ path: STORE, strategy });
+  manager.addMessage('User', [text('U1')]);
+  manager.addMessage('Claude', [thought(1), text('A1')]);
+  await assert.rejects(manager.compile(BIG, [], bind({ dropBlock: true })), /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got -1/);
+  manager.close();
   for (const cap of [0, 16]) {
     if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true });
-    const manager = await ContextManager.open({ path: STORE, strategy: new Probe({ pressureMergeMaxCandidates: cap }, 100_000) });
-    manager.addMessage('User', [text('U1')]);
-    manager.addMessage('Claude', [thought(1), text('A1')]);
-    await manager.compile(BIG, [], bind({ dropBlock: true }));
-    manager.close();
+    const ok = await ContextManager.open({ path: STORE, strategy: new Probe({ pressureMergeMaxCandidates: cap }, 100_000) });
+    ok.addMessage('User', [text('U1')]);
+    ok.addMessage('Claude', [thought(1), text('A1')]);
+    await ok.compile(BIG, [], bind({ dropBlock: true }));
+    ok.close();
   }
 });
 

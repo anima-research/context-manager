@@ -1123,7 +1123,7 @@ parent independently at its conservative cost and ranks positive reductions
 in the whole-cut minimum. This ignores `latentDemandMode`. The live adapter
 caps these extra evaluations per picker run with
 `kvUnified.pressureMergeMaxCandidates` (default 16; 0 disables pressure
-demand). This does not bound group discovery/sorting, forest construction,
+demand; an integer of 0 or more, any other value refused by name). This does not bound group discovery/sorting, forest construction,
 work per cut, or the number of picker runs in a compile. A request is not a
 guarantee of eventual fit.
 

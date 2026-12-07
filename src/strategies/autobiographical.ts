@@ -2434,6 +2434,11 @@ export interface StrandedSummary {
  * L1 (raw→summary) → L2 (merge N L1s) → L3 (merge N L2s)
  * with anti-redundancy filtering and budget carryover.
  */
+/** A refused setting's value as the operator wrote it: a number by its own spelling (NaN, Infinity), anything else as JSON. */
+function shownValue(value: unknown): string {
+  return typeof value === 'number' || typeof value === 'bigint' ? String(value) : JSON.stringify(value) ?? String(value);
+}
+
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';
   /** History renders raw, through summaries, or (uncovered) not at all. */
@@ -2860,6 +2865,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.config.compressionInstructions = structuredClone(this.config.compressionInstructions);
     }
     validateCompressionInstructions(this.config.compressionInstructions);
+    // kv-unified's cap is refused here as well as at the compile, so a start says so; the compile's call stays for previewContext's overrides.
+    if (this.config.foldingStrategy === 'kv-unified') this.pressureMergeCap();
     if (this.config.witnessedInstruction && this.config.compressionInstructions?.templates?.witnessedChunk !== undefined) {
       throw new TypeError('Conflicting witnessed instruction configuration');
     }
@@ -20090,6 +20097,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * 0). A value that isn't a number the option can take is refused here, at
    * the compile that would have read it, rather than read as off.
    */
+  private thinkingPrice(): { lambda: number; halfLife: number } | null {
+    if (this.config.foldingStrategy !== 'kv-unified') return null;
+    const kv = this.config.kvUnified as { thinkingLambda?: unknown; thinkingHalfLifeTokens?: unknown } | undefined;
+    const lambda = kv?.thinkingLambda;
+    const halfLife = kv?.thinkingHalfLifeTokens;
+    if (lambda !== undefined && (typeof lambda !== 'number' || !Number.isFinite(lambda) || lambda < 0)) {
+      throw new Error(`kvUnified.thinkingLambda must be a finite number of 0 or more, got ${shownValue(lambda)}`);
+    }
+    if (lambda === undefined || lambda === 0) return null;
+    // The half-life is read only where thinking is priced, and checked there.
+    if (halfLife !== undefined && (typeof halfLife !== 'number' || !Number.isFinite(halfLife) || halfLife <= 0)) {
+      throw new Error(`kvUnified.thinkingHalfLifeTokens must be a finite number above 0, got ${shownValue(halfLife)}`);
+    }
+    return { lambda, halfLife: halfLife ?? 50_000 };
+  }
+
   /** `kvUnified.pressureMergeMaxCandidates` as the picker takes it: an integer
    *  of 0 or more (0 turns pressure merges off), or undefined for the picker's
    *  default. Any other value is refused here by name, as thinkingLambda is,
@@ -20100,25 +20123,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const cap = kv?.pressureMergeMaxCandidates;
     if (cap === undefined) return undefined;
     if (typeof cap !== 'number' || !Number.isInteger(cap) || cap < 0) {
-      throw new Error(`kvUnified.pressureMergeMaxCandidates must be an integer of 0 or more, got ${JSON.stringify(cap) ?? String(cap)}`);
+      throw new Error(`kvUnified.pressureMergeMaxCandidates must be an integer of 0 or more, got ${shownValue(cap)}`);
     }
     return cap;
-  }
-
-  private thinkingPrice(): { lambda: number; halfLife: number } | null {
-    if (this.config.foldingStrategy !== 'kv-unified') return null;
-    const kv = this.config.kvUnified as { thinkingLambda?: unknown; thinkingHalfLifeTokens?: unknown } | undefined;
-    const lambda = kv?.thinkingLambda;
-    const halfLife = kv?.thinkingHalfLifeTokens;
-    if (lambda !== undefined && (typeof lambda !== 'number' || !Number.isFinite(lambda) || lambda < 0)) {
-      throw new Error(`kvUnified.thinkingLambda must be a finite number of 0 or more, got ${JSON.stringify(lambda) ?? String(lambda)}`);
-    }
-    if (lambda === undefined || lambda === 0) return null;
-    // The half-life is read only where thinking is priced, and checked there.
-    if (halfLife !== undefined && (typeof halfLife !== 'number' || !Number.isFinite(halfLife) || halfLife <= 0)) {
-      throw new Error(`kvUnified.thinkingHalfLifeTokens must be a finite number above 0, got ${JSON.stringify(halfLife) ?? String(halfLife)}`);
-    }
-    return { lambda, halfLife: halfLife ?? 50_000 };
   }
 
   /** The manager reads the branch's binding record for a select only where
