@@ -21,7 +21,8 @@ export interface CompressionQuarantineRecordView {
   recordedModel: string | null;
   /** No historical category/provider/credential is inferred from a model or aggregate. */
   recordedProvider: null;
-  recordedCategory: null;
+  /** The refusal category the record was written with: `cyber` for a provider's policy block; null when none was recorded. */
+  recordedCategory: string | null;
   sourceIds: string[] | null;
   sourceIdsComplete: boolean;
   membership: 'recorded' | 'loaded-chunk' | 'unknown';

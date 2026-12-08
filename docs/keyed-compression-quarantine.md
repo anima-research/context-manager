@@ -148,13 +148,32 @@ as a repair fallback: it can waive holds while leaving inspection unreadable.
 
 `configuredModel` is this strategy's current configured compression model;
 `recordedModel` belongs to the historical record. Neither establishes an
-actually used upstream model. `recordedProvider`, `recordedCategory`,
+actually used upstream model. `recordedProvider`,
 `configuredProvider` and `configuredCredentialAlias` are explicitly `null`:
-this strategy has no authoritative stored correspondence for them. In
-particular, provider refusal categories are not retained in these native
-quarantine outcomes. A host with a separate compression route must supply
-its own nonsecret configuration and actual-request observations later, without
-pretending configuration is actual use or correlating an unrelated call.
+this strategy has no authoritative stored correspondence for them.
+`recordedCategory` is `cyber` on a record that a provider's policy block
+ended (membrane's error with `providerErrorCode` `cyber_policy`, typed
+`safety`, `invalid_request` or `unknown`), and `null` otherwise: no other
+provider refusal category is retained in these native quarantine outcomes.
+Surface `cyber` as the reason the family ended. Clearing such a record ends
+that family's record of the block, and no more. The chunk's model is chosen
+from the blocks of all its families, quarantined or not, and each family that
+runs while a block is recorded copies it into its own record. So the chunk
+goes to the blocked model again only once no family of it records the block.
+Clearing one family's record leaves the block while another family records
+it. Clearing every quarantine record of the chunk, or all records, need not
+end it either: a family that ended without a quarantine keeps its record, and
+has nothing to clear. That is the family that met the compression model's
+block and handed the chunk to `compressionFallbackModel`, or one that copied a
+block and then stopped on a transient failure. Its record lasts until the
+chunk mints or the progress sweep drops it (30 days after its last write, or
+once its span is paid off). For example, where the compression model and the
+fallback both block, only the fallback's family is quarantined; after
+clearing all, inspection shows no record, but the next run goes to the
+fallback, not the compression model. A host with a separate compression route
+must supply its own nonsecret configuration and actual-request observations
+later, without pretending configuration is actual use or correlating an
+unrelated call.
 
 ## Compare-and-release decision table (host contract)
 

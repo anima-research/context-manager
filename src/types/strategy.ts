@@ -2726,6 +2726,64 @@ export interface AutobiographicalConfig {
    * bounded attempt without a manual clear; a quarantined merge still needs
    * `clearMergeQuarantine`. Unset by default: the memories are then written
    * by the compression model alone.
+   *
+   * A provider's policy block (membrane's error with `providerErrorCode`
+   * `cyber_policy`, typed `safety`, `invalid_request` or `unknown`; on any
+   * other type the code is handled as that type is without it: an ordinary
+   * rejection for `context_length` or `unsupported`, a transient failure for
+   * `server` and the other retryable types) is handled apart from a refusal,
+   * on whichever rung of an L1 or merge it comes (a transition summary's block
+   * reaches its caller unchanged): the blocked model is not sent that chunk or
+   * merge again while the block is kept (best-effort; it is kept with the
+   * chunk's ladder progress, read across every family of the chunk, until no
+   * family records it: a family's record ends when the chunk mints, the
+   * progress sweep drops it or that family's quarantine is cleared, and the
+   * family that handed the chunk to this model has no quarantine to clear; or
+   * on the merge's queue entry, until the entry leaves the queue), and the
+   * work goes to this model at once, on its whole ladder (an L1's rungs, a
+   * merge's `mergeAttemptLimit` attempts), not only once after every refusal.
+   * Models are compared as configured strings, and a merge's block is
+   * recorded against its rung's configured model, so a
+   * `prepareCompressionRequest` override that rewrites the model can send the
+   * merge to the model that blocked it.
+   * An L1 with a block recorded for the compression model goes to this model
+   * first: the compression model is not sent its canonical request. A block
+   * recorded for this model alone (met on its ordinary fallback-model rung)
+   * leaves the compression model first. Unset, set to the compression model,
+   * or blocked too, the work is quarantined with refusal category `cyber`. A
+   * fallback doesn't lift a block that covers the whole account.
+   *
+   * What a block can cost: the fallback runs the same full ladder the
+   * compression model would, on the content the provider just blocked: for an
+   * L1, the canonical request and its tool-call retries, recall variants,
+   * tool-prose hoists, a carrier-stripped resend of each request the transport
+   * rejects for its reasoning blocks, source-only-final, split pieces and the
+   * plain-prose resend of an answer that strips to empty. So the fallback's
+   * sends for one blocked chunk are those of a full ladder, not one or two,
+   * and can reach dozens. As an example of a bad configuration, three
+   * admitted recall variants, both tool-prose hoists, split with placeholders
+   * at the default cap of 40 split calls and every answer a refusal came to 48
+   * sends (the blocked one included); other outcomes send more. A block from
+   * the fallback ends its sends (best-effort, like every block record; see
+   * Known limits in docs/compression-recall-curve-fallback-spec.md) and the
+   * work is quarantined. Before this handling the same `invalid_request` was
+   * an ordinary provider error, and its ladder ended after the canonical and
+   * source-only-final requests. For a merge, `mergeAttemptLimit` counts its
+   * rejected attempts on the fallback, not its sends. Each run of the
+   * merge sends its request and, if the transport rejects the reasoning it
+   * carries, that request once more without it. A transient provider failure
+   * (a 529, a timeout) pauses the lane, and the same request is sent again on
+   * a later tick; it counts a rejected attempt only if it persists on that
+   * merge while other compression lands on its route, so these resends are
+   * not bounded by `mergeAttemptLimit`. But a fallback failure that holds the
+   * model past the lane's longest backoff (a `retry-after` over ten minutes)
+   * pauses nothing and is not resent: it counts one rejected attempt and
+   * quarantines the merge at once. Nothing counts or caps these sends across
+   * chunks. The fallback goes through the same membrane as the compression
+   * model, so it is on another account only if the host's adapter routes that
+   * model to other credentials, and the first-party hosts don't: there a
+   * policy-sensitive chunk can be resent many times on the account that was
+   * blocked, and the provider's revocation risk falls on that account.
    */
   compressionFallbackModel?: string;
   /**
@@ -2751,7 +2809,9 @@ export interface AutobiographicalConfig {
   /**
    * Total model context budget used to admit refusal-curve compression
    * requests, including the request input and the configured output reserve.
-   * The canonical request remains unchanged and is always attempted first;
+   * The canonical request remains unchanged and is always attempted first
+   * (unless a provider's policy block of the compression model is recorded
+   * for the chunk: see `compressionFallbackModel`);
    * the recall-curve variants and the tool-prose hoists
    * (`compressionToolProseFallback`) are gated. Before authoritative canonical
    * usage exists, admission uses a conservative complete normalized-request

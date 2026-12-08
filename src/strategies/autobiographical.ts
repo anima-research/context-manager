@@ -478,11 +478,44 @@ function mergeFailureKey(merge: { level: number; sourceIds: readonly string[] })
   return `${merge.level}\u0000${merge.sourceIds.join('\u0000')}`;
 }
 
+/**
+ * A provider's policy block of a compression request: membrane's error with
+ * the provider code `cyber_policy`, typed `safety`, `invalid_request` or
+ * `unknown` by the way the provider sent it. It is a refusal of category
+ * `cyber` by the provider, of the model the request named, not a transient
+ * failure: the work goes to compressionFallbackModel, or is quarantined, and
+ * the blocked model is not sent it again (best-effort: blockedModels in the
+ * chunk's family progress, blockedModel on a merge's queue entry).
+ */
+function isCompressionPolicyBlock(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { type, providerErrorCode } = error as { type?: unknown; providerErrorCode?: unknown };
+  return providerErrorCode === 'cyber_policy' && (type === 'safety' || type === 'invalid_request' || type === 'unknown');
+}
+
+/**
+ * An L1 ladder's model was blocked (isCompressionPolicyBlock) where the
+ * fallback model was not: compressChunkHierarchical runs the chunk again,
+ * on compressionFallbackModel. No failure: nothing pauses or counts it.
+ */
+class CompressionModelBlocked extends Error {
+  override name = 'CompressionModelBlocked';
+  constructor(
+    message: string,
+    /** The blocked run's branch: the rerun goes only while it is current. */
+    readonly sourceBranch: CompressionOperationBranch,
+    readonly record: CompressionRefusalQuarantineRecord,
+  ) { super(message); }
+  /** Settles the in-flight call the blocked run registered, which its waiters joined, once the rerun ends. */
+  settleJoined?: (result: CompressionInFlightResult) => void;
+}
+
 function compressionFailureKind(error: unknown): CompressionFailureKind {
   // A host's withdrawal is no outcome of the call, as an abort is none: it is
   // rethrown with nothing recorded, and the work keeps its place.
   if (isCompressionWithdrawn(error)) return 'abort';
   if (error instanceof Error && error.name === 'AbortError') return 'abort';
+  if (isCompressionPolicyBlock(error)) return 'rejection';
   const type = compressionErrorType(error);
   if (type === 'abort') return 'abort';
   if (type === 'context_length' || type === 'invalid_request' || type === 'safety' || type === 'unsupported') {
@@ -1041,6 +1074,8 @@ interface CompressionRefusalQuarantineRecord {
   contextBudgetTokens: number;
   plan: CompressionRefusalPlanRecord[];
   created: number;
+  /** `cyber` where a provider's policy block (isCompressionPolicyBlock) ended the family. */
+  category?: string;
 }
 
 /**
@@ -1073,6 +1108,8 @@ interface CompressionFamilyProgress {
    *  admits that hoist as it did before. Absent on entries written before it
    *  was added. */
   sourceOnlyProviderInputTokens?: number;
+  /** Models a provider blocked this chunk for (isCompressionPolicyBlock): not sent it again. */
+  blockedModels?: string[];
   updated: number;
 }
 
@@ -1235,6 +1272,12 @@ class MergeDispositionRejection extends Error {
   readonly stopReason?: string;
   readonly errorType?: string;
   readonly requestHash: string;
+  /** `cyber` for a provider's policy block (isCompressionPolicyBlock). */
+  refusalCategory?: string;
+  /** Nothing was sent: the model is blocked for the merge (executeMerge). No attempt is counted, and no request hash is kept. */
+  notSent?: boolean;
+  /** The fallback model is held for long (fallbackModelHeldUntil): its attempts end here, as its one-shot rung's do. */
+  fallbackHeld?: boolean;
 
   constructor(
     targetLevel: number,
@@ -1277,6 +1320,8 @@ interface MergeQuarantineRecord {
   lastStopReason?: string;
   lastErrorType?: string;
   lastRequestHash?: string;
+  /** The final rejection's refusal category: `cyber` for a provider's policy block. */
+  lastRefusalCategory?: string;
   quarantinedAt: number;
 }
 
@@ -2555,7 +2600,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // Hierarchical state
   protected summaries: SummaryEntry[] = [];
   protected summaryIdCounter = 0;
-  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean }> = [];
+  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean; blockedModel?: string }> = [];
 
   /**
    * Live merge-quarantine records keyed by sha256(sourceIds). Loaded from
@@ -3008,7 +3053,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           chunkSourceHash: record.chunkSourceHash,
           familyKey: metadataDigest(record.familyKey), canonicalRequestHash: metadataDigest(record.canonicalRequestHash),
           frontierHash: metadataDigest(record.frontierHash), created: metadataNumber(record.created),
-          recordedModel: metadataString(record.model), recordedProvider: null, recordedCategory: null,
+          recordedModel: metadataString(record.model), recordedProvider: null, recordedCategory: metadataString(record.category),
           sourceIds: ids?.slice(0, 100) ?? null, sourceIdsComplete: ids !== null && ids.length <= 100,
           membership: recordedIds ? 'recorded' : chunk ? 'loaded-chunk' : 'unknown',
           loadedChunkMatch: chunk !== undefined,
@@ -6185,7 +6230,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.diag.error(
       `[compression-quarantine] ⚠️ ${status.spans.length} span(s) in compression quarantine ` +
         `(${status.count} record(s)) — unresolved raw spans may exhaust the context budget; stale holds may remain after coverage. ` +
-        `Operator action required (inspect refusing content; branch, pin, or clear). ` +
+        `Operator action required (inspect refusing content; branch, pin, or clear; clearing a record a policy block ended forgets that family's block). ` +
         `spans: ${spans.join('; ')}. keys=${status.keys.map(k => k.slice(0, 12)).join(',')}`,
     );
     try {
@@ -6806,10 +6851,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     canonicalProviderInputTokens: number | undefined,
     sourceOnlyProviderInputTokens: number | undefined,
     sourceIds: readonly string[],
+    blockedModels: readonly string[] = [],
   ): void {
     if (!this.store || !this.isCompressionBranchCurrent(source)) return;
     const progress = this.readCompressionFamilyProgress();
     const existing = progress.get(record.familyKey);
+    const blocked = [...new Set([...(Array.isArray(existing?.blockedModels) ? existing.blockedModels : []), ...blockedModels])];
     const answerKey = (outcome: CompressionRefusalOutcomeRecord): string => `${outcome.curveLabel}\u0000${outcome.requestHash}`;
     const merged = new Map<string, CompressionRefusalOutcomeRecord>();
     for (const outcome of existing?.outcomes ?? []) merged.set(answerKey(outcome), outcome);
@@ -6823,6 +6870,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       outcomes: [...merged.values()],
       ...(tokens !== undefined ? { canonicalProviderInputTokens: tokens } : {}),
       ...(sourceOnlyTokens !== undefined ? { sourceOnlyProviderInputTokens: sourceOnlyTokens } : {}),
+      ...(blocked.length > 0 ? { blockedModels: blocked } : {}),
       updated: Date.now(),
     });
     this.writeCompressionFamilyProgress(progress, source);
@@ -6840,10 +6888,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * clear, an age or paid-off sweep): read afresh, remove only the matching
    * families, keep every other writer's.
    */
+  /**
+   * With `keepBlocked`, a matching entry that records models a provider
+   * blocked the chunk for (blockedModels) keeps that record alone: a
+   * family's quarantine doesn't end the block, so another family of the
+   * chunk (a changed config or recall) is not sent to the blocked model.
+   * A clear of the family's quarantine (an operator's, or the paid-off
+   * sweep's), a mint or the progress sweep drops it.
+   */
   private forgetCompressionFamilyProgress(
     matches: (entry: CompressionFamilyProgress) => boolean,
     requireBinding: (() => void) | undefined,
     source: CompressionOperationBranch,
+    keepBlocked = false,
   ): void {
     if (!this.store || !this.isCompressionBranchCurrent(source)) return;
     requireBinding?.();
@@ -6854,7 +6911,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let changed = false;
     for (const [key, entry] of progress) {
       if (!matches(entry)) continue;
-      progress.delete(key);
+      if (keepBlocked && Array.isArray(entry.blockedModels) && entry.blockedModels.length > 0) {
+        progress.set(key, {
+          familyKey: entry.familyKey, chunkSourceHash: entry.chunkSourceHash,
+          ...(entry.sourceIds ? { sourceIds: entry.sourceIds } : {}),
+          outcomes: [], blockedModels: entry.blockedModels, updated: Date.now(),
+        });
+      } else {
+        progress.delete(key);
+      }
       changed = true;
     }
     if (changed) this.writeCompressionFamilyProgress(progress, source);
@@ -8576,7 +8641,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * never silent loss.
    */
   protected recordMergeRejection(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean },
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean; blockedModel?: string },
     rejection: MergeDispositionRejection,
   ): void {
     this.requireBranchMutation('recordMergeRejection');
@@ -8588,7 +8653,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!this.mergeQueue.includes(merge)) return; // a sibling already removed it
     const at = queue.findIndex((item) => mergeFailureKey(item) === mergeFailureKey(merge));
     const updated = { ...merge };
-    updated.attempts = (updated.attempts ?? 0) + 1;
+    // A block met before any send (rejection.notSent) is no attempt.
+    updated.attempts = (updated.attempts ?? 0) + (rejection.notSent ? 0 : 1);
     if (rejection.stopReason !== undefined) updated.lastStopReason = rejection.stopReason;
     updated.lastOutcome = rejection.outcome;
     // Sticky across the entry's lifetime: once any attempt was classifier-
@@ -8598,14 +8664,35 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (rejection.stopReason === 'refusal') updated.hadRefusal = true;
     if (rejection.outcome !== 'refusal') updated.hadNonRefusal = true;
     const limit = Math.max(1, this.config.mergeAttemptLimit ?? 5);
+    // A provider's policy block ends the blocked model's attempts at once.
+    const blocked = rejection.refusalCategory === 'cyber';
     // Synced, like the transient path's run write: a crash must not undo the
     // attempt the policy counts, the run's end, or a quarantine.
-    if (updated.attempts >= limit) {
+    // A long hold of the fallback model ends its attempts too, whether the
+    // entry reached it by the refusal rung or a block (which reset attempts).
+    if (updated.attempts >= limit || blocked || rejection.fallbackHeld === true) {
+      const fallback = this.config.compressionFallbackModel;
+      // The compression model was blocked and the fallback model is another:
+      // the entry starts its attempts again on the fallback model, and the
+      // compression model is not sent it again. A block of the fallback model,
+      // or with none to go to, quarantines the group.
+      if (blocked && fallback && !updated.fallbackModel && fallback !== this.config.compressionModel) {
+        updated.fallbackModel = true;
+        updated.blockedModel = this.config.compressionModel;
+        updated.attempts = 0;
+        this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
+        this.store?.sync();
+        this.diag.warn(
+          `[autobiographical] L${updated.level} merge blocked by provider policy (cyber_policy) for ${this.config.compressionModel}: ` +
+            `its attempts go to compressionFallbackModel ${fallback}`,
+        );
+        return;
+      }
       // Fallback-model rung (compressionFallbackModel): every attempt the
       // compression model made was refused, so the entry gets one more, which
       // executeMerge sends as the first attempt's request with only the model
       // changed. Whatever rejects that one quarantines the group.
-      if (this.config.compressionFallbackModel && !updated.fallbackModel && !updated.hadNonRefusal) {
+      if (!blocked && fallback && !updated.fallbackModel && !updated.hadNonRefusal) {
         updated.fallbackModel = true;
         this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
         this.store?.sync();
@@ -8613,6 +8700,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       this.writeMergeQueue(queue.filter((_, i) => i !== at));
       if (this.landsAsPlanned()) this.mergePicksDeferred = true;
+      // The blocked model, as executeMerge chose it for the entry.
+      if (blocked) this.diag.warn(`[autobiographical] L${updated.level} merge blocked by provider policy (cyber_policy) for ${updated.fallbackModel ? fallback ?? this.config.compressionModel : this.config.compressionModel}`);
       this.quarantineMerge(updated, rejection, limit);
       this.store?.sync();
       return;
@@ -8640,7 +8729,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       lastOutcome: rejection.outcome,
       ...(rejection.stopReason !== undefined ? { lastStopReason: rejection.stopReason } : {}),
       ...(rejection.errorType !== undefined ? { lastErrorType: rejection.errorType } : {}),
-      lastRequestHash: rejection.requestHash,
+      ...(rejection.refusalCategory !== undefined ? { lastRefusalCategory: rejection.refusalCategory } : {}),
+      ...(rejection.notSent ? {} : { lastRequestHash: rejection.requestHash }),
       quarantinedAt: Date.now(),
     };
     this.refreshMergeQuarantine();
@@ -8651,8 +8741,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.diag.error(
       `[merge-quarantine] ⚠️ L${merge.level} merge over ${merge.sourceIds.length} sources ` +
         `quarantined after ${record.attempts} rejected attempt(s) ` +
-        `(last: ${record.lastOutcome}${record.lastStopReason ? `, stop=${record.lastStopReason}` : ''}). ` +
+        `(last: ${record.lastOutcome}${record.lastStopReason ? `, stop=${record.lastStopReason}` : ''}` +
+        `${record.lastRefusalCategory ? `, category=${record.lastRefusalCategory}` : ''}). ` +
         `Sources stay unmerged; operator action required (inspect, then clearMergeQuarantine). ` +
+        // A block is kept on the queue entry alone, which the quarantine ended.
+        (record.lastRefusalCategory === 'cyber'
+          ? `A provider's policy block ended it: clearing forgets the block, and the group is sent to the configured models again. `
+          : '') +
         `key=${record.key.slice(0, 12)}`,
     );
     logCompressionCall({
@@ -10169,6 +10264,24 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // errorType, not on the membrane's retryable flag: everything else
         // (429, network, timeout, credentials, quota) pauses the lane.
         const membraneType = (error as { type?: unknown; retryable?: unknown }) ?? {};
+        // A provider's policy block of the model the merge was sent to: a
+        // refusal of category cyber, which moves the entry to the fallback
+        // model or quarantines it (recordMergeRejection).
+        if (isCompressionPolicyBlock(error)) {
+          if (!this.isCompressionBranchCurrent(sourceBranch)) return;
+          this.mergeFailureOrder.delete(mergeFailureKey(merge));
+          const rejection = new MergeDispositionRejection(
+            merge.level,
+            'refusal',
+            sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: 'cyber_policy', model: mergeModel ?? null }),
+            undefined,
+            'cyber_policy',
+          );
+          rejection.refusalCategory = 'cyber';
+          if ((error as { notSent?: unknown }).notSent === true) rejection.notSent = true;
+          this.recordMergeRejection(merge, rejection);
+          return;
+        }
         const failureKind = compressionFailureKind(error);
         // Only a request-attributable rejection is evidence about this merge
         // request. A non-retryable failure that is not (spent quota,
@@ -10219,16 +10332,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 `the L${merge.level} merge of ${merge.sourceIds.length} summaries, which goes on as after its refusal (no pause)`,
             );
             this.mergeFailureOrder.delete(mergeFailureKey(merge));
-            this.recordMergeRejection(
-              merge,
-              new MergeDispositionRejection(
-                merge.level,
-                'provider_error',
-                sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: `persistent-${failureClass}` }),
-                undefined,
-                `persistent-${failureClass}`,
-              ),
+            const rejection = new MergeDispositionRejection(
+              merge.level,
+              'provider_error',
+              sha256Json({ level: merge.level, sourceIds: merge.sourceIds, transport: `persistent-${failureClass}` }),
+              undefined,
+              `persistent-${failureClass}`,
             );
+            rejection.fallbackHeld = true;
+            this.recordMergeRejection(merge, rejection);
             return;
           }
           if (!isAdmissionDeferral(error) && this.isCompressionBranchCurrent(sourceBranch)) {
@@ -11984,6 +12096,69 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // declared: no call was made.
     onToolsDeferred?: () => void,
   ): Promise<void> {
+    const callbacks = [onQuarantineSkip, onRequestStopped, onJoinedWorkDiscarded, onToolsDeferred] as const;
+    try {
+      await this.compressChunkOnce(chunk, ctx, ...callbacks);
+    } catch (error) {
+      if (!(error instanceof CompressionModelBlocked)) throw error;
+      // A provider blocked the chunk for the compression model, and the
+      // block is recorded: this run takes the chunk to compressionFallbackModel,
+      // on the whole ladder. A block there is no reason to run again. A
+      // waiter that joined the blocked call is settled by this run: with its
+      // failure, or, where it returns, as work discarded, so a waiter that
+      // finds no L1 hands its chunk back to its tick (the run's family, on
+      // the fallback model, is not the one the waiter would find quarantined).
+      try {
+        // A branch switch or reinitialization since the block discards the
+        // chunk's work, as it does the blocked run's: no rerun. The check
+        // reads the store, and can throw: inside this try, so a waiter is
+        // settled with that failure too.
+        if (!this.isCompressionBranchCurrent(error.sourceBranch)) {
+          this.logCompressionBranchDiscard(error.sourceBranch, 'before_fallback_rerun', error.record);
+          error.settleJoined?.({ discarded: true });
+          return;
+        }
+        await this.compressChunkOnce(chunk, ctx, ...callbacks);
+      } catch (rerunError) {
+        const failed = { error: rerunError, membrane: ctx.membrane };
+        error.settleJoined?.(failed);
+        // A second block (its record not kept) runs no third time: its waiters settle too.
+        if (rerunError instanceof CompressionModelBlocked) rerunError.settleJoined?.(failed);
+        throw rerunError;
+      }
+      error.settleJoined?.({ discarded: true });
+    }
+  }
+
+  /**
+   * The model an L1 of a chunk is asked of: the compression model, or
+   * compressionFallbackModel where a provider blocked the chunk for the
+   * compression model (isCompressionPolicyBlock) and not for the fallback.
+   */
+  private chunkCompressionModel(blockedModels: ReadonlySet<string>): string {
+    const own = this.requireCompressionModel();
+    const fallback = this.config.compressionFallbackModel;
+    return blockedModels.has(own) && fallback && fallback !== own && !blockedModels.has(fallback) ? fallback : own;
+  }
+
+  /** The models a provider blocked the chunk for, as its families' progress remembers them. */
+  private blockedChunkModels(chunkSourceHash: string): Set<string> {
+    const blocked = new Set<string>();
+    for (const entry of this.readCompressionFamilyProgress().values()) {
+      if (entry.chunkSourceHash !== chunkSourceHash || !Array.isArray(entry.blockedModels)) continue;
+      for (const model of entry.blockedModels) if (typeof model === 'string') blocked.add(model);
+    }
+    return blocked;
+  }
+
+  private async compressChunkOnce(
+    chunk: Chunk,
+    ctx: StrategyContext,
+    onQuarantineSkip?: () => void,
+    onRequestStopped?: () => void,
+    onJoinedWorkDiscarded?: () => void,
+    onToolsDeferred?: () => void,
+  ): Promise<void> {
     const sourceBranch = this.requireLoadedBranch('compressChunkHierarchical');
     phaseChannel.report('compress-chunk'); // liveness-watchdog phase
     if (!ctx.membrane) {
@@ -12655,6 +12830,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       recallPairsEnd,
     );
 
+    // A model a provider blocked the chunk for is not sent it again, as far
+    // as the progress remembers (best-effort): the chunk goes to
+    // compressionFallbackModel, unless that is blocked too. Work an operator
+    // runs (externalWork) sends nothing to a provider, so it reads no block
+    // and runs as it would with none.
+    const blockedModels = this.externalWork
+      ? new Set<string>()
+      : this.blockedChunkModels(sha256Json(chunk.messages.map((message) => message.id)));
+    const model = this.chunkCompressionModel(blockedModels);
     const authoredRequest: NormalizedRequest = {
       // Served FIRST, ahead of the head — the live activation's own layout
       // (system prompt -> head -> middle). Conditionally spread rather than
@@ -12680,7 +12864,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // must keep its pre-seam shape (canonical hash, quarantine identity).
       ...(mintSeamed ? { cacheTtl: this.config.compressionCacheTtl } : {}),
       config: {
-        model: this.requireCompressionModel(),
+        model,
         maxTokens: outputReserveTokens, // generous, never truncating (above)
       },
       // Declare the agent's live tools. A summarizer request that replays
@@ -12739,7 +12923,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       recallPairsEnd,
     );
     let fallbackPlan = this.compressionRefusalPlan(request, variants);
-    const model = this.requireCompressionModel();
     let quarantineRecord = this.compressionRefusalQuarantineRecord(
       chunk,
       model,
@@ -12984,6 +13167,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let attemptStripped = false;
     let splitMeta: Record<string, unknown> | undefined;
     let inFlightError: unknown;
+    /** The ladder stopped for a policy block, to run again on the fallback model, which settles the in-flight call. */
+    let blockedRerun: CompressionModelBlocked | undefined;
     /**
      * Accepted attempt requests by their `requestHash`, so the one that
      * authored the summary can be persisted as a preimage once the
@@ -13024,6 +13209,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           throw Object.assign(new Error('Compression result crossed a branch boundary'), {
             name: 'CompressionBranchDiscard',
           });
+        }
+        // Not sent: a provider blocked the chunk for this model. The rung is
+        // answered as the block was (ladderStep, the split rung's pieces).
+        const attemptModel = this.compressionRequestModel(attemptRequest);
+        if (attemptModel !== undefined && blockedModels.has(attemptModel)) {
+          const skipped = Object.assign(new Error(`compression model ${attemptModel} is blocked for this chunk (cyber_policy); not sent`), {
+            type: 'safety', providerErrorCode: 'cyber_policy',
+          });
+          noteDispatchedModel(skipped, attemptRequest);
+          throw skipped;
         }
         const started = performance.now();
         let response: unknown;
@@ -13101,7 +13296,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // failure classified as a request-attributable rejection qualifies,
           // which a host's withdrawal never is, whatever it carries: a
           // transient one that merely mentions thinking interrupts the ladder.
+          // A provider's policy block is no carrier rejection, whatever its
+          // message says: the blocked model is not sent the stripped copy.
           if (!known && (
+            isCompressionPolicyBlock(error) ||
             compressionFailureKind(error) !== 'rejection' ||
             !isCarrierTransportRejection(error) ||
             !requestCarriesReasoning(attemptRequest)
@@ -13297,7 +13495,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           this.logCompressionFamilyDropped(chunk, quarantineRecord);
           return;
         }
-        this.forgetCompressionFamilyProgress((entry) => entry.familyKey === quarantineRecord.familyKey, undefined, sourceBranch);
+        this.forgetCompressionFamilyProgress((entry) => entry.familyKey === quarantineRecord.familyKey, undefined, sourceBranch, true);
         if (exhaustion === 'written') logExhausted();
         onRequestStopped?.();
       };
@@ -13306,9 +13504,39 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!familyOpen()) return;
         this.recordCompressionFamilyProgress(
           sourceBranch, quarantineRecord, progressOutcomes, progressCanonicalInputTokens, progressSourceOnlyInputTokens,
-          chunk.messages.map((message) => message.id),
+          chunk.messages.map((message) => message.id), [...blockedModels],
         );
         progressSeen = true;
+      };
+      /** A provider's policy block was met (or a rung skipped for one): the family's quarantine is of category cyber. */
+      let policyBlocked = blockedModels.has(model);
+      /**
+       * A provider's policy block (isCompressionPolicyBlock) of the model the
+       * request named: kept in the family's progress, so no later attempt
+       * sends the chunk to that model (runAttempt). Where it was this
+       * ladder's model and the fallback model is still open to the chunk,
+       * the ladder stops here and the chunk runs again on the fallback
+       * (CompressionModelBlocked); otherwise the rung is answered as a
+       * refusal, and the ladder goes on without that model.
+       */
+      const noteModelBlocked = (error: unknown): void => {
+        policyBlocked = true;
+        const blockedModel = (error !== null && typeof error === 'object' ? dispatchedCompressionModel.get(error) : undefined) ?? model;
+        if (blockedModels.has(blockedModel)) return;
+        blockedModels.add(blockedModel);
+        // Written whatever the family's state: the block outlasts this ladder.
+        this.recordCompressionFamilyProgress(
+          sourceBranch, quarantineRecord, progressOutcomes, progressCanonicalInputTokens, progressSourceOnlyInputTokens,
+          chunk.messages.map((message) => message.id), [...blockedModels],
+        );
+        progressSeen = true;
+        const next = this.chunkCompressionModel(blockedModels);
+        const rerun = next !== model && !blockedModels.has(next);
+        this.diag.warn(
+          `[autobiographical] L1 compression of chunk ${chunk.index} blocked by provider policy (cyber_policy) for ${blockedModel}: ` +
+            (rerun ? `the chunk goes to compressionFallbackModel ${next}` : 'that model is not sent it again while a family of the chunk records the block (best-effort)'),
+        );
+        if (rerun) throw new CompressionModelBlocked(`chunk ${chunk.index} blocked for ${blockedModel}`, sourceBranch, quarantineRecord);
       };
       /**
        * An answer ends its rung's runs of failures, on both request shapes,
@@ -13358,9 +13586,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // nothing is thrown, the lane isn't paused, and the ladder goes on as
         // after the fallback model's refusal. ladderStep, the rung's only
         // caller, has checked that the branch is current.
-        if (curveLabel === 'fallback-model') {
+        // A ladder a policy block moved to the fallback model (model is not
+        // the compression model) is the fallback's on every rung, so each
+        // rung takes the same check.
+        const onFallback = model !== this.requireCompressionModel();
+        if (curveLabel === 'fallback-model' || (onFallback && this.isCompressionBranchCurrent(sourceBranch))) {
           fallbackModelHeld = this.fallbackModelHeldUntil(error);
           if (fallbackModelHeld !== undefined) {
+            if (onFallback) {
+              this.diag.warn(
+                `[autobiographical] fallback model ${model} is held ${heldUntilText(fallbackModelHeld)}: its ${curveLabel} rung is decided for ` +
+                  `chunk ${chunk.index}, which goes on as after its refusal (no pause)`,
+              );
+            }
             return { curveLabel, requestHash, outcome: 'provider_error', errorType: `persistent-${compressionFailureClass(error)}` };
           }
         }
@@ -13454,7 +13692,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const kind = compressionFailureKind(error);
           if (kind === 'abort') throw error;
           const stripped = attemptStripped;
-          const decided: CompressionRefusalOutcomeRecord = kind === 'rejection'
+          if (isCompressionPolicyBlock(error)) noteModelBlocked(error);
+          const decided: CompressionRefusalOutcomeRecord = isCompressionPolicyBlock(error)
+            ? { curveLabel, requestHash, outcome: 'refusal', stopReason: 'refusal', errorType: 'cyber_policy' }
+            : kind === 'rejection'
             ? {
                 curveLabel,
                 requestHash,
@@ -14024,9 +14265,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // call that says nothing about the request pauses the lane and the
         // ladder resumes here, unless it says the model is held for long: then
         // the rung is decided at once and the ladder goes on (interrupt).
+        // A ladder a policy block moved to the fallback model (model is not
+        // the compression model) has no rung to fall back to. A provider's
+        // policy block of this rung quarantines the family: no split follows.
         const fallbackModel = this.config.compressionFallbackModel;
+        let fallbackRungBlocked = false;
         if (
-          !fallbackResponse && fallbackModel && canonicalOutcome === 'refusal' &&
+          !fallbackResponse && fallbackModel && model === this.requireCompressionModel() && canonicalOutcome === 'refusal' &&
           familyRecord.every((noted) =>
             noted.outcome === 'refusal' || noted.outcome === 'admission_rejected' || noted.curveLabel.endsWith(':carrier-rejected'))
         ) {
@@ -14036,7 +14281,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (!knownOutcomes.has(`${curveLabel}\u0000${requestHash}`)) {
             this.diag.warn(
               `[autobiographical] L1 compression of chunk ${chunk.index} refused on every rung by ${model}: ` +
-                `sending the canonical request to compressionFallbackModel ${fallbackModel}`,
+                `the canonical request goes to compressionFallbackModel ${fallbackModel}, unless a family of the chunk records that model blocked`,
             );
           }
           const result = await ladderStep(curveLabel, requestHash, () => runAttempt(
@@ -14045,6 +14290,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           let rungOutcome: string;
           if (result.kind === 'decided') {
             rungOutcome = result.outcome.outcome;
+            if (result.outcome.errorType === 'cyber_policy') {
+              fallbackRungBlocked = true;
+              policyBlocked = true;
+            }
           } else {
             const trace = attemptTraces[attemptTraces.length - 1]!;
             trace.model = fallbackModel;
@@ -14103,7 +14352,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // ends the rung, like the per-attempt cap.
         const splitLeafHash = sha256Json(chunk.messages.map((message) => message.id));
         const knownSplit = knownOutcomes.get(`split-stitch\u0000${splitLeafHash}`);
-        if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
+        if (fallbackRungBlocked) {
+          // Quarantined below, with category cyber.
+        } else if (!fallbackResponse && !canonicalRejection && this.config.compressionSplitFallback === true && sourceOnlyFallbackRequest && knownSplit) {
           // The rung already ended deterministically for this family.
           logCompressionCall({
             event: 'compression:curve-attempt-reused',
@@ -14168,6 +14419,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const MAX_WINDOW_CALLS = this.config.compressionSplitMaxCallsPer10Min ?? 80;
           const windowStart = Date.now();
           this.splitCallTimes = this.splitCallTimes.filter((t) => windowStart - t < WINDOW_MS);
+          /** The rung's model is blocked for this chunk: its pieces are not sent (runAttempt). */
+          const splitModelBlocked = (): boolean => {
+            const splitModel = this.compressionRequestModel(request);
+            return splitModel !== undefined && blockedModels.has(splitModel);
+          };
           // `attempt=false` for the root range: the whole chunk in this shape is
           // source-only-final's request, which gave no summary, so the rung starts by splitting
           // rather than repeating it. Where the chunk is part of a read document their
@@ -14177,6 +14433,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (abortReason) return false;
             const subset = chunk.messages.slice(a, b + 1);
             if (attempt) {
+            // A piece for a model blocked for this chunk is not sent
+            // (runAttempt answers it as the block), so it is charged nothing:
+            // no cap, no window slot, no wait.
+            const charged = !splitModelBlocked();
+            if (charged) {
             if (calls >= MAX_SPLIT_CALLS) { abortReason = 'chunk-call-cap'; return false; }
             // This attempt alone has used the whole window: under these caps
             // the rung can't finish, which is its outcome, like the per-attempt
@@ -14186,14 +14447,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (calls >= MAX_WINDOW_CALLS) { abortReason = 'window-call-cap'; return false; }
             const windowWait = this.splitWindowWait(1, MAX_WINDOW_CALLS, WINDOW_MS);
             if (windowWait) throw windowWait;
+            }
             const partTokens = sentTokens.slice(a, b + 1).reduce((n, c) => n + c, 0);
             const target = Math.max(100, Math.round(targetTokens * partTokens / chunkTokens));
             const sub = buildSub(subset, target);
             const label = `split:${a}-${b}`;
-            calls++;
-            attempted.calls++;
             const slot = Date.now();
-            this.splitCallTimes.push(slot);
+            if (charged) {
+              calls++;
+              attempted.calls++;
+              this.splitCallTimes.push(slot);
+            }
             let res: unknown;
             try {
               res = await runAttempt(sub, label, [], [], leafHash);
@@ -14209,21 +14473,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               // (buildSub strips the raw thinking and adds no recall pairs), so
               // the carrier fallback never sends a second.
               if (isNoCallDeferral(error) || compressionFailureKind(error) === 'abort') {
-                calls--;
-                attempted.calls--;
-                const at = this.splitCallTimes.lastIndexOf(slot);
-                if (at >= 0) this.splitCallTimes.splice(at, 1);
+                if (charged) {
+                  calls--;
+                  attempted.calls--;
+                  const at = this.splitCallTimes.lastIndexOf(slot);
+                  if (at >= 0) this.splitCallTimes.splice(at, 1);
+                }
                 throw error;
               }
-              attempted.errors++;
+              // A piece skipped for a blocked model was never sent: no error.
+              if (charged) attempted.errors++;
               if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
               // The rung is one atomic retry unit: a transient failure (or an
               // abort) ends this attempt of it and propagates; only a
               // deterministic rejection of a piece abandons the rung.
               if (compressionFailureKind(error) !== 'rejection') throw error;
-              const errorType = compressionErrorType(error) ?? (error instanceof Error ? error.name : typeof error);
+              // A provider's policy block is a refusal of category cyber, as
+              // at every other rung, whatever membrane typed it; a piece
+              // skipped for one says so.
+              const policyBlock = isCompressionPolicyBlock(error);
+              const errorType = policyBlock ? 'cyber_policy' : compressionErrorType(error) ?? (error instanceof Error ? error.name : typeof error);
               traceFailedAttempt(errorType);
-              abortReason = `provider-error:${errorType}`;
+              abortReason = policyBlock ? (charged ? 'cyber_policy' : 'cyber_policy:not-sent') : `provider-error:${errorType}`;
+              // Last: where the fallback takes the chunk it throws, and the
+              // rung's catch below records the piece's outcome first.
+              if (policyBlock) noteModelBlocked(error);
               return false;
             }
             const assessment = this.assessFallbackCompressionResponse(res);
@@ -14300,7 +14574,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // rung starts, and its first piece ends it as a cap trip before
             // its call, the outcome of an attempt the caps can never let
             // finish.
-            const windowWait = MAX_WINDOW_CALLS > 0
+            // A rung whose model is blocked for the chunk sends nothing, so
+            // it waits for no window either.
+            const windowWait = MAX_WINDOW_CALLS > 0 && !splitModelBlocked()
               ? this.splitWindowWait(Math.min(MAX_SPLIT_CALLS, MAX_WINDOW_CALLS), MAX_WINDOW_CALLS, WINDOW_MS)
               : null;
             if (windowWait) throw windowWait;
@@ -14309,6 +14585,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             if (error instanceof Error && error.name === 'CompressionBranchDiscard') throw error;
             // The attempt's receipt stands either way.
             this.lastSplitAttempted = { ...attempted, complete: false };
+            // A piece's block sends the chunk to the fallback: the rung's
+            // outcome (cyber_policy) is recorded as where there is none.
+            if (error instanceof CompressionModelBlocked) {
+              noteOutcome({ curveLabel: 'split-stitch', requestHash: leafHash, outcome: 'refusal', errorType: abortReason ?? 'cyber_policy' });
+              throw error;
+            }
             if (compressionFailureKind(error) === 'abort') throw error;
             // Interrupted, or waiting for the window: the ladder's deterministic
             // answers are kept (not this attempt's settled pieces), and the
@@ -14387,7 +14669,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             // A provider error, a piece's rejection or the rung's decision,
             // records its bare type, as every other rung's does (a decision's
             // is persistent-<class>, so the quarantine status reads it as
-            // one); a cap's trip records the cap.
+            // one); a cap's trip records the cap. A piece's policy block is a
+            // refusal, cyber_policy (cyber_policy:not-sent where the piece
+            // was skipped for an earlier block).
             const rejectedAs = reason.startsWith('provider-error:') ? reason.slice('provider-error:'.length) : undefined;
             const splitOutcome: CompressionRefusalOutcomeRecord = {
               curveLabel: 'split-stitch',
@@ -14406,7 +14690,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             return;
           }
           if (this.spanLeftWindowMidRequest(chunk)) return;
-          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow);
+          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, policyBlocked ? { ...quarantineRecord, category: 'cyber' } : quarantineRecord, familyRecord, familyOpen, spanInWindow);
           if (!this.isCompressionBranchCurrent(sourceBranch)) return;
           settleExhaustion(exhaustion);
           return;
@@ -14507,7 +14791,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // in later recall, and neither can be given reasoning another model
       // signed. Its `tokens` stays the provider's output count, an upper bound
       // on the text replayed, as a stitched entry's is.
-      const responseContent = successfulTrace?.model !== undefined
+      // A ladder a policy block moved to the fallback model stores none either.
+      const responseContent = successfulTrace?.model !== undefined || model !== this.requireCompressionModel()
         ? undefined
         : captureResponseContent(acceptedResponse?.content ?? []);
       logResponse = summaryText;
@@ -14545,7 +14830,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 proseOutcome ?? { curveLabel: 'canonical-plain-prose', outcome: 'unusable_empty', requestHash: proseRequestHash },
               ];
           for (const outcome of ended) noteOutcome(outcome);
-          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, quarantineRecord, familyRecord, familyOpen, spanInWindow);
+          const exhaustion = await this.exhaustCompressionRequestFamily(sourceBranch, policyBlocked ? { ...quarantineRecord, category: 'cyber' } : quarantineRecord, familyRecord, familyOpen, spanInWindow);
           if (this.isCompressionBranchCurrent(sourceBranch)) settleExhaustion(exhaustion);
         }
         return;
@@ -14706,6 +14991,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.checkMergeThreshold();
     } catch (error) {
       if (error instanceof Error && error.name === 'CompressionBranchDiscard') return;
+      // No failure: compressChunkHierarchical runs the chunk again on the
+      // fallback model, and settles this call's waiters with that run's end.
+      if (error instanceof CompressionModelBlocked) {
+        blockedRerun = error;
+        throw error;
+      }
       // A host's withdrawal isn't a failure: the host asked for it, so its
       // receipts say withdrawn rather than carrying an error, a moved
       // branch's included. On a current branch a coalesced waiter gets it
@@ -14747,7 +15038,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       inFlightError = error;
       throw error;
     } finally {
-      settleInFlight({
+      if (blockedRerun) blockedRerun.settleJoined = settleInFlight;
+      else settleInFlight({
         ...(inFlightError !== undefined ? { error: inFlightError, membrane: ctx.membrane } : {}),
         ...(inFlightError === undefined && this.compressionBranchGeneration !== sourceBranch.strategyGeneration
           ? { discarded: true }
@@ -15470,8 +15762,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const fallbackModel = this.mergeQueue[0]?.sourceIds === sourceIds && this.mergeQueue[0]?.fallbackModel === true
       ? this.config.compressionFallbackModel
       : undefined;
+    // An entry moved to the fallback model by a provider's policy block of the
+    // compression model (recordMergeRejection) takes its attempts there as
+    // they would go on the compression model. Work an operator runs
+    // (externalWork) sends nothing to a provider, so it reads no block: its
+    // request is main's.
+    const normalLadder = !fallbackModel || (!this.externalWork && this.mergeQueue[0]?.blockedModel !== undefined);
     const mergeAttempts =
-      !fallbackModel && this.mergeQueue[0]?.sourceIds === sourceIds ? (this.mergeQueue[0]?.attempts ?? 0) : 0;
+      normalLadder && this.mergeQueue[0]?.sourceIds === sourceIds ? (this.mergeQueue[0]?.attempts ?? 0) : 0;
     const mergeAttemptLimit = Math.max(1, this.config.mergeAttemptLimit ?? 5);
     const mergeSourceOnly = this.config.compressionMergeSourceOnly === true ||
       (this.config.compressionMergeSourceOnlyFallback === true &&
@@ -15722,7 +16020,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // fidelity loss only on the degraded retry, and the summaries shown are
     // the agent's own words, so nothing is falsified.
     const refusalFallback =
-      !fallbackModel &&
+      normalLadder &&
       this.mergeQueue[0]?.sourceIds === sourceIds &&
       (this.mergeQueue[0]?.attempts ?? 0) > 0 &&
       (this.mergeQueue[0]?.hadRefusal === true ||
@@ -15896,7 +16194,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // so an omission here compounds upward through every level of the
     // pyramid.
     const requestModel = fallbackModel ?? this.requireCompressionModel();
-    if (fallbackModel) {
+    // The model a provider's policy block took the entry from
+    // (recordMergeRejection) is not sent it again, whatever the config now
+    // names: with no other model, the block's rejection quarantines it.
+    // Work an operator runs (externalWork) sends nothing to a provider, so
+    // it goes on to its request as it would with no block.
+    if (!this.externalWork && this.mergeQueue[0]?.sourceIds === sourceIds && this.mergeQueue[0]?.blockedModel === requestModel) {
+      throw Object.assign(new Error(`compression model ${requestModel} is blocked for this merge (cyber_policy); not sent`), {
+        type: 'safety', providerErrorCode: 'cyber_policy', notSent: true,
+      });
+    }
+    if (fallbackModel && !normalLadder) {
       this.diag.warn(
         `[autobiographical] L${targetLevel} merge refused on every attempt by ${this.config.compressionModel}: ` +
           `sending the first attempt's request to compressionFallbackModel ${fallbackModel}`,
@@ -16036,8 +16344,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // Same degraded-mode fallback as the L1 ladder: transport rejected
         // the carrier blocks → retry once text-only, loudly. Only a failure
         // classified as a request-attributable rejection qualifies, which a
-        // host's withdrawal never is, whatever it carries.
+        // host's withdrawal never is, whatever it carries. A provider's policy
+        // block is no carrier rejection, whatever its message says: the
+        // blocked model is not sent the stripped copy (recordMergeRejection
+        // moves the entry to the fallback model, or quarantines it).
         if (
+          isCompressionPolicyBlock(error) ||
           compressionFailureKind(error) !== 'rejection' ||
           !isCarrierTransportRejection(error) ||
           !requestCarriesReasoning(dispatchRequest)
