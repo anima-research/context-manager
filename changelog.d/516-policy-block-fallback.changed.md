@@ -3,7 +3,10 @@
   `invalid_request` or `unknown`) is now a refusal of category `cyber`, not a
   provider error or a transient failure (#516). The blocked model is not sent
   that chunk or merge again, best-effort, while the block is recorded, and the
-  work goes to `compressionFallbackModel` on its normal ladder. With no
+  work goes to `compressionFallbackModel` on its normal ladder. Models are
+  compared as configured strings, and a merge's block is recorded against
+  its rung's configured model, so a `prepareCompressionRequest` override that
+  rewrites the model can send the merge to the model that blocked it. With no
   fallback, a fallback equal to the blocked model, or a fallback that blocks
   too, the work is quarantined: an L1 record's `recordedCategory` and a merge
   record's `lastRefusalCategory` read `cyber`. A model's own refusal is
@@ -18,15 +21,16 @@
     rejects for its reasoning blocks, source-only-final, split pieces and the
     plain-prose resend of an answer that strips to empty. So the fallback's
     sends for one blocked chunk are those of a full ladder, not one or two,
-    and can reach dozens. As an example of a bad configuration, the review
-    counted 48 sends (the blocked one included) with three admitted recall
-    variants, both tool-prose hoists, split with placeholders at the default
-    cap of 40 pieces, and every answer a refusal; other outcomes can send
-    more. A block from the fallback ends its sends, best-effort (see the known
-    limits below), and the work is quarantined. On main the same refusal (an
-    `invalid_request`) ends after the canonical and source-only-final
-    requests. For a merge, `mergeAttemptLimit` counts its rejected attempts on
-    the fallback, not its sends. Each run of the merge sends its request and,
+    and can reach dozens. As an example of a bad configuration, one observed
+    schedule made 48 sends (the blocked one included) with three admitted
+    recall variants, both tool-prose hoists, split with placeholders at the
+    default cap of 40 split calls, and every answer a refusal; other outcomes
+    can send more. A block from the fallback ends its sends, best-effort (see
+    the known limits below), and the work is quarantined. Before this change
+    the same `invalid_request` was an ordinary provider error, and its ladder
+    ended after the canonical and source-only-final requests. For a merge,
+    `mergeAttemptLimit` counts its rejected attempts on the fallback, not its
+    sends. Each run of the merge sends its request and,
     if the transport rejects the reasoning it carries, that request once more
     without it. A transient provider failure (a 529, a timeout) pauses the
     lane, and the same request is sent again on a later tick; it counts a
@@ -35,10 +39,12 @@
     `mergeAttemptLimit`. But a fallback failure that holds the model past the
     lane's longest backoff (a `retry-after` over ten minutes) pauses nothing
     and is not resent: it counts one rejected attempt and quarantines the
-    merge at once. Nothing counts these sends or caps them across chunks. Set
-    `compressionFallbackModel` to a model on another provider or account: on
-    the same account, a policy-sensitive chunk can be submitted many times
-    more, and the provider's revocation risk falls on that account.
+    merge at once. Nothing counts these sends or caps them across chunks.
+    The fallback goes through the same membrane as the compression model, so
+    it is on another account only if the host's adapter routes that model to
+    other credentials, and the first-party hosts don't: there, a
+    policy-sensitive chunk can be resent many times on the account that was
+    blocked, and the provider's revocation risk falls on that account.
   - **How long the block is recorded.** For an L1, with the chunk's ladder
     progress, through its quarantine. The chunk's model is chosen from the
     blocks of all its families, and each family that runs while a block is
@@ -57,10 +63,10 @@
     instances on one store, both can send the head merge to the compression
     model; when the first one's block moves the entry to the fallback, the
     second one's late block of the same model quarantines the group, and its
-    warning names the fallback as the model that blocked. In the R2 probe the
-    late block came before the fallback was asked, so the fallback never saw
-    the request; that is one schedule, not a guarantee, and the fallback can
-    be asked, and refuse, before the late block lands. Nothing more goes to
+    warning names the fallback as the model that blocked. In one observed
+    schedule the late block came before the fallback was asked, so the
+    fallback never saw the request; that is not a guarantee, and the fallback
+    can be asked, and refuse, before the late block lands. Nothing more goes to
     the blocked model; the cost is a quarantine to clear, and clearing it
     forgets the block. An L1 block is noted against the model read through
     its error object, so a host that rejects two concurrent calls with one
@@ -74,7 +80,9 @@
     lane, as on the fallback-model rung: it decides the L1 rung it met, and
     quarantines the merge at once.
     An L1 or merge the fallback writes stores no reasoning blocks
-    (`responseContent`), since the fallback signed them.
+    (`responseContent`), since the fallback signed them. The L1 quarantine
+    alarm's text changed: it now says that clearing a record a policy block
+    ended forgets that family's block, on every host, block or not.
   - **Persisted state.** New optional fields: `blockedModels` in L1 family
     progress, `blockedModel` on merge queue entries, `category` on L1
     quarantine records and `lastRefusalCategory` on merge quarantine

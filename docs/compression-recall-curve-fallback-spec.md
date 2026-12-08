@@ -167,7 +167,9 @@ a hoist, the fallback-model rung or a split piece):
 
 - the blocked model is recorded in the chunk's family progress
   (`blockedModels`), and later rungs that name it are not sent: they are
-  answered as the block was. The record is best-effort, not race-proof;
+  answered as the block was. The record is best-effort, not race-proof.
+  Models are compared as configured strings: an L1 block is recorded
+  against the model its prepared request named;
 - where `compressionFallbackModel` is set, is another model and is not
   blocked itself, the ladder stops and the chunk runs again at once on that
   model, through its whole ladder (canonical, variants, source-only-final,
@@ -203,12 +205,13 @@ source-only-final, split pieces, and the plain-prose resend
 fallback sends for one blocked chunk is that of a full ladder, not one or two,
 and it can reach dozens. As an example of a bad configuration: with three
 admitted recall variants, both tool-prose hoists, split with placeholders at
-the default cap of 40 pieces and every answer a refusal, a review counted 48
-sends (the blocked one included). That is an example, not a ceiling: other
-outcomes send more. A block from the fallback ends its sends, and the work is
-quarantined (best-effort, as every block record: see Known limits below). A
-run that a transient failure interrupts runs again later: its decided rungs
-are reused, but an interrupted split rung starts over, as on any ladder.
+the default cap of 40 split calls and every answer a refusal, one observed
+schedule made 48 sends (the blocked one included). That is an example, not a
+ceiling: other outcomes send more. A block from the fallback ends its sends,
+and the work is quarantined (best-effort, as every block record: see Known
+limits below). A run that a transient failure interrupts runs again later:
+its decided rungs are reused, but an interrupted split rung starts over, as
+on any ladder.
 Without this handling the same `invalid_request` was an ordinary provider
 error, and its ladder ended after the canonical and source-only-final
 requests. For a merge, `mergeAttemptLimit` counts its rejected attempts on the
@@ -221,15 +224,22 @@ resends are not bounded by `mergeAttemptLimit`. But a fallback failure that
 holds the model past the lane's longest backoff (a `retry-after` over ten
 minutes) pauses nothing and is not resent: it counts one rejected attempt and
 quarantines the merge at once. Nothing counts these sends or caps them across
-chunks. `compressionFallbackModel` should therefore name a model on another
-provider or account: on the same account a policy-sensitive chunk is submitted
-many times more, and the provider's revocation risk, which can cover the whole
-organization, falls on that account.
+chunks. The fallback goes through the same membrane as the compression model,
+so it is on another account only if the host's adapter routes that model to
+other credentials, and the first-party hosts don't: there a policy-sensitive
+chunk can be resent many times on the account that was blocked, and the
+provider's revocation risk, which can cover the whole organization, falls on
+that account.
 
 A merge's block moves its queue entry to `compressionFallbackModel`
 (`fallbackModel: true`, `blockedModel`), with a fresh `mergeAttemptLimit` of
 attempts, or quarantines the group with `lastRefusalCategory: 'cyber'`. The
 entry's blocked model is not sent the merge again while the entry is queued.
+Here too models are compared as configured strings, and a merge's block is
+recorded against its rung's configured model (`compressionModel`, or
+`compressionFallbackModel` once the entry moved), checked before the request
+is prepared. So a `prepareCompressionRequest` override that rewrites the
+model can send the merge to the model that blocked it.
 
 A long hold of the fallback model (see invariant 2) is met on work a block
 moved there as on the fallback-model rung: with no pause of the lane. On an
@@ -244,9 +254,9 @@ Known limits. Merges are not coalesced across instances. Two instances on one
 store can both send the head merge to the compression model. If the first
 one's block moves the entry to the fallback, the second one's late block of
 the same model quarantines the group (`cyber`), and its warning names the
-fallback as the model that blocked. In the R2 probe the late block came
-before the fallback was asked, so the fallback never saw the request; that
-is one schedule, not a guarantee, and the fallback can be asked, and refuse,
+fallback as the model that blocked. In one observed schedule the late block
+came before the fallback was asked, so the fallback never saw the request;
+that is not a guarantee, and the fallback can be asked, and refuse,
 before the late block lands.
 Nothing more is sent to the blocked model; the cost is a quarantine to clear,
 and clearing it forgets the block. An L1 block is noted against the model

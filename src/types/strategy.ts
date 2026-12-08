@@ -2742,6 +2742,10 @@ export interface AutobiographicalConfig {
    * on the merge's queue entry, until the entry leaves the queue), and the
    * work goes to this model at once, on its whole ladder (an L1's rungs, a
    * merge's `mergeAttemptLimit` attempts), not only once after every refusal.
+   * Models are compared as configured strings, and a merge's block is
+   * recorded against its rung's configured model, so a
+   * `prepareCompressionRequest` override that rewrites the model can send the
+   * merge to the model that blocked it.
    * An L1 with a block recorded for the compression model goes to this model
    * first: the compression model is not sent its canonical request. A block
    * recorded for this model alone (met on its ordinary fallback-model rung)
@@ -2756,15 +2760,16 @@ export interface AutobiographicalConfig {
    * rejects for its reasoning blocks, source-only-final, split pieces and the
    * plain-prose resend of an answer that strips to empty. So the fallback's
    * sends for one blocked chunk are those of a full ladder, not one or two,
-   * and can reach dozens. As an example of a bad configuration, three admitted
-   * recall variants, both tool-prose hoists, split with placeholders at the
-   * default cap of 40 pieces and every answer a refusal came to 48 sends (the
-   * blocked one included); other outcomes send more. A block from the fallback
-   * ends its sends (best-effort, like every block record; see Known limits in
-   * docs/compression-recall-curve-fallback-spec.md) and the work is
-   * quarantined. On main the same `invalid_request` ends after the canonical
-   * and source-only-final requests. For a merge, `mergeAttemptLimit` counts
-   * its rejected attempts on the fallback, not its sends. Each run of the
+   * and can reach dozens. As an example of a bad configuration, three
+   * admitted recall variants, both tool-prose hoists, split with placeholders
+   * at the default cap of 40 split calls and every answer a refusal came to 48
+   * sends (the blocked one included); other outcomes send more. A block from
+   * the fallback ends its sends (best-effort, like every block record; see
+   * Known limits in docs/compression-recall-curve-fallback-spec.md) and the
+   * work is quarantined. Before this handling the same `invalid_request` was
+   * an ordinary provider error, and its ladder ended after the canonical and
+   * source-only-final requests. For a merge, `mergeAttemptLimit` counts its
+   * rejected attempts on the fallback, not its sends. Each run of the
    * merge sends its request and, if the transport rejects the reasoning it
    * carries, that request once more without it. A transient provider failure
    * (a 529, a timeout) pauses the lane, and the same request is sent again on
@@ -2774,9 +2779,11 @@ export interface AutobiographicalConfig {
    * model past the lane's longest backoff (a `retry-after` over ten minutes)
    * pauses nothing and is not resent: it counts one rejected attempt and
    * quarantines the merge at once. Nothing counts or caps these sends across
-   * chunks. So set this to a model on another provider or account: a
-   * policy-sensitive chunk can be submitted many times to the fallback's
-   * account, and the provider's revocation risk falls on that account.
+   * chunks. The fallback goes through the same membrane as the compression
+   * model, so it is on another account only if the host's adapter routes that
+   * model to other credentials, and the first-party hosts don't: there a
+   * policy-sensitive chunk can be resent many times on the account that was
+   * blocked, and the provider's revocation risk falls on that account.
    */
   compressionFallbackModel?: string;
   /**

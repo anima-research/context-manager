@@ -434,6 +434,7 @@ describe('policy block: L1', () => {
     const fx = await buildL1(mock.membrane, OTHER);
     switchBranchBeforeRerun(fx.strategy, fx.manager);
     await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.equal(fx.manager.currentBranch().name, 'rerun-fork', 'the premise: the branch moved');
     assert.deepEqual(mock.models(), [OWN], 'no rerun on the branch switched to');
     assert.ok(!fx.strategy.entries().some((entry) => entry.content === 'must not be asked'));
     await fx.manager.close();
@@ -839,7 +840,7 @@ describe('policy block: a joined L1 call', () => {
     let timer!: ReturnType<typeof setTimeout>;
     const hung = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('a run never settled')), 5_000); });
     const [producer, waiter] = await Promise.race([runs, hung]).finally(() => clearTimeout(timer));
-    return { models, producer: producer!, waiter: waiter!, secondChunk, noted, close: async () => { await secondManager.close(); await first.manager.close(); } };
+    return { models, producer: producer!, waiter: waiter!, secondChunk, noted, branch: first.manager.currentBranch().name, close: async () => { await secondManager.close(); await first.manager.close(); } };
   }
 
   it("the waiter takes up the fallback's L1, which lands only after the block", async () => {
@@ -877,6 +878,7 @@ describe('policy block: a joined L1 call', () => {
 
   it('a branch switch before the rerun settles the waiter as the blocked run would be: no rerun, no failure', async () => {
     const fx = await joined(async () => ok('must not be asked'), { switchBeforeRerun: true });
+    assert.equal(fx.branch, 'rerun-fork', 'the premise: the branch moved');
     assert.deepEqual(fx.models, [OWN], 'nothing goes to the fallback');
     assert.equal(fx.producer.status, 'fulfilled');
     assert.equal(fx.waiter.status, 'fulfilled', 'the waiter is settled, not left waiting');
