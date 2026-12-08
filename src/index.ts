@@ -33,6 +33,13 @@ export { PassthroughStrategy } from './strategies/passthrough.js';
 export { WindowedPassthroughStrategy } from './strategies/windowed-passthrough.js';
 export type { WindowedPassthroughOptions } from './strategies/windowed-passthrough.js';
 export { filterMessageStoreView, mergeMessageStoreViews } from './message-view.js';
+export { DEFAULT_DREAM_RECALL_RULE, dreamRecallRuleText } from './dream-recall.js';
+/**
+ * Present in a release whose ContextManager composes a strategy's own
+ * `viewFilter` (ContextStrategy.viewFilter) with its own: a host that sets
+ * one can check for this export and warn when the installed copy predates it.
+ */
+export const STRATEGY_VIEW_FILTER = true as const;
 export { AutobiographicalStrategy, type AutobiographicalProgressSnapshot, type Chunk } from './strategies/autobiographical.js';
 export { KnowledgeStrategy } from './strategies/knowledge.js';
 

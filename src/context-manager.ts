@@ -733,8 +733,9 @@ export class ContextManager {
    */
   private strategyMessageView() {
     let view = this.presentedMessageView();
-    if (this.viewFilter) {
-      view = filterMessageStoreView(view, this.viewFilter);
+    const keep = this.effectiveViewFilter();
+    if (keep) {
+      view = filterMessageStoreView(view, keep);
     }
     // Live predicate (strategies capture views across long drains). Every
     // view built above is a fresh object, so this never leaks into a store.
@@ -742,6 +743,32 @@ export class ContextManager {
     view.isCompressionHeld = (id: MessageId) => holds.has(id);
     view.hasCompressionHolds = () => holds.size > 0;
     return view;
+  }
+
+  /** Last composition of the manager's and the strategy's filters, keyed by both. */
+  private composedViewFilter: {
+    manager: (message: StoredMessage) => boolean;
+    strategy: (message: StoredMessage) => boolean;
+    keep: (message: StoredMessage) => boolean;
+  } | null = null;
+
+  /**
+   * The exclusion predicate the strategy's view applies: the manager's
+   * `viewFilter`, the strategy's own (`ContextStrategy.viewFilter`), or both
+   * composed. The composition keeps one identity while neither input
+   * changes, since filterMessageStoreView caches a filtered listing per
+   * predicate.
+   */
+  private effectiveViewFilter(): ((message: StoredMessage) => boolean) | undefined {
+    const manager = this.viewFilter;
+    const strategy = typeof this.strategy.viewFilter === 'function' ? this.strategy.viewFilter : undefined;
+    if (!strategy) return manager;
+    if (!manager) return strategy;
+    const cached = this.composedViewFilter;
+    if (cached && cached.manager === manager && cached.strategy === strategy) return cached.keep;
+    const keep = (message: StoredMessage) => manager(message) && strategy(message);
+    this.composedViewFilter = { manager, strategy, keep };
+    return keep;
   }
 
   /** This manager's messages merged with its auxiliary slots, before the view filter: the record, in record order. */
@@ -3270,8 +3297,9 @@ export class ContextManager {
     // reads the agent's window before the filter, only around the messages
     // the raw entries name, and a lookup asks for a position, which the
     // window answers without reading the message (#273).
-    const storedView = this.viewFilter ? this.presentedMessageView() : view;
-    const storedMessages = this.viewFilter ? storedView.getAll() : viewMessages;
+    const filtered = this.effectiveViewFilter() !== undefined;
+    const storedView = filtered ? this.presentedMessageView() : view;
+    const storedMessages = filtered ? storedView.getAll() : viewMessages;
     const positionOf = (id: MessageId) => storedView.positionOf!(id);
     const attribution = attributeEntries(entries, storedMessages, positionOf);
 

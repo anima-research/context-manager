@@ -248,6 +248,23 @@ export interface ContextStrategy {
    * says so; absent or false, a binding compile's select gets none.
    */
   readsThinkingStanding?(): boolean;
+  /**
+   * A strategy's own exclusion predicate, composed (AND) with the manager's
+   * `ContextManagerBaseConfig.viewFilter` at the same choke point
+   * (`ContextManager.strategyMessageView`): a message it rejects is not part
+   * of the strategy's world, in compile, tick, preview and render stats
+   * alike, while the store keeps it. It's for a host that builds the strategy
+   * but not the manager, such as one keeping a kind of row (dreams, say) out
+   * of the conversation the agent is sent, to show it elsewhere.
+   *
+   * Read at every view build, so it can be set after construction; keep its
+   * identity stable (a filtered listing is cached per predicate) and make it
+   * a pure function of the message. Like the manager's filter it is not
+   * retroactive: a summary written while its sources were visible stays.
+   * A derived manager (`derive`) builds its own strategy and doesn't take
+   * this one's filter.
+   */
+  viewFilter?: (message: StoredMessage) => boolean;
   /** Strategy name for identification */
   readonly name: string;
 
@@ -2043,6 +2060,18 @@ export interface AutobiographicalConfig {
    * Unset: every target uses `identityReminder` (unchanged behavior).
    */
   witnessedIdentityReminder?: string;
+  /**
+   * A rule for recalling dreams, appended after the identity reminder to
+   * every L1, split-piece and merge instruction (`applyIdentityReminder`):
+   * `true` appends `DEFAULT_DREAM_RECALL_RULE`, a string appends that text,
+   * unset or `false` appends nothing (unchanged behavior). A host that
+   * stores dreams (scenes the agent dreamt, not events) sets it so that a
+   * memory never turns a dream into a fact: whatever the material marks as a
+   * dream is remembered as "I dreamt…". The rule is part of the request, so
+   * setting or changing it starts a new request shape for the refusal
+   * quarantine, as a template change does.
+   */
+  dreamRecallRule?: boolean | string;
   /**
    * Label shown before summaries in compiled context. `{tools}` in it is
    * replaced by the names of the tools called in the rounds its summary

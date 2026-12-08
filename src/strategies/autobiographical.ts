@@ -1,4 +1,5 @@
 import { compressionInstruction, hasCompressionTemplate, validateCompressionInstructions } from '../compression-instructions.js';
+import { dreamRecallRuleText } from '../dream-recall.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { Membrane, NormalizedRequest, NormalizedResponse, ContentBlock, CompleteOptions } from '@animalabs/membrane';
 import { NativeFormatter } from '@animalabs/membrane';
@@ -21411,7 +21412,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const reminder = (witnessed && this.config.witnessedIdentityReminder?.trim())
       ? this.config.witnessedIdentityReminder.trim()
       : this.config.identityReminder?.trim();
-    return reminder ? `${instruction}\n\n${reminder}` : instruction;
+    const withReminder = reminder ? `${instruction}\n\n${reminder}` : instruction;
+    const dreamRule = dreamRecallRuleText(this.config.dreamRecallRule);
+    return dreamRule ? `${withReminder}\n\n${dreamRule}` : withReminder;
   }
 
   protected getCompressionOpening(): string {
