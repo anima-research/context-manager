@@ -2425,6 +2425,19 @@ export interface StrandedSummary {
   beside: Array<{ kind: 'compression-quarantine' | 'merge-quarantine' | 'hold'; id: string; side: 'before' | 'after'; level: number }>;
 }
 
+/** A refused setting's value as the operator wrote it: a number or a BigInt by its
+ *  own spelling (NaN, Infinity, 16n), anything else as JSON, or its type where it has
+ *  no JSON form. */
+function shownValue(value: unknown): string {
+  if (typeof value === 'number') return String(value);
+  if (typeof value === 'bigint') return `${value}n`;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return typeof value;
+  }
+}
+
 /**
  * Autobiographical chunking strategy.
  * Compresses old conversation chunks into summaries in the model's own words.
@@ -2434,10 +2447,6 @@ export interface StrandedSummary {
  * L1 (raw→summary) → L2 (merge N L1s) → L3 (merge N L2s)
  * with anti-redundancy filtering and budget carryover.
  */
-/** A refused setting's value as the operator wrote it: a number by its own spelling (NaN, Infinity), anything else as JSON. */
-function shownValue(value: unknown): string {
-  return typeof value === 'number' || typeof value === 'bigint' ? String(value) : JSON.stringify(value) ?? String(value);
-}
 
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';
@@ -2865,7 +2874,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.config.compressionInstructions = structuredClone(this.config.compressionInstructions);
     }
     validateCompressionInstructions(this.config.compressionInstructions);
-    // kv-unified's cap is refused here as well as at the compile, so a start says so; the compile's call stays for previewContext's overrides.
+    // kv-unified's cap is refused here as well as at the compile, so a start says
+    // so; the compile's call stays for previewContext's overrides.
     if (this.config.foldingStrategy === 'kv-unified') this.pressureMergeCap();
     if (this.config.witnessedInstruction && this.config.compressionInstructions?.templates?.witnessedChunk !== undefined) {
       throw new TypeError('Conflicting witnessed instruction configuration');

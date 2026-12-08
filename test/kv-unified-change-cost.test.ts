@@ -234,7 +234,7 @@ test('a thinkingLambda or half-life that is not a number the option takes is ref
     const manager = await ContextManager.open({ path: STORE, strategy: new Probe(kvUnified, 100_000) });
     manager.addMessage('User', [text('U1')]);
     manager.addMessage('Claude', [thought(1), text('A1')]);
-    await assert.rejects(manager.compile(BIG, [], bind({ dropBlock: true })), message, JSON.stringify(kvUnified));
+    await assert.rejects(manager.compile(BIG, [], bind({ dropBlock: true })), message, String(Object.values(kvUnified)[0]));
     manager.close();
   }
 });
@@ -244,12 +244,14 @@ test('a pressureMergeMaxCandidates that is not an integer of 0 or more is refuse
     [{ pressureMergeMaxCandidates: -1 }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got -1/],
     [{ pressureMergeMaxCandidates: Number.NaN }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got NaN/],
     [{ pressureMergeMaxCandidates: Number.POSITIVE_INFINITY }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got Infinity/],
+    [{ pressureMergeMaxCandidates: 16n }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got 16n/],
+    [{ pressureMergeMaxCandidates: { n: 1n } }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got object/],
     [{ pressureMergeMaxCandidates: 2.5 }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got 2\.5/],
     [{ pressureMergeMaxCandidates: '16' }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got "16"/],
     [{ pressureMergeMaxCandidates: null }, /kvUnified\.pressureMergeMaxCandidates must be an integer of 0 or more, got null/],
   ];
   for (const [kvUnified, message] of cases) {
-    assert.throws(() => new Probe(kvUnified, 100_000), message, JSON.stringify(kvUnified));
+    assert.throws(() => new Probe(kvUnified, 100_000), message, String(Object.values(kvUnified)[0]));
   }
   // The compile reads the cap again, for a config an override swapped in after construction.
   if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true });
