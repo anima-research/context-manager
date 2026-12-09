@@ -2426,8 +2426,8 @@ export interface StrandedSummary {
 }
 
 /** A refused setting's value as the operator wrote it: a number or a BigInt by its
- *  own spelling (NaN, Infinity, 16n), anything else as JSON, or its type where it has
- *  no JSON form. */
+ *  own spelling (NaN, Infinity, 16n), anything else as JSON (or String() where JSON
+ *  gives nothing), or its type where neither can be formed. */
 function shownValue(value: unknown): string {
   if (typeof value === 'number') return String(value);
   if (typeof value === 'bigint') return `${value}n`;
@@ -2447,7 +2447,6 @@ function shownValue(value: unknown): string {
  * L1 (raw→summary) → L2 (merge N L1s) → L3 (merge N L2s)
  * with anti-redundancy filtering and budget carryover.
  */
-
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';
   /** History renders raw, through summaries, or (uncovered) not at all. */
