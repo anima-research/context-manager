@@ -2792,6 +2792,16 @@ export interface AutobiographicalConfig {
    * the record). Without it, such a chunk falls through to quarantine. Off by default.
    */
   compressionSplitPlaceholder?: boolean;
+  /**
+   * With compressionSplitFallback: when a piece that is one indivisible tool round (a tool call
+   * and its results, which are never split apart) still refuses, put an
+   * operator-authored placeholder naming every message id of the round in its
+   * place, so the rest of the chunk can still be stitched into an L1 (the
+   * originals stay in the record). Without it, such a chunk falls through to
+   * quarantine. Needs at least one folded piece elsewhere in the chunk.
+   * Independent of compressionSplitPlaceholder. Off by default.
+   */
+  compressionSplitToolRoundPlaceholder?: boolean;
   /** Split-stitch: max sub-calls per chunk (default 40). */
   compressionSplitMaxCallsPerChunk?: number;
   /** Split-stitch: max sub-calls per strategy instance per 10-minute sliding window (default 80).
