@@ -20195,6 +20195,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             return record !== undefined && !(fromHostPressureGroups && isMergeAuthorizationRefusal(record.lastOutcome));
           },
           ...(store ? { pressureGroups: () => this.pressureMergeGroups(store, mergeView) } : {}),
+          // A select reads an entry that carries a summary up a level as the
+          // summary it carries (pastCarries), so a pressure group naming one
+          // is priced over that summary, at the entry's level.
+          standsFor: (id) => {
+            const entry = this.summaryById(id);
+            return entry && carriesItsSource(entry) ? { id: this.carriedMemory(entry).id, level: entry.level } : undefined;
+          },
         },
         ...(this.kvUnifiedReceipts.head
           ? {
