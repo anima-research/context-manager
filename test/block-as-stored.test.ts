@@ -126,8 +126,12 @@ describe('blockAsStored', () => {
     storeLegacyReference((hash) => ({ type: 'blob_ref', ref: { hash, mediaType: 'image/jpeg', originalType: 'image' } }), 'image/jpeg');
     const manager = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
     const back = manager.getAllMessages()[0]!.content[0];
-    manager.close();
-    assert.deepStrictEqual(back, { type: 'image', source: { type: 'base64', data: b64(PNG), mediaType: 'image/png' } });
+    // Read before the close: a block read from the store reads its media when it's read (lazy-history-media.test.ts).
+    try {
+      assert.deepStrictEqual(back, { type: 'image', source: { type: 'base64', data: b64(PNG), mediaType: 'image/png' } });
+    } finally {
+      manager.close();
+    }
   });
 
   it('leaves out of its read a reference of an unknown original type, and one of other media with no string media type, naming each, and reads an image\'s with none as before', async () => {
