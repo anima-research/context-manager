@@ -2427,7 +2427,7 @@ export interface StrandedSummary {
 
 /** A refused setting's value as the operator wrote it: a number or a BigInt by its
  *  own spelling (NaN, Infinity, 16n), anything else as JSON (or String() where JSON
- *  gives nothing), or its type where neither can be formed. */
+ *  gives nothing), or its type where either throws. */
 function shownValue(value: unknown): string {
   if (typeof value === 'number') return String(value);
   if (typeof value === 'bigint') return `${value}n`;
