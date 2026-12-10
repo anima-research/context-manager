@@ -14389,7 +14389,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               tools: ctx.tools,
             } as NormalizedRequest;
           };
-          type SplitPart = { range: [number, number]; kind: 'fold' | 'placeholder'; tokens: number; inputTokens?: number; requestHash?: string; responseContentHash?: string; contentHash: string; text: string };
+          type SplitPart = { range: [number, number]; kind: 'fold' | 'placeholder'; toolRound?: true; tokens: number; inputTokens?: number; requestHash?: string; responseContentHash?: string; contentHash: string; text: string };
           // Each part's share of the target is weighed by what it sends,
           // priced as the store prices it, images, tool calls and tool
           // results included: each message as buildSub sends it, thinking
@@ -14553,7 +14553,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               const midWish = Math.floor((a + b) / 2);
               const cuts: number[] = [];
               for (let i = a; i < b; i = groupEnd(i) + 1) { const e = groupEnd(i); if (e < b) cuts.push(e); }
-              if (cuts.length === 0) return false; // the whole range is one indivisible tool round
+              if (cuts.length === 0) {
+                // The whole range is one indivisible tool round: never split a
+                // tool call from its results. Opted in, mark the round instead.
+                if (this.config.compressionSplitToolRoundPlaceholder !== true) return false;
+                const ids = subset.map((m) => m.id).join(', ');
+                const ph = `[Operator note — not the resident's words: one preserved tool exchange at this point (message ids ${ids}) was not summarized in this entry; its exact source remains in the record.]`;
+                parts.push({ range: [a, b], kind: 'placeholder', toolRound: true, tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
+                return true;
+              }
               const cut = cuts.reduce((best, c) => (Math.abs(c - midWish) < Math.abs(best - midWish) ? c : best), cuts[0]);
               const left = await fold(a, cut);
               if (!left) return false;
@@ -14614,7 +14622,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             const contentHash = sha256Json(stitchedText);
             const partsMeta = parts.map(({ text: _text, ...p }) => p);
             const compositeHash = sha256Json({ leafHash, parts: partsMeta.map((p) => ({ range: p.range, kind: p.kind, requestHash: p.requestHash ?? null, responseContentHash: p.responseContentHash ?? null, contentHash: p.contentHash })) });
-            const placeholders = parts.filter((p) => p.kind === 'placeholder').map((p) => ({ messageId: chunk.messages[p.range[0]].id, author: 'operator:compressionSplitPlaceholder', text: p.text, contentHash: p.contentHash }));
+            const placeholders = parts.filter((p) => p.kind === 'placeholder').map((p) => p.toolRound
+              ? { messageId: chunk.messages[p.range[0]].id, messageIds: chunk.messages.slice(p.range[0], p.range[1] + 1).map((m) => m.id), author: 'operator:compressionSplitToolRoundPlaceholder', text: p.text, contentHash: p.contentHash }
+              : { messageId: chunk.messages[p.range[0]].id, author: 'operator:compressionSplitPlaceholder', text: p.text, contentHash: p.contentHash });
             const synthetic: NormalizedResponse = {
               content: [{ type: 'text', text: stitchedText }],
               rawAssistantText: stitchedText,
