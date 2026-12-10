@@ -4789,6 +4789,16 @@ export class ContextManager {
     if (text && text.length > 0) this.systemPrompt = text;
   }
 
+  /**
+   * Host hook: replace the recorded system prompt outright. Unlike
+   * setSystemPrompt, an empty or undefined value clears the slot, so a host
+   * whose agent no longer has a system prompt can stop serving the old one
+   * to later mints, which then go out in their no-system-prompt shape.
+   */
+  replaceSystemPrompt(text: string | undefined): void {
+    this.systemPrompt = text && text.length > 0 ? text : undefined;
+  }
+
   private createStrategyContext(): StrategyContext {
     const self = this;
     return {

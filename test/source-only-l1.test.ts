@@ -259,6 +259,22 @@ describe('source-only L1 compression', () => {
     assert.deepEqual(calls[1], directCapture.calls[0], 'final fallback is exact legacy source-only wire shape');
   });
 
+  it('replaceSystemPrompt clears the system prompt a mint is served; setSystemPrompt leaves it on an empty value', async () => {
+    async function mintSystem(change: (manager: ContextManager) => void): Promise<unknown> {
+      const { calls, membrane } = capturingMembrane('end_turn');
+      const fx = await build(membrane, { sourceOnly: true, systemPrompt: 'resident identity' });
+      change(fx.manager);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(calls.length, 1);
+      return calls[0]!.system;
+    }
+    assert.equal(await mintSystem(() => {}), 'resident identity', 'setup: the mint is served the system prompt');
+    assert.equal(await mintSystem((m) => m.setSystemPrompt('')), 'resident identity', 'setSystemPrompt ignores an empty value');
+    assert.equal(await mintSystem((m) => m.replaceSystemPrompt('new identity')), 'new identity');
+    assert.equal(await mintSystem((m) => m.replaceSystemPrompt(undefined)), undefined, 'cleared: no system prompt is served');
+    assert.equal(await mintSystem((m) => m.replaceSystemPrompt('')), undefined, 'an empty value clears too');
+  });
+
   it('FINAL FALLBACK SHAPE: stale cache_control sanitation matches legacy direct source-only', async () => {
     const stale = { type: 'text', text: 'imported cache carrier', cache_control: { type: 'ephemeral' } } as never;
     for (const cacheMarkers of [true, false]) {
