@@ -1,5 +1,10 @@
 # Adaptive-resolution migration scripts
 
+The compiled scripts ship in the npm package, under `dist/scripts`, as operator
+tooling: an install can run them as
+`node node_modules/@animalabs/context-manager/dist/scripts/<name>.js`. The
+compiled tests under `dist/test` don't ship (#489).
+
 ## migrate-llr.ts
 
 Migrate an llr-format JSON transcript (`{ model, messages: [...] }`) into a

@@ -141,6 +141,16 @@ jobs:
       - name: Pack
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
+      - name: The package carries the library and the operator scripts, not the compiled tests
+        run: |
+          listing=$(tar tzf "$RUNNER_TEMP"/animalabs-context-manager-*.tgz)
+          if printf '%s\n' "$listing" | grep -E '^package/dist/(test|bench|playground)/|\.tsbuildinfo$'; then
+            echo "::error::the package lists compiled tests or build state (above); package.json's files is wrong"
+            exit 1
+          fi
+          printf '%s\n' "$listing" | grep -q '^package/dist/scripts/drain-autobiographical\.js$'
+          printf '%s\n' "$listing" | grep -q '^package/dist/src/index\.js$'
+
       - name: Install the package and import it
         working-directory: ${{ runner.temp }}
         run: |
