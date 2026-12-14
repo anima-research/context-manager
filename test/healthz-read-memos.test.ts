@@ -28,10 +28,12 @@ type Probe = {
 async function open(): Promise<{ manager: ContextManager; strategy: Probe; reads: Map<string, number> }> {
   const strategy = new AutobiographicalStrategy({ targetChunkTokens: 60, autoTickOnNewMessage: false }) as unknown as Probe;
   const manager = await ContextManager.open({ path: PATH, strategy: strategy as never });
-  const store = manager.getStore() as unknown as { getStateJson: (id: string) => unknown };
+  const store = manager.getStore() as unknown as { getStateJson: (id: string) => unknown; getState: (id: string) => unknown };
   const reads = new Map<string, number>();
   const original = store.getStateJson.bind(store);
+  const originalBytes = store.getState.bind(store);
   store.getStateJson = (id: string) => { reads.set(id, (reads.get(id) ?? 0) + 1); return original(id); };
+  store.getState = (id: string) => { reads.set(id, (reads.get(id) ?? 0) + 1); return originalBytes(id); };
   return { manager, strategy, reads };
 }
 

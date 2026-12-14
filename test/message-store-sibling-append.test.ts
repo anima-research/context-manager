@@ -18,17 +18,24 @@ import { MessageStore } from '../src/index.js';
 
 /** Count whole-slot materializations of the message slot while `run` executes. */
 function countingSlotReads(run: () => void): number {
-  const proto = JsStore.prototype as unknown as { getStateJson(id: string): unknown };
+  // A whole-slot read is getState (readWholeStateJson) or getStateJson.
+  const proto = JsStore.prototype as unknown as { getStateJson(id: string): unknown; getState(id: string): unknown };
   const original = proto.getStateJson;
+  const originalBytes = proto.getState;
   let reads = 0;
   proto.getStateJson = function (this: JsStore, id: string) {
     if (id === 'messages') reads++;
     return original.call(this, id);
   };
+  proto.getState = function (this: JsStore, id: string) {
+    if (id === 'messages') reads++;
+    return originalBytes.call(this, id);
+  };
   try {
     run();
   } finally {
     proto.getStateJson = original;
+    proto.getState = originalBytes;
   }
   return reads;
 }

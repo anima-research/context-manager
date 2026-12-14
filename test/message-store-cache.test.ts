@@ -197,12 +197,17 @@ describe('MessageStore — materialized cache write-through & revalidation', () 
   // re-reading the whole slot (getStateJson): on a 275k-message resident
   // each such switch blocked the loop for 1.3-1.9 s (a suppress cuts one).
   function countFullReads(manager: ContextManager): { reads: number } {
-    const store = manager.getStore() as unknown as { getStateJson: (id: string) => unknown };
+    const store = manager.getStore() as unknown as { getStateJson: (id: string) => unknown; getState: (id: string) => unknown };
     const counter = { reads: 0 };
     const original = store.getStateJson.bind(store);
+    const originalBytes = store.getState.bind(store);
     store.getStateJson = (id: string) => {
       if (id.endsWith('messages')) counter.reads++;
       return original(id);
+    };
+    store.getState = (id: string) => {
+      if (id.endsWith('messages')) counter.reads++;
+      return originalBytes(id);
     };
     return counter;
   }
