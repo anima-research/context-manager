@@ -270,12 +270,18 @@ function bumpEditVersion(store: object, stateId: string): void {
  * bytes (node1 bench, 2026-12-14). Stores without getState, and a value
  * that isn't valid JSON text, go through getStateJson as before.
  */
+/** The largest slot readWholeStateJson parses as one string: the engine's
+ *  string length limit (V8 0x1fffffe8 code units, JSC 2^31 - 1), which a
+ *  UTF-8 byte count never undercounts. A bigger slot goes through
+ *  getStateJson, as it would after the string failed to build. */
+const MAX_PARSED_STATE_BYTES = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined' ? 2 ** 31 - 1 : 0x1fffffe8;
+
 export function readWholeStateJson(store: JsStore, stateId: string): unknown {
   const raw = (store as { getState?: (id: string) => Buffer | null }).getState;
   if (typeof raw !== 'function') return store.getStateJson(stateId);
   const bytes = raw.call(store, stateId);
   if (bytes === null || bytes === undefined) return null;
-  if (bytes.length === 0) return store.getStateJson(stateId);
+  if (bytes.length === 0 || bytes.length > MAX_PARSED_STATE_BYTES) return store.getStateJson(stateId);
   try {
     return JSON.parse(bytes.toString('utf8'));
   } catch {

@@ -54,6 +54,11 @@ describe('readWholeStateJson', () => {
     };
     assert.deepStrictEqual(readWholeStateJson(stub as never, 's'), [1, 2]);
     assert.equal(jsonReads, 1);
+    // A slot past the engine's string limit isn't turned into one string.
+    const huge = { length: 2 ** 31, toString: () => { throw new Error('built a string'); } };
+    const big = { getState: () => huge, getStateJson: () => { jsonReads++; return ['big']; } };
+    assert.deepStrictEqual(readWholeStateJson(big as never, 's'), ['big']);
+    jsonReads--;
     const empty = { getState: () => Buffer.alloc(0), getStateJson: () => { jsonReads++; return []; } };
     assert.deepStrictEqual(readWholeStateJson(empty as never, 's'), []);
     assert.equal(jsonReads, 2);
