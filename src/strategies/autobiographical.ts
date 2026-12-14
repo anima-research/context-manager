@@ -14587,10 +14587,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               const cuts: number[] = [];
               for (let i = a; i < b; i = groupEnd(i) + 1) { const e = groupEnd(i); if (e < b) cuts.push(e); }
               if (cuts.length === 0) {
-                // The whole range is one indivisible tool round: never split a
-                // tool call from its results. Opted in, mark a round the model
-                // refused instead; any other answer (a tool call, a truncation,
-                // nothing) leaves the chunk to quarantine, where it can be retried.
+                // One indivisible tool round. Only a refusal gets a placeholder; any
+                // other answer leaves the chunk to quarantine, where it can be retried.
                 if (this.config.compressionSplitToolRoundPlaceholder !== true || outcome !== 'refusal') return false;
                 const ids = subset.map((m) => m.id).join(', ');
                 // Tool names are structural (set by the call), so they may be named.

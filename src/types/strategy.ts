@@ -2793,14 +2793,9 @@ export interface AutobiographicalConfig {
    */
   compressionSplitPlaceholder?: boolean;
   /**
-   * With compressionSplitFallback: when a piece that is one indivisible tool round spanning two
-   * or more messages (a tool call and its results, which are never split apart) is refused,
-   * put an operator-authored placeholder naming the round's tools and every message id in its
-   * place, so the rest of the chunk can still be stitched into an L1 (the originals stay in the
-   * record). Only a refusal: a round answered with a tool call, a truncated or an empty answer
-   * leaves the chunk to quarantine, as without the option. A cycle bundled into one message is
-   * compressionSplitPlaceholder's. Needs at least one folded piece elsewhere in the chunk.
-   * Independent of compressionSplitPlaceholder. Off by default.
+   * With compressionSplitFallback: a refused piece that is one indivisible tool round of two or
+   * more messages is replaced by an operator-authored placeholder naming its tools and message
+   * ids (the originals stay in the record), instead of sending the chunk to quarantine. Off by default.
    */
   compressionSplitToolRoundPlaceholder?: boolean;
   /** Split-stitch: max sub-calls per chunk (default 40). */
