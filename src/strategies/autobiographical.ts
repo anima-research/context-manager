@@ -5711,25 +5711,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       ?? this.recutQuarantineFor(projection, record);
   }
 
-  /**
-   * Whether a chunk grown over a refused chunk stays held: a strategy whose
-   * rebuilds recompute its chunk boundaries (KnowledgeStrategy) can cut a
-   * chunk that holds every message of one the model refused and more, which
-   * gives it a new source hash over the whole refused request. Such a chunk
-   * is held raw, rather than send the refused messages again. A recut that
-   * takes only part of a refused chunk is sent as before, with the rest of
-   * the refused chunk left out of its request. Off for strategies whose
-   * chunks keep their boundaries.
-   */
+  /** A strategy that recuts its chunks at rebuild can cut one over every
+   *  message of a refused chunk, under a new source hash; when true, such a
+   *  chunk stays held raw rather than resend the refused messages. */
   protected get holdsRecutQuarantinedChunks(): boolean {
     return false;
   }
 
-  /** Whether the chunk of `ids` holds every message of a quarantine on
-   *  another source hash (holdsRecutQuarantinedChunks). A record without ids
-   *  can't show it. */
+  /** Whether the chunk of `ids` holds every message of a quarantine on another source hash. */
   private recutQuarantined(ids: readonly MessageId[], hash: string, heldHash: string, heldIds: readonly MessageId[] | undefined): boolean {
-    if (!this.holdsRecutQuarantinedChunks || hash === heldHash || !heldIds?.length) return false;
+    if (hash === heldHash || !heldIds?.length) return false;
     const own = new Set(ids);
     return heldIds.every((id) => own.has(id));
   }
@@ -5745,7 +5736,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.recutQuarantined(ids, record.chunkSourceHash, active.record.chunkSourceHash, active.record.sourceIds));
   }
 
-  /** Whether the quarantine holds `chunk` (`quarantined`: quarantinedChunkSources). */
+  /** `quarantined`: quarantinedChunkSources. */
   private chunkQuarantined(chunk: Chunk, quarantined: ReadonlyMap<string, readonly MessageId[] | undefined>): boolean {
     const ids = chunk.messages.map((m) => m.id);
     const hash = sha256Json(ids);

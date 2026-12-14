@@ -8,12 +8,7 @@ import { ContextManager, KnowledgeStrategy } from '../src/index.js';
 import type { Chunk } from '../src/strategies/autobiographical.js';
 import type { StrategyContext } from '../src/types/index.js';
 
-// KnowledgeStrategy cuts its chunks again from the messages at every
-// rebuild, so a chunk the compression model refused can come back grown: a
-// new source hash over every refused message. The exact-hash
-// quarantine didn't hold it, and the refused messages went to the model
-// again, to be refused again, once for each new cut. (A recut over part of a refused chunk is still sent:
-// quarantined-span.test.ts.)
+// A recut over part of a refused chunk is still sent: quarantined-span.test.ts.
 
 const dir = mkdtempSync(join(tmpdir(), 'knowledge-recut-quarantine-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
