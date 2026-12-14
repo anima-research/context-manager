@@ -1,10 +1,3 @@
-/**
- * inheritCalibration: a context built from a copy of another agent's
- * messages (a fork) starts at that agent's multiplier, where its own store
- * has no calibration yet. Without it the fork priced the copy at 1, and a
- * copy its parent measured at 0.63 came out over the fork's budget.
- */
-
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
 import { mkdtempSync, rmSync } from 'node:fs';
