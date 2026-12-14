@@ -266,13 +266,13 @@ describe('source-only L1 compression', () => {
       change(fx.manager);
       await fx.strategy.run(fx.target, managerContext(fx.manager));
       assert.equal(calls.length, 1);
-      return calls[0]!.system;
+      return Object.prototype.hasOwnProperty.call(calls[0], 'system') ? calls[0]!.system : 'no system key';
     }
     assert.equal(await mintSystem(() => {}), 'resident identity', 'setup: the mint is served the system prompt');
     assert.equal(await mintSystem((m) => m.setSystemPrompt('')), 'resident identity', 'setSystemPrompt ignores an empty value');
     assert.equal(await mintSystem((m) => m.replaceSystemPrompt('new identity')), 'new identity');
-    assert.equal(await mintSystem((m) => m.replaceSystemPrompt(undefined)), undefined, 'cleared: no system prompt is served');
-    assert.equal(await mintSystem((m) => m.replaceSystemPrompt('')), undefined, 'an empty value clears too');
+    assert.equal(await mintSystem((m) => m.replaceSystemPrompt(undefined)), 'no system key', 'cleared: no system prompt is served');
+    assert.equal(await mintSystem((m) => m.replaceSystemPrompt('')), 'no system key', 'an empty value clears too');
   });
 
   it('FINAL FALLBACK SHAPE: stale cache_control sanitation matches legacy direct source-only', async () => {
