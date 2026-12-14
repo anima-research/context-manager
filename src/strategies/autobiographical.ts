@@ -14461,6 +14461,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // instructions differ: source-only-final takes the reading instruction, and a piece
           // always the compression one.
           const fold = async (a: number, b: number, attempt = true): Promise<boolean> => {
+            let outcome: string | undefined;
             if (abortReason) return false;
             const subset = chunk.messages.slice(a, b + 1);
             if (attempt) {
@@ -14532,6 +14533,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               return false;
             }
             const assessment = this.assessFallbackCompressionResponse(res);
+            outcome = assessment.outcome;
             const trace = attemptTraces[attemptTraces.length - 1]!;
             {
               const r = res as { usage?: { inputTokens?: number; outputTokens?: number }; details?: { usage?: { cacheCreationTokens?: number; cacheReadTokens?: number } } } | undefined;
@@ -14586,10 +14588,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               for (let i = a; i < b; i = groupEnd(i) + 1) { const e = groupEnd(i); if (e < b) cuts.push(e); }
               if (cuts.length === 0) {
                 // The whole range is one indivisible tool round: never split a
-                // tool call from its results. Opted in, mark the round instead.
-                if (this.config.compressionSplitToolRoundPlaceholder !== true) return false;
+                // tool call from its results. Opted in, mark a round the model
+                // refused instead; any other answer (a tool call, a truncation,
+                // nothing) leaves the chunk to quarantine, where it can be retried.
+                if (this.config.compressionSplitToolRoundPlaceholder !== true || outcome !== 'refusal') return false;
                 const ids = subset.map((m) => m.id).join(', ');
-                const ph = `[Operator note — not the resident's words: one preserved tool exchange at this point (message ids ${ids}) was not summarized in this entry; its exact source remains in the record.]`;
+                // Tool names are structural (set by the call), so they may be named.
+                const tools = [...new Set(subset.flatMap((m) => m.content.flatMap((b) => (b.type === 'tool_use' ? [b.name] : []))))];
+                const ph = `[Operator note — not the resident's words: one preserved tool exchange${tools.length > 0 ? ` (${tools.join(', ')})` : ''} at this point (message ids ${ids}) was not summarized in this entry; its exact source remains in the record.]`;
                 parts.push({ range: [a, b], kind: 'placeholder', toolRound: true, tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
                 return true;
               }

@@ -2793,12 +2793,13 @@ export interface AutobiographicalConfig {
    */
   compressionSplitPlaceholder?: boolean;
   /**
-   * With compressionSplitFallback: when a piece that is one indivisible tool round (a tool call
-   * and its results, which are never split apart) still refuses, put an
-   * operator-authored placeholder naming every message id of the round in its
-   * place, so the rest of the chunk can still be stitched into an L1 (the
-   * originals stay in the record). Without it, such a chunk falls through to
-   * quarantine. Needs at least one folded piece elsewhere in the chunk.
+   * With compressionSplitFallback: when a piece that is one indivisible tool round spanning two
+   * or more messages (a tool call and its results, which are never split apart) is refused,
+   * put an operator-authored placeholder naming the round's tools and every message id in its
+   * place, so the rest of the chunk can still be stitched into an L1 (the originals stay in the
+   * record). Only a refusal: a round answered with a tool call, a truncated or an empty answer
+   * leaves the chunk to quarantine, as without the option. A cycle bundled into one message is
+   * compressionSplitPlaceholder's. Needs at least one folded piece elsewhere in the chunk.
    * Independent of compressionSplitPlaceholder. Off by default.
    */
   compressionSplitToolRoundPlaceholder?: boolean;
