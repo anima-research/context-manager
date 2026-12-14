@@ -191,4 +191,82 @@ describe('MessageStore — materialized cache write-through & revalidation', () 
     manager.addMessage('user', textBlock('d'));
     assert.deepEqual(texts(manager), ['a', 'b', 'd'], 'append on the fork');
   });
+
+  // A branch cut at the slot's newest message holds exactly the cached
+  // messages, so switching to it keeps the materialized cache instead of
+  // re-reading the whole slot (getStateJson): on a 275k-message resident
+  // each such switch blocked the loop for 1.3-1.9 s (a suppress cuts one).
+  function countFullReads(manager: ContextManager): { reads: number } {
+    const store = manager.getStore() as unknown as { getStateJson: (id: string) => unknown };
+    const counter = { reads: 0 };
+    const original = store.getStateJson.bind(store);
+    store.getStateJson = (id: string) => {
+      if (id.endsWith('messages')) counter.reads++;
+      return original(id);
+    };
+    return counter;
+  }
+
+  it('a switch to a branch cut at the head keeps the cache, and writes after it stay per-branch', async () => {
+    const manager = await openManager();
+    const main = manager.currentBranch().name;
+    manager.addMessage('user', textBlock('a'));
+    manager.addMessage('user', textBlock('b'));
+    const head = manager.addMessage('user', textBlock('c'));
+    assert.deepEqual(texts(manager), ['a', 'b', 'c'], 'warm the cache');
+    const counter = countFullReads(manager);
+
+    manager.branchAt(head, 'at-head');
+    await manager.switchBranch('at-head');
+    assert.deepEqual(texts(manager), ['a', 'b', 'c'], 'the branch at the head holds every message');
+    assert.equal(counter.reads, 0, 'no full re-read for a branch at the same slot head');
+
+    // Writes on the new branch go through the re-homed cache.
+    manager.addMessage('user', textBlock('d'));
+    const second = manager.queryMessages({}).messages[1]!;
+    manager.removeMessage(second.id);
+    assert.deepEqual(texts(manager), ['a', 'c', 'd'], 'append and removal on the new branch');
+
+    // The branch it came from never saw them.
+    await manager.switchBranch(main);
+    assert.deepEqual(texts(manager), ['a', 'b', 'c'], 'the original branch is unchanged');
+    await manager.switchBranch('at-head');
+    assert.deepEqual(texts(manager), ['a', 'c', 'd'], 'and the new one kept its writes');
+  });
+
+  it('a branch cut before the head is still read in full', async () => {
+    const manager = await openManager();
+    manager.addMessage('user', textBlock('a'));
+    const cut = manager.addMessage('user', textBlock('b'));
+    manager.addMessage('user', textBlock('c'));
+    assert.deepEqual(texts(manager), ['a', 'b', 'c']);
+    const counter = countFullReads(manager);
+    manager.branchAt(cut, 'earlier');
+    await manager.switchBranch('earlier');
+    assert.deepEqual(texts(manager), ['a', 'b']);
+    assert.ok(counter.reads >= 1, 'another head means another value: re-read');
+  });
+
+  it('a cache that survives a reopen-free round trip across many head branches stays exact', async () => {
+    const manager = await openManager();
+    const expected: string[] = [];
+    let last = '';
+    for (let i = 0; i < 30; i++) {
+      last = manager.addMessage('user', textBlock(`m${i}`));
+      expected.push(`m${i}`);
+    }
+    assert.deepEqual(texts(manager), expected);
+    for (let k = 0; k < 5; k++) {
+      manager.branchAt(last, `hop-${k}`);
+      await manager.switchBranch(`hop-${k}`);
+      last = manager.addMessage('user', textBlock(`hop${k}`));
+      expected.push(`hop${k}`);
+      assert.deepEqual(texts(manager), expected, `after hop ${k}`);
+    }
+    // A fresh manager on the same store reads the same thing from disk.
+    await manager.close();
+    const reopened = await openManager();
+    await reopened.switchBranch('hop-4');
+    assert.deepEqual(texts(reopened), expected, 'disk agrees with the re-homed cache');
+  });
 });

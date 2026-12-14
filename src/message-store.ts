@@ -420,6 +420,7 @@ export class MessageStore {
         writeVersion: slotRevision(store, this.stateId),
         writeCount: currentWriteVersion(store, this.stateId),
         gapCount: currentGapCount(store, this.stateId),
+        exact: true,
       };
       // The id index is rebuilt from the seeded array on first lookup
       // (indexBranchId starts unset), and the native history indexes are
@@ -648,6 +649,11 @@ export class MessageStore {
     writeCount: number;
     /** sharedGapCounts at that point: an uncounted write seen since makes the cache rebuild-only. */
     gapCount: number;
+    /** Whether `internals` is exactly the slot's value at `writeVersion`.
+     *  False after an edit or removal wrote through a cache that wasn't
+     *  current (the stamp stays where it was, the array moved): such a
+     *  cache is never re-homed onto another branch. */
+    exact: boolean;
   } | null = null;
 
   /**
@@ -998,7 +1004,7 @@ export class MessageStore {
       // (see deriveOnto) would stop sharing them. Only when the cache was
       // current before the write: a sibling instance's earlier edit must
       // still force the rebuild it is owed.
-      if (cacheWasCurrent) { this.allCache.writeVersion = slotRevision(this.store, this.stateId); this.allCache.writeCount = currentWriteVersion(this.store, this.stateId); }
+      if (cacheWasCurrent) { this.allCache.writeVersion = slotRevision(this.store, this.stateId); this.allCache.writeCount = currentWriteVersion(this.store, this.stateId); } else this.allCache.exact = false;
     } else {
       this.allCache = null;
     }
@@ -1044,7 +1050,7 @@ export class MessageStore {
       this.allCache.internals.splice(index, 1);
       this.allCache.sequence = this.store.currentSequence();
       // See edit(): stamp our own write so it does not cost a full rebuild.
-      if (cacheWasCurrent) { this.allCache.writeVersion = slotRevision(this.store, this.stateId); this.allCache.writeCount = currentWriteVersion(this.store, this.stateId); }
+      if (cacheWasCurrent) { this.allCache.writeVersion = slotRevision(this.store, this.stateId); this.allCache.writeCount = currentWriteVersion(this.store, this.stateId); } else this.allCache.exact = false;
     } else {
       this.allCache = null;
     }
@@ -2177,6 +2183,24 @@ export class MessageStore {
             ? `writeVersion ${this.allCache.writeVersion}→${writeVersion}`
             : 'revalidate-fail';
     }
+    // A branch switch to a branch whose slot sits at the same chain head as
+    // the cache (a branch just cut at the head, as a suppress or a fork cuts
+    // one, or a return to a branch that hasn't moved) holds the same
+    // messages: chronicle's slot revision is the log offset of the slot's
+    // newest record, and a slot's value is a function of that record's
+    // chain, which chronicle's own caches share between branches the same
+    // way. Re-home the cache to the branch and stamp it exactly as a rebuild
+    // here would, instead of re-materializing the whole slot (1.3-1.9 s per
+    // switch on a 275k-message resident).
+    if (this.allCache && this.allCache.branchId !== branchId && this.allCache.writeVersion === writeVersion
+      && this.allCache.exact && hasSlotRevision(this.store)) {
+      this.allCache.branchId = branchId;
+      this.allCache.sequence = sequence;
+      this.allCache.writeCount = currentWriteVersion(this.store, this.stateId);
+      this.allCache.gapCount = currentGapCount(this.store, this.stateId);
+      cacheDiag(`getAllInternal re-homed (branch→${branchId}, same slot head) stateId=${this.stateId} kept ${this.allCache.internals.length}`, this.log);
+      return this.allCache.internals;
+    }
     if (this.allCache && this.allCache.branchId === branchId && this.allCache.writeVersion === writeVersion) {
       if (this.allCache.sequence === sequence) {
         return this.allCache.internals;
@@ -2265,7 +2289,7 @@ export class MessageStore {
     const state = this.store.getStateJson(this.stateId);
     const internals =
       !state || !Array.isArray(state) ? [] : (state as StoredMessageInternal[]);
-    this.allCache = { branchId, sequence, internals, writeVersion, writeCount, gapCount: currentGapCount(this.store, this.stateId) };
+    this.allCache = { branchId, sequence, internals, writeVersion, writeCount, gapCount: currentGapCount(this.store, this.stateId), exact: true };
     cacheDiag(`getAllInternal MISS (${missReason}) stateId=${this.stateId} rebuilt ${internals.length} in ${Date.now() - _t}ms`, this.log);
     return internals;
   }
