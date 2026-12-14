@@ -47,7 +47,7 @@ import type {
   SummaryTextEdit,
 } from '../types/index.js';
 import { DEFAULT_AUTOBIOGRAPHICAL_CONFIG } from '../types/index.js';
-import { getSummaryParentId, NoFoldPlanToPreviewError } from '../types/strategy.js';
+import { getSummaryParentId, NoFoldPlanToPreviewError, UNNAMED_VIEW_FILTER_ID } from '../types/strategy.js';
 import {
   adjacentRuns, carriesAtLevel, carriesItsSource, frontierEnds, holesBeside, isMergeAuthorizationRefusal, mergeGroupProblem, mergeLeafLineageProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf,
   projectLadder, queuedMergeRuns, runGroups, runsAtLevel, strandedIn,
@@ -1382,6 +1382,27 @@ export class StoreTopologyError extends Error {
   }
 }
 
+/**
+ * Thrown by an open whose strategy has no view filter, or one under another
+ * `viewFilterId`, on a store that recorded it was folded under the filter
+ * `recordedId`. Summaries written under the filter skip the rows it hid;
+ * read without it they look non-contiguous and the load would demote them.
+ * The open throws before it reads or writes anything of the strategy's
+ * state, so nothing is demoted: reopen with the filter (and its id).
+ */
+export class ViewFilterFoldError extends Error {
+  constructor(readonly recordedId: string, readonly currentId: string | null) {
+    super(
+      `this store was folded under the strategy view filter "${recordedId}" but this open has ` +
+        (currentId === null ? 'no strategy view filter' : `the strategy view filter "${currentId}"`) +
+        `: reading its summaries without that filter would demote the ones that span the hidden rows. ` +
+        `Reopen it with the filter "${recordedId}" (viewFilter and viewFilterId on the strategy). ` +
+        `Nothing was demoted or written.`,
+    );
+    this.name = 'ViewFilterFoldError';
+  }
+}
+
 function isCanonicalQuarantineKey(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 }
@@ -2444,6 +2465,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   get maxMessageTokens(): number { return this.config.maxMessageTokens; }
 
+  /** ContextStrategy.viewFilter: a host sets it before the manager opens. */
+  declare viewFilter?: (message: StoredMessage) => boolean;
+  /** ContextStrategy.viewFilterId: names `viewFilter` in the store's record of it. */
+  declare viewFilterId?: string;
+
   protected config: AutobiographicalConfig;
   /**
    * Which layer supplied each effective config key — 'library-default' or
@@ -2695,6 +2721,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get compressionRefusalQuarantineLedgerStateId(): string {
     return `${this.ns}/autobio:compression-refusal-quarantine-events`;
   }
+  /** `{ filterId }`: the store was folded under the strategy's view filter of that id. */
+  protected get viewFilterFoldStateId(): string { return `${this.ns}/autobio:view-filter-fold`; }
   protected get compressionFamilyProgressStateId(): string {
     return `${this.ns}/autobio:compression-family-progress`;
   }
@@ -3631,6 +3659,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.registerStates();
       if (abortIfStale()) return;
+      // Before the load, which repairs and writes, and before the audit,
+      // which demotes: a store folded under a filter this open lacks is refused.
+      this.checkViewFilterFold(ctx);
       this.loadPersistedState();
       if (abortIfStale()) return;
       await this.deliverPendingCompressionQuarantineAlerts(sourceBranch);
@@ -3987,6 +4018,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     });
     registerState({
       id: this.compressionFamilyProgressStateId,
+      strategy: 'snapshot',
+    });
+    registerState({
+      id: this.viewFilterFoldStateId,
       strategy: 'snapshot',
     });
     // Adaptive-resolution state slots — only registered when the flag is on
@@ -8586,6 +8621,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         );
       }
       this.rebuildChunks(ctx.messageStore);
+    }
+  }
+
+  /**
+   * Refuse a store folded under a strategy view filter that this open
+   * lacks, or has under another id; record the filter on a store that
+   * doesn't say (a first boot, or one folded before the record existed).
+   * An audit-only open writes nothing, so it records nothing.
+   */
+  private checkViewFilterFold(ctx: StrategyContext): void {
+    const store = this.store;
+    if (!store) return;
+    const own = typeof this.viewFilter === 'function'
+      ? (this.viewFilterId ?? UNNAMED_VIEW_FILTER_ID)
+      : undefined;
+    const currentId = own ?? ctx.inheritedViewFilterId ?? null;
+    const raw = store.getStateJson(this.viewFilterFoldStateId) as { filterId?: unknown } | null;
+    const recorded = raw && typeof raw.filterId === 'string' ? raw.filterId : null;
+    if (recorded !== null) {
+      if (currentId !== recorded) throw new ViewFilterFoldError(recorded, currentId);
+      return;
+    }
+    if (currentId !== null && !this.config.auditOnly) {
+      store.setStateJson(this.viewFilterFoldStateId, { filterId: currentId });
     }
   }
 

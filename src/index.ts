@@ -39,6 +39,7 @@ export { DEFAULT_DREAM_RECALL_RULE, dreamRecallRuleText } from './dream-recall.j
  * `viewFilter` (ContextStrategy.viewFilter) with its own: a host that sets
  * one can check for this export and warn when the installed copy predates it.
  */
+export { UNNAMED_VIEW_FILTER_ID } from './types/strategy.js';
 export const STRATEGY_VIEW_FILTER = true as const;
 export { AutobiographicalStrategy, type AutobiographicalProgressSnapshot, type Chunk } from './strategies/autobiographical.js';
 export { KnowledgeStrategy } from './strategies/knowledge.js';
@@ -55,7 +56,7 @@ export type { ConfigLayer, ConfigResolutionSemantics, EffectiveConfigReport } fr
 export { OverBudgetError, UncoveredDropError } from './adaptive/picker.js';
 export type { OverBudgetClearedBy } from './adaptive/picker.js';
 export { CompressionWithdrawn } from './compression-withdrawn.js';
-export { StoreTopologyError, type TopologyViolation } from './strategies/autobiographical.js';
+export { StoreTopologyError, ViewFilterFoldError, type TopologyViolation } from './strategies/autobiographical.js';
 export { planTopologyRepair, type RepairPlan, type RepairInputs, type RepairOptions } from './repair/topology.js';
 export type { OverBudgetDiagnostics, OverBudgetRawPin } from './adaptive/picker.js';
 

@@ -54,7 +54,7 @@ import {
 } from './types/index.js';
 import type { DerivationManifestOptions, ExternalMemoryProvenance, ExternalMemoryStrategy, MemoryWorkItem, MemoryWorkTarget, SummaryTextEdit } from './types/index.js';
 import { isStateExistsFor } from './state-registration.js';
-import { NoFoldPlanToPreviewError } from './types/strategy.js';
+import { NoFoldPlanToPreviewError, UNNAMED_VIEW_FILTER_ID } from './types/strategy.js';
 import type { RenderStats } from './types/index.js';
 import { overRequestLimit, refuseUnreadableRequestLimit, requestOverheadContent } from './request-limit.js';
 import { MessageStore, MessageStoreEvent, MessageStoreListener, MessageWindow, MessageWindowOptions } from './message-store.js';
@@ -3051,6 +3051,9 @@ export class ContextManager {
       // while it is current and is of the record the child's chain ends at;
       // otherwise the child reads its own branch when it first asks.
       if (atHead) derived.windowIndex.seedFrom(this.windowIndex);
+      if (options.viewFilter === undefined && typeof this.strategy.viewFilter === 'function') {
+        derived.inheritedViewFilterId = this.strategy.viewFilterId ?? UNNAMED_VIEW_FILTER_ID;
+      }
       derived.now = this.now;
       derived.slots = { ...this.slots, auxiliaryNamespaces: [...this.slots.auxiliaryNamespaces] };
       derived.toolDefinitions = this.toolDefinitions;
@@ -4820,6 +4823,9 @@ export class ContextManager {
     if (text && text.length > 0) this.systemPrompt = text;
   }
 
+  /** Set by derive when the child took the parent strategy's filter as its own: that filter's id. */
+  private inheritedViewFilterId: string | undefined;
+
   private createStrategyContext(): StrategyContext {
     const self = this;
     return {
@@ -4830,6 +4836,7 @@ export class ContextManager {
       currentSequence: this.store.currentSequence(),
       store: this.store,
       namespace: this.strategyNamespace,
+      inheritedViewFilterId: this.inheritedViewFilterId,
       // Live getter, not a snapshot: strategies capture a ctx object once and
       // reuse it across a long-running drain (driveSpeculativeDrain recurses
       // with the same ctx). A snapshot taken before the session's first

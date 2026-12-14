@@ -155,6 +155,13 @@ export interface StrategyContext {
    */
   messageStore: MessageStoreView;
   /**
+   * Set by a derived manager that took its parent strategy's view filter as
+   * its own (`derive` without a `viewFilter`): the id that filter was
+   * recorded under. A strategy that records the filter it folded under
+   * counts it as present, so a child doesn't refuse the state it inherited.
+   */
+  inheritedViewFilterId?: string;
+  /**
    * The agent's window index (optional: a context a caller builds by hand
    * has none, which a strategy reads as legacy mode). A ContextManager
    * gives its own, live.
@@ -237,6 +244,9 @@ export interface ReadinessState {
   waitingDescription?: string;
 }
 
+/** The id a strategy's view filter is recorded under when it has no `viewFilterId`. */
+export const UNNAMED_VIEW_FILTER_ID = 'unnamed';
+
 /**
  * Pluggable strategy for context management.
  * Strategies control how context is selected, compressed, and maintained.
@@ -266,11 +276,30 @@ export interface ContextStrategy {
    * or last source the filter later hides is permanently unmergeable: merging
    * leaves it out and splits the merge run around it. This also holds when
    * the filter is first set at a restart.
+   * Never remove or narrow the filter on a store folded under it, and don't
+   * downgrade it: the summaries skip the hidden rows, and read without the
+   * filter they look non-contiguous and are demoted. A strategy that records
+   * its filter (see `viewFilterId`) refuses such an open; 0.30.0 and earlier
+   * can't, and would demote them.
    * A derived manager (`derive`) builds its own strategy, but unless it is
    * given a view of its own it reads through this one's filter, composed
    * with the manager's, as its parent does.
    */
   viewFilter?: (message: StoredMessage) => boolean;
+  /**
+   * A name for `viewFilter`, since a predicate can't be stored. A strategy
+   * that folds records, in its own state, that it folded under its filter
+   * and this id (AutobiographicalStrategy does); a later open whose strategy
+   * has no filter, or one with another id, is refused with
+   * `ViewFilterFoldError` before it changes anything, since reading the
+   * summaries without the filter would demote those that span the hidden
+   * rows. A filter set without an id is recorded as `"unnamed"`. Keep the id
+   * for as long as the filter's meaning is the same; give a new one when it
+   * changes on purpose. Never remove or narrow the filter, or downgrade to a
+   * version that predates this check (0.30.0 can't tell), on a store folded
+   * under it.
+   */
+  viewFilterId?: string;
   /** Strategy name for identification */
   readonly name: string;
 

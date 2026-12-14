@@ -13,3 +13,13 @@
   tells is retold as their account in the third person ("Ada said they dreamt
   that..."), never as a fact. A host gives another language or label as its
   own string. Unset, requests are unchanged.
+- `ContextStrategy.viewFilterId` names the strategy's `viewFilter`, and
+  `AutobiographicalStrategy` records in its namespace
+  (`autobio:view-filter-fold`) that the store was folded under its filter
+  (`"unnamed"` when it has no id). An open with no strategy filter, or another
+  id, throws `ViewFilterFoldError` naming the recorded id before it loads or
+  demotes anything, since the summaries written under the filter skip the
+  hidden rows and would otherwise be demoted as non-contiguous. A store folded
+  under a filter before this release gets the record on its first open. Do
+  not remove or narrow the filter, or downgrade, on a store folded under it:
+  0.30.0 has no such check and would demote the summaries.
