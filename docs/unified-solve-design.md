@@ -702,13 +702,25 @@ model, or cached.
   historyEnd, changedLeaves: [{leafId, repHash, level, lastChangedSeq}]}`.
   Deltas carry only appended, removed, or changed leaves; a periodic full
   snapshot (configured cadence / max replay depth, tested) holds the whole
-  live-leaf representation map plus the current sequence. On disk the
-  snapshot is `format: 2` (#148): the leaf map as runs of consecutive leaves
-  sharing a representative (raw leaves as runs of `{raw, level,
-  lastChangedSeq}` whose `raw:<id>` hashes are derived on load), ids
-  gap-coded inside a run, and the head's change list the same way, so a write
-  costs bytes in the number of summaries presented, not messages; the earlier
-  one-entry-per-leaf shape is still read. Stability clocks
+  live-leaf representation map plus the current sequence. On disk the leaf
+  map is runs of consecutive leaves sharing a representative (raw leaves as
+  runs of `{raw, level, lastChangedSeq}` whose `raw:<id>` hashes are derived
+  on load), ids gap-coded inside a run, and each change list the same way
+  (#148). Since format 3 the map has a slot of its own, the leaf base
+  `${ns}/kvunified:presentation-leaf-base` (`{format: 3, receiptHash,
+  leafRuns}`: the table at that receipt). The receipt slot (`format: 3`)
+  carries the head, the cache reference, the base it builds on
+  (`leafBase.receiptHash`) and the change lists accepted since, oldest
+  first. A write is normally the receipt alone. A compaction, due once the
+  lists' bytes times their count pass twice the base's bytes (or at 256
+  lists), writes the table at the head to the base slot and then a receipt
+  with no lists. The store must keep the writes' order (a crash loses a
+  tail, never a write before a kept one), and every prefix of the sequence
+  restores the chain of its last receipt write: a base whose `receiptHash`
+  is the head's own is the table at the head, used as it is. A base that is
+  neither (another instance on the namespace compacted over it) restores as
+  a fresh chain with an error line. Formats 2 and the one-entry-per-leaf
+  shape are still read, and upgraded at the next write. Stability clocks
   are not per-leaf counters: `τ_i = currentSeq − lastChangedSeq_i`, so only
   changed leaves are written. **Commit semantics — single flight.** AF
   serializes turns per agent, so at most one provider-bound stream-lane

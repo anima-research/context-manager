@@ -175,6 +175,35 @@ test('kv-unified presentation commits only after acceptance and survives restart
   reopened.close();
 });
 
+test('a receipt whose leaf base another instance replaced reopens as a fresh chain, said, not as a store that will not open', async (t) => {
+  const errors: string[] = [];
+  const original = console.error.bind(console);
+  t.mock.method(console, 'error', (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.includes('presentation chain')) errors.push(line);
+    else original(...args);
+  });
+  const first = strategy();
+  const manager = await ContextManager.open({ path: STORE, strategy: first });
+  manager.addMessage('user', [{ type: 'text', text: 'hello continuity' }]);
+  await manager.compile({ maxTokens: 10_000, reserveForResponse: 0 }, undefined, { kvUnifiedImmutablePrefixHash: 'immutable-v1' });
+  first.beginKvUnifiedSubmission({ submissionId: 's1', requestHash: 'wire1', layoutHash: 'layout1' });
+  first.reportKvUnifiedAccepted({ submissionId: 's1', acceptedAt: 1, wireReceipt: wireReceiptFor('wire1', pendingOf(first).markers) });
+  assert.equal(receipts(first).head?.sequence, 1, 'premise: an accepted presentation');
+  // Another instance on this namespace compacts: the base slot now holds its table.
+  const slots = first as unknown as { writeStateJson(id: string, value: unknown): void; kvUnifiedLeafBaseStateId: string };
+  slots.writeStateJson(slots.kvUnifiedLeafBaseStateId, { format: 3, receiptHash: 'another-instance', leafRuns: [] });
+  manager.close();
+
+  const second = strategy();
+  const reopened = await ContextManager.open({ path: STORE, strategy: second });
+  assert.equal(receipts(second).head, null);
+  assert.equal(receipts(second).leaves.size, 0);
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /leaf base is the table at receipt another-instance.*starting a fresh presentation chain/);
+  reopened.close();
+});
+
 test('kv-unified failed submission clears single flight without committing', async () => {
   const selected = strategy();
   const manager = await ContextManager.open({ path: STORE, strategy: selected });
