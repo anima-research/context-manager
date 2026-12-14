@@ -154,9 +154,11 @@ Precedence:
    was, so `witnessedChunk` applies.
 3. A supplied template slot replaces that phase's built-in wording; omitted
    slots retain the existing default. `default` is the only accepted preset.
-4. `identityReminder`/`witnessedIdentityReminder` are appended at their
-   existing L1/merge sites, including custom instructions. Neither is added
-   to transition requests, matching existing behavior.
+4. `identityReminder`/`witnessedIdentityReminder`, and `dreamRecallRule` after
+   them, are appended at their existing L1/merge sites, including custom
+   instructions. Transition requests get neither the reminders nor the rule,
+   matching existing behavior, so a head-window reset can summarize a dream
+   in the head without it.
 
 The existing merge retry did not call ordinary `getMergeInstruction` or
 `getReadingMergeInstruction` overrides. It still does not; a new protected
