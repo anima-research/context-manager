@@ -2070,7 +2070,9 @@ export interface AutobiographicalConfig {
    * memory never turns a dream into a fact: whatever the material marks as a
    * dream is remembered as "I dreamt…". The rule is part of the request, so
    * setting or changing it starts a new request shape for the refusal
-   * quarantine, as a template change does.
+   * quarantine for L1 requests, as a template change does. A merge's
+   * quarantine record is keyed by its sources alone, so a merge quarantined
+   * before the rule was set isn't retried with it.
    */
   dreamRecallRule?: boolean | string;
   /**
