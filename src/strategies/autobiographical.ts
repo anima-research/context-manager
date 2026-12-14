@@ -10727,6 +10727,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     // selectHierarchical persists and enqueues nothing; what it leaves for
     // observers (render stats) select() restores for a dry run.
+    // The hierarchical path learns no calibration and loads none; a
+    // multiplier given by inheritCalibration prices it from the first select.
+    if (this._inheritedCalibration !== null) store.setTokenCalibration?.(this._inheritedCalibration);
     return this.withRoomForStubs(() => this.selectByWindowRule(store, () => this.selectHierarchical(store, budget), dryRun));
   }
 
@@ -18859,6 +18862,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  record's it came from, null for one without a stamp or for no record. */
   private _calibrationProvisional: { fromEpoch: number | null } | null = null;
 
+  /** A multiplier to start from where this strategy's store holds no
+   *  calibration record (inheritCalibration). */
+  private _inheritedCalibration: number | null = null;
+
+  /**
+   * Start this strategy's token estimates at another's calibration
+   * multiplier: for a context built from a copy of another agent's messages
+   * (a fork), whose own store has no calibration yet, so its first compile
+   * prices that copy as the other agent's last did instead of at 1. Under
+   * adaptive resolution it is provisional, as a multiplier with no sample
+   * behind it is: the first sample replaces it, and a persisted record of
+   * this store's own wins over it. The hierarchical path, which learns no
+   * multiplier, prices by it for every select. Clamped to the range the
+   * learner keeps. Call before the first compile.
+   */
+  inheritCalibration(multiplier: number): void {
+    if (!Number.isFinite(multiplier) || multiplier <= 0) {
+      throw new RangeError(`inheritCalibration needs a positive finite multiplier, got ${String(multiplier)}`);
+    }
+    this._inheritedCalibration = Math.min(CALIBRATION_CEILING, Math.max(0.6, multiplier));
+  }
+
   protected applyCalibration(): void {
     this._storeView?.setTokenCalibration?.(this._calibration);
   }
@@ -19183,6 +19208,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // first applied sample, or when two declared samples confirm and
           // mark the 1 (see CALIBRATION_PRICING_EPOCH).
         } else if (!fromNewerEpoch) {
+          if (this._inheritedCalibration !== null) this._calibration = this._inheritedCalibration;
           this._calibrationProvisional = { fromEpoch: null };
         }
       } catch {}
