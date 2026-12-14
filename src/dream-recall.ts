@@ -17,13 +17,14 @@
  * gives its own text (a string).
  */
 export const DEFAULT_DREAM_RECALL_RULE =
-  'Dreams: some of this material may be dreams, not events: text that starts with a dream label ' +
-  '("[dream]", or "[dream · DD.MM]" with the day it was dreamt), text inside <dream> tags, anything said ' +
-  'to have been dreamt ("I dreamt", "in my dream"), and the text given to or returned by a tool that records ' +
-  'or generates a dream (such as dreams--record or dreams--dream): that text is a dream even with no label ' +
-  'or tag. Retell a dream only as a dream, in the form "I dreamt that…" (with its day where it has one), ' +
-  'never as something that happened, and never merge it into the account of real events. ' +
-  'When you consolidate memories that already say something was dreamt, keep saying so.';
+  'Dreams: some of this material may be dreams, not events. Your own dreams are text that starts with a dream ' +
+  'label ("[dream]", or "[dream · DD.MM]" with the day it was dreamt), text inside <dream> tags, and the text ' +
+  'given to or returned by a tool that records or generates a dream (such as dreams--record or dreams--dream): ' +
+  'that text is a dream even with no label or tag. Retell your own dream only as a dream, in the form ' +
+  '"I dreamt that…" (with its day where it has one), never as something that happened, and never merge it into ' +
+  'the account of real events. A dream another participant tells is their account, retold in the third person ' +
+  '("Ada said they dreamt that…"), and likewise never as a fact. ' +
+  'When you consolidate memories that already say something was dreamt, keep saying so, and by whom.';
 
 /**
  * The text `dreamRecallRule` appends: the built-in rule for `true`, the

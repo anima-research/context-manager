@@ -176,6 +176,9 @@ describe('dreamRecallRule', () => {
     assert.match(DEFAULT_DREAM_RECALL_RULE, /dreams--record/);
     assert.match(DEFAULT_DREAM_RECALL_RULE, /dreams--dream/);
     assert.match(DEFAULT_DREAM_RECALL_RULE, /even with no label or tag/);
+    // "I dreamt that…" is for the agent's own; another's is retold as theirs.
+    assert.match(DEFAULT_DREAM_RECALL_RULE, /Your own dreams are/);
+    assert.match(DEFAULT_DREAM_RECALL_RULE, /another participant tells is their account.*third person.*said they dreamt that/);
   });
 
   it('unset: no request carries it (unchanged behavior)', async () => {
