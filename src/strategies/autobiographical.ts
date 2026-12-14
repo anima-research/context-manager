@@ -5707,7 +5707,52 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       compressionQuarantineCountsTowardShapeCap(active.record, record.chunkSourceHash, record.normalizedConfig));
     return projection.get(record.key)
       ?? sameRegime.find((active) => active.record.familyKey === record.familyKey)
-      ?? (sameRegime.length >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP ? sameRegime[0] : undefined);
+      ?? (sameRegime.length >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP ? sameRegime[0] : undefined)
+      ?? this.recutQuarantineFor(projection, record);
+  }
+
+  /**
+   * Whether a chunk grown over a refused chunk stays held: a strategy whose
+   * rebuilds recompute its chunk boundaries (KnowledgeStrategy) can cut a
+   * chunk that holds every message of one the model refused and more, which
+   * gives it a new source hash over the whole refused request. Such a chunk
+   * is held raw, rather than send the refused messages again. A recut that
+   * takes only part of a refused chunk is sent as before, with the rest of
+   * the refused chunk left out of its request. Off for strategies whose
+   * chunks keep their boundaries.
+   */
+  protected get holdsRecutQuarantinedChunks(): boolean {
+    return false;
+  }
+
+  /** Whether the chunk of `ids` holds every message of a quarantine on
+   *  another source hash (holdsRecutQuarantinedChunks). A record without ids
+   *  can't show it. */
+  private recutQuarantined(ids: readonly MessageId[], hash: string, heldHash: string, heldIds: readonly MessageId[] | undefined): boolean {
+    if (!this.holdsRecutQuarantinedChunks || hash === heldHash || !heldIds?.length) return false;
+    const own = new Set(ids);
+    return heldIds.every((id) => own.has(id));
+  }
+
+  private recutQuarantineFor(
+    projection: Map<string, ActiveCompressionQuarantine>,
+    record: CompressionRefusalQuarantineRecord,
+  ): ActiveCompressionQuarantine | undefined {
+    if (!this.holdsRecutQuarantinedChunks || !isIdList(record.sourceIds)) return undefined;
+    const ids = record.sourceIds;
+    return [...projection.values()].find((active) =>
+      active.record.normalizedConfig?.accountingVersion === COMPRESSION_BUDGET_ACCOUNTING_VERSION &&
+      this.recutQuarantined(ids, record.chunkSourceHash, active.record.chunkSourceHash, active.record.sourceIds));
+  }
+
+  /** Whether the quarantine holds `chunk` (`quarantined`: quarantinedChunkSources). */
+  private chunkQuarantined(chunk: Chunk, quarantined: ReadonlyMap<string, readonly MessageId[] | undefined>): boolean {
+    const ids = chunk.messages.map((m) => m.id);
+    const hash = sha256Json(ids);
+    if (quarantined.has(hash)) return true;
+    if (!this.holdsRecutQuarantinedChunks) return false;
+    for (const [heldHash, heldIds] of quarantined) if (this.recutQuarantined(ids, hash, heldHash, heldIds)) return true;
+    return false;
   }
 
   private appendCompressionQuarantineEvent(
@@ -7524,7 +7569,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!chunk || chunk.compressed) continue;
         if (this.toolsDeferredChunks.has(this.chunkKey(chunk)) || deferredForTools(chunk)) continue;
         if (this.chunkHasHeldMessage(chunk, blocked)) break;
-        if (quarantined.has(sha256Json(chunk.messages.map((m) => m.id)))) continue;
+        if (this.chunkQuarantined(chunk, quarantined)) continue;
         total += Math.max(0, this.chunkRelief(chunk, expected));
       }
     }
@@ -17166,7 +17211,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // model or a readable quarantine the walk stops here whatever it says:
       // going on could count work behind a chunk tick throws at.
       if (!modelled || quarantined === undefined) return false;
-      if (!countsL1 || deferredForTools(chunk) || quarantined.has(sha256Json(chunk.messages.map((m) => m.id))) || foldsNothing(chunk)) continue;
+      if (!countsL1 || deferredForTools(chunk) || this.chunkQuarantined(chunk, quarantined) || foldsNothing(chunk)) continue;
       return true;
     }
     return mergeCounts;
