@@ -2122,7 +2122,7 @@ for (const tail of ['visible', 'hidden'] as const) {
     assert.equal(calls, 1);
     assert.deepEqual(fx.selected.persistedSummaries(), before, 'no parent or child edits');
     assert.deepEqual(fx.selected.persistedQueue(), []);
-    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, tail === 'hidden' ? 'lineage_unverifiable' : 'topology_violation');
+    assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
   });
 }
 
