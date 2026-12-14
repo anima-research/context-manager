@@ -76,7 +76,7 @@ import type {
   CompressionQuarantineBinding, CompressionQuarantineInspection, CompressionQuarantineRecordView,
   CompressionQuarantineReleaseSelection, CompressionQuarantineReleaseResult,
 } from '../types/compression-quarantine.js';
-import { Picker, OverBudgetError, UncoveredDropError, type OverBudgetClearedBy, type OverBudgetDiagnostics, type OverBudgetRawPin, type PickerChunk, type PickerInputs, type PickerResult } from '../adaptive/picker.js';
+import { Picker, accountFrontier, OverBudgetError, UncoveredDropError, type OverBudgetClearedBy, type OverBudgetDiagnostics, type OverBudgetRawPin, type PickerChunk, type PickerInputs, type PickerResult } from '../adaptive/picker.js';
 import { noRoomUnderRequestLimit, requestOverheadContent } from '../request-limit.js';
 import { FlatProfileStrategy } from '../adaptive/strategies/flat-profile.js';
 import { KvStableStrategy } from '../adaptive/strategies/kv-stable.js';
@@ -11497,7 +11497,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     positions: Map<string, Int32Array>;
   } | null = null;
 
-  protected assertFullCoverage(entries: ContextEntry[], messages: StoredMessage[], regions?: { headStart: number; headEnd: number; recentStart: number }): void {
+  protected assertFullCoverage(
+    entries: ContextEntry[],
+    messages: StoredMessage[],
+    regions?: { headStart: number; headEnd: number; recentStart: number },
+    elided?: ReadonlySet<MessageId>,
+  ): void {
     // Coverage by store position: marking is a lookup in the shared position
     // index instead of a set insert per covered id.
     const positionOf = this.positionIndex(messages);
@@ -11506,6 +11511,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const at = positionOf.get(id);
       if (at !== undefined) covered[at] = 1;
     };
+    if (elided) for (const id of elided) mark(id);
     for (const e of entries) {
       const one = (e as { sourceMessageId?: string }).sourceMessageId;
       if (one) mark(one);
@@ -17393,6 +17399,36 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *
    * See `docs/adaptive-resolution-design.md` §3, §5.
    */
+  /**
+   * The fewest oldest middle messages whose leaving out takes `excess` off
+   * the plan (overBudgetElideOldest), with what that saves as the plan
+   * prices it. A raw pin, a system change among them, stays. Undefined when
+   * leaving out the whole middle still doesn't.
+   */
+  private elideOldestMiddle(
+    inputs: PickerInputs,
+    middleCount: number,
+    levelAt: PickerResult['levelAt'],
+    excess: number,
+  ): { ids: Set<MessageId>; tokens: number } | undefined {
+    const levelOf = (c: PickerChunk): number => levelAt(c.sequence, c.id);
+    const full = accountFrontier(inputs, levelOf).tokens;
+    const cut = (k: number): { ids: Set<MessageId>; tokens: number } => {
+      const ids = new Set<MessageId>();
+      for (let j = 0; j < k; j++) if (!inputs.chunks[j].pinned) ids.add(inputs.chunks[j].id);
+      const kept = accountFrontier({ ...inputs, chunks: inputs.chunks.filter((c) => !ids.has(c.id)) }, levelOf).tokens;
+      return { ids, tokens: full - kept };
+    };
+    if (cut(middleCount).tokens < excess) return undefined;
+    let lo = 1;
+    let hi = middleCount;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cut(mid).tokens >= excess) hi = mid; else lo = mid + 1;
+    }
+    return cut(lo);
+  }
+
   protected selectAdaptive(
     store: MessageStoreView,
     budget: TokenBudget,
@@ -18008,7 +18044,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const demand = merges.size ? { merges, l1: result.produced.some((op) => op.level === 1) } : undefined;
       return this.compressionWorkQueued(store, 'adaptive', undefined, demand) ? ['compression'] : [];
     };
-    const planFits = result.finalTokens <= rejectionBudget;
+    const elided = result.finalTokens > rejectionBudget && this.config.overBudgetElideOldest === true
+      ? this.elideOldestMiddle(pickerInputs, middleChunkCount, levelAt, result.finalTokens - rejectionBudget)
+      : undefined;
+    if (elided) {
+      this.diag.warn(
+        `[over-budget-elide] plan ${result.finalTokens} > ${rejectionBudget} at L${deepestLevel}: ` +
+          `left out the ${elided.ids.size} oldest middle message(s), ${elided.tokens} tokens`,
+      );
+    }
+    const planTokens = result.finalTokens - (elided?.tokens ?? 0);
+    const planFits = planTokens <= rejectionBudget;
 
     // Record what a dry run needs (select() puts back the transition
     // bookkeeping the pick just wrote). Done before the over-budget check so
@@ -18018,7 +18064,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // included.
     if (dryRun) {
       this._lastPreview = {
-        finalTokens: result.finalTokens,
+        finalTokens: planTokens,
         budgetTokens: rejectionBudget,
         fits: planFits,
         ...(planFits ? {} : { clearedBy: planClearedBy() }),
@@ -18112,8 +18158,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let i = segStart;
     while (i < segEnd && i < messages.length) {
       const msg = messages[i];
-      if (headMessageIds.has(msg.id)) {
-        i++; // sent in the head (headPositions)
+      if (headMessageIds.has(msg.id) || elided?.ids.has(msg.id)) {
+        i++; // sent in the head (headPositions), or left out to fit
         continue;
       }
 
@@ -18331,7 +18377,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       headStart,
       headEnd,
       recentStart: effectiveRecentStart,
-    });
+    }, elided?.ids);
     this.postProcessToolEntries(merged);
     // Strip stale images BEFORE placing markers, so they describe the
     // post-strip context the agent actually receives. This selection budgets

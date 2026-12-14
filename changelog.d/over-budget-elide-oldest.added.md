@@ -1,0 +1,1 @@
+- `overBudgetElideOldest`: an adaptive plan still over the hard budget leaves out the oldest middle messages until it fits, instead of refusing the compile.

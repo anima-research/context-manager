@@ -2196,6 +2196,15 @@ export interface AutobiographicalConfig {
    */
   overBudgetGraceRatio?: number;
 
+  /**
+   * When the adaptive plan is still over the hard budget, leave out the
+   * oldest middle messages, oldest first, until it fits, instead of refusing
+   * the compile (OverBudgetError). The head, the recent window and raw pins
+   * stay; each compile that leaves messages out logs `[over-budget-elide]`.
+   * Default false.
+   */
+  overBudgetElideOldest?: boolean;
+
   // --- Live image policy ---
 
   /** Maximum number of images kept "live" (sent as real image blocks) in the
