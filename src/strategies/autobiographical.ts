@@ -17390,16 +17390,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // ============================================================================
 
   /**
-   * Select context entries using the adaptive-resolution picker.
-   *
-   * Builds per-message PickerChunks from compressible messages, runs the
-   * configured FoldingSolver under token-budget pressure, and emits the
-   * resulting per-message resolutions as ContextEntry[]. Adjacent messages
-   * sharing the same L_k ancestor emit the recall pair once.
-   *
-   * See `docs/adaptive-resolution-design.md` §3, §5.
-   */
-  /**
    * The fewest oldest middle messages whose leaving out takes `excess` off
    * the plan (overBudgetElideOldest), with what that saves as the plan
    * prices it. A raw pin, a system change among them, stays. Undefined when
@@ -17429,6 +17419,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return cut(lo);
   }
 
+  /**
+   * Select context entries using the adaptive-resolution picker.
+   *
+   * Builds per-message PickerChunks from compressible messages, runs the
+   * configured FoldingSolver under token-budget pressure, and emits the
+   * resulting per-message resolutions as ContextEntry[]. Adjacent messages
+   * sharing the same L_k ancestor emit the recall pair once.
+   *
+   * See `docs/adaptive-resolution-design.md` §3, §5.
+   */
   protected selectAdaptive(
     store: MessageStoreView,
     budget: TokenBudget,
