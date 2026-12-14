@@ -361,9 +361,9 @@ export interface ContextStrategy {
    * React to rows entering the agent's window, the rows its strategy reads
    * (see ContextManager.presentRows). Called with the rows that entered, in
    * window order, every shard of a body, and a context whose view holds
-   * them, unless the manager's view filter leaves them out: a row the filter
-   * leaves out is given here all the same, and the view doesn't list it or
-   * give it a position. A presentRows whose outcome was unknown
+   * them, unless the manager's view filter or the strategy's own leaves them
+   * out: a row a filter leaves out is given here all the same, and the view
+   * doesn't list it or give it a position. A presentRows whose outcome was unknown
    * (WindowWriteOutcomeUnknownError) is heard at a later write, with the
    * rows as that call found them: a row removed meanwhile is given as it
    * was stored, though the view no longer holds it, and onRetracted with
