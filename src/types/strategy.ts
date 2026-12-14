@@ -261,8 +261,9 @@ export interface ContextStrategy {
    * identity stable (a filtered listing is cached per predicate) and make it
    * a pure function of the message. Like the manager's filter it is not
    * retroactive: a summary written while its sources were visible stays.
-   * A derived manager (`derive`) builds its own strategy and doesn't take
-   * this one's filter.
+   * A derived manager (`derive`) builds its own strategy, but unless it is
+   * given a view of its own it reads through this one's filter, composed
+   * with the manager's, as its parent does.
    */
   viewFilter?: (message: StoredMessage) => boolean;
   /** Strategy name for identification */

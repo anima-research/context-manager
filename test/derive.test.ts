@@ -31,6 +31,8 @@ import {
   WindowedPassthroughStrategy,
 } from '../src/index.js';
 
+import type { ContextStrategy } from '../src/types/index.js';
+
 type ViewStore = JsStore & { view(branch: string): JsStore };
 
 const derivable = JsStore.prototype as unknown as Record<'view' | 'createBranchWithStates' | 'createBranchAtWithStates', unknown>;
@@ -226,6 +228,35 @@ describe('ContextManager.derive', () => {
     managers.push(reopened);
     const seenAgain = await texts(reopened);
     assert.ok(seenAgain.some((t) => t.includes('SECRET ROW')) && !seenAgain.some((t) => t.includes('PLAIN ROW')), 'reopened with the view it read through, the child sees what it saw');
+  });
+
+  it('reads through the parent strategy\'s own view filter by default', { skip }, async () => {
+    // The filter lives on the parent's strategy, not its manager. A child
+    // given no view of its own reads through the parent's view as its
+    // strategy reads it; one given a view takes that in its place.
+    const secret = (m: { metadata?: unknown }) => (m.metadata as { secret?: boolean } | undefined)?.secret === true;
+    const strategy = folding();
+    (strategy as ContextStrategy).viewFilter = (m) => !secret(m);
+    const parent = await ContextManager.open({ path: storePath(), strategy, membrane: mockMembrane() as never });
+    managers.push(parent);
+    for (let i = 0; i < HISTORY; i++) parent.addMessage(i % 2 ? 'Claude' : 'User', turn(i));
+    parent.addMessage('User', [{ type: 'text', text: 'SECRET ROW' }], { secret: true });
+    await settle(parent);
+    const texts = async (manager: ContextManager) =>
+      (await manager.compile(BUDGET)).messages.map((m) => JSON.stringify(m.content));
+    assert.ok(!(await texts(parent)).some((t) => t.includes('SECRET ROW')), 'the premise: the parent\'s strategy leaves the row out');
+
+    const inherits = await parent.derive({ branch: 'dendrite/inherits', strategy: folding() });
+    managers.push(inherits);
+    assert.ok(!(await texts(inherits)).some((t) => t.includes('SECRET ROW')), 'no view given: the child reads through the parent strategy\'s filter');
+
+    const passthrough = await parent.derive({ branch: 'dendrite/passthrough', strategy: new PassthroughStrategy() });
+    managers.push(passthrough);
+    assert.ok(!(await texts(passthrough)).some((t) => t.includes('SECRET ROW')), 'a strategy without a filter of its own is held to the parent\'s all the same');
+
+    const own = await parent.derive({ branch: 'dendrite/own', strategy: folding(), viewFilter: () => true });
+    managers.push(own);
+    assert.ok((await texts(own)).some((t) => t.includes('SECRET ROW')), 'a view of its own replaces the inherited one');
   });
 
   it('shares the inherited messages in memory instead of copying them', { skip }, async () => {

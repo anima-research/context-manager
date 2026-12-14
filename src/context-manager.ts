@@ -248,7 +248,8 @@ export interface DeriveContextOptions {
    *   fold state arrives through the store, and, at the head, the in-memory
    *   remainder is handed from the parent's strategy to the child's — so the
    *   child's first compile reproduces the parent's presentation and cache
-   *   markers when it reads through the parent's view; with a view of its
+   *   markers when it reads through the parent's view (the default, which includes
+   *   a filter the parent's strategy declares); with a view of its
    *   own (`viewFilter`) the frontier is handed over all the same, and the
    *   child renders what its view holds. Derived from an earlier point
    *   (`atSequence`), the child keeps what was persisted by then and
@@ -281,7 +282,9 @@ export interface DeriveContextOptions {
   /**
    * The derived manager's view (see ContextManagerBaseConfig.viewFilter), in
    * place of the parent's: it replaces the parent's exclusions rather than
-   * adding to them. Default: the parent's. The inherited memory was built
+   * adding to them. Default: the parent's view as its strategy reads it, that
+   * is the manager's `viewFilter` composed with the strategy's own
+   * (`ContextStrategy.viewFilter`). The inherited memory was built
    * under the parent's view, so this one keeps and leaves out what the
    * parent's does of the history that memory covers, and may differ on rows
    * the parent hasn't folded, such as those stored after the checkpoint. A
@@ -3039,7 +3042,7 @@ export class ContextManager {
         this.strategyNamespace,
         options.membrane ?? this.membrane,
         options.debugLogContext ?? this.debugLogContext,
-        options.viewFilter ?? this.viewFilter,
+        options.viewFilter ?? this.effectiveViewFilter(),
         auxiliaryStores,
       );
       // At the head the child's branch took the window's chain head as it was,
