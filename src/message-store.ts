@@ -243,6 +243,29 @@ function bumpEditVersion(store: object, stateId: string): void {
   m.set(stateId, (m.get(stateId) ?? 0) + 1);
 }
 
+/** The engine's string length limit (V8 0x1fffffe8 code units, JSC 2^31 - 1);
+ *  a UTF-8 byte count never undercounts it. */
+const MAX_PARSED_STATE_BYTES = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined' ? 2 ** 31 - 1 : 0x1fffffe8;
+
+/**
+ * A whole slot's value, as getStateJson returns it, parsed from its raw bytes
+ * (getState). getStateJson's native Value tree and per-field napi conversion
+ * was about 30% slower and held 0.8 GB more on a 276k-message slot. Falls back
+ * to getStateJson without getState, past the string limit, or on invalid JSON.
+ */
+export function readWholeStateJson(store: JsStore, stateId: string): unknown {
+  const raw = (store as { getState?: (id: string) => Buffer | null }).getState;
+  if (typeof raw !== 'function') return store.getStateJson(stateId);
+  const bytes = raw.call(store, stateId);
+  if (bytes === null || bytes === undefined) return null;
+  if (bytes.length === 0 || bytes.length > MAX_PARSED_STATE_BYTES) return store.getStateJson(stateId);
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return store.getStateJson(stateId);
+  }
+}
+
 /**
  * The slot's revision: current exactly while this number is unchanged.
  *
@@ -261,34 +284,6 @@ function bumpEditVersion(store: object, stateId: string): void {
  *
  * On an older chronicle the write version is the best available token.
  */
-/**
- * A whole slot's value, as getStateJson returns it, read as its raw JSON
- * bytes (getState) and parsed in the engine. getStateJson builds a native
- * serde Value tree of the whole slot and converts it to JS one field at a
- * time through napi: on 276k messages (about 480 MB of JSON) it took 8.0 s
- * and held 3.66 GB of RSS, against 5.6 s and 2.88 GB for JSON.parse of the
- * bytes (node1 bench, 2026-12-14). Stores without getState, and a value
- * that isn't valid JSON text, go through getStateJson as before.
- */
-/** The largest slot readWholeStateJson parses as one string: the engine's
- *  string length limit (V8 0x1fffffe8 code units, JSC 2^31 - 1), which a
- *  UTF-8 byte count never undercounts. A bigger slot goes through
- *  getStateJson, as it would after the string failed to build. */
-const MAX_PARSED_STATE_BYTES = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined' ? 2 ** 31 - 1 : 0x1fffffe8;
-
-export function readWholeStateJson(store: JsStore, stateId: string): unknown {
-  const raw = (store as { getState?: (id: string) => Buffer | null }).getState;
-  if (typeof raw !== 'function') return store.getStateJson(stateId);
-  const bytes = raw.call(store, stateId);
-  if (bytes === null || bytes === undefined) return null;
-  if (bytes.length === 0 || bytes.length > MAX_PARSED_STATE_BYTES) return store.getStateJson(stateId);
-  try {
-    return JSON.parse(bytes.toString('utf8'));
-  } catch {
-    return store.getStateJson(stateId);
-  }
-}
-
 function slotRevision(store: JsStore, stateId: string): number {
   const s = store as { stateHeadOffset?: (id: string) => number | null };
   if (typeof s.stateHeadOffset === 'function') return s.stateHeadOffset(stateId) ?? -1;

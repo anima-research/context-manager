@@ -1,8 +1,3 @@
-/**
- * readWholeStateJson (2026-12-14, hostperf): a whole slot read as its raw
- * bytes and parsed in the engine must give what getStateJson gives, for
- * every shape a slot holds, and fall back where the bytes path can't serve.
- */
 import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
 import { rmSync, existsSync } from 'node:fs';
