@@ -4773,10 +4773,41 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * instance didn't hold, which kv-unified's canonical forest refuses on
    * every compile.
    */
+  /**
+   * The persisted summary list, for callers that only read it (findExactL1,
+   * persistedCanonicalSummariesById), shared while the slot's head stays
+   * where it was: one compression read the whole list several times
+   * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
+   * Held by a WeakRef, so the copy costs no memory the collector wants.
+   * Callers must not mutate what it returns.
+   */
+  private _persistedSummariesMemo: { branch: string; head: number; value: WeakRef<object> | null; raw: unknown } | null = null;
+  private readPersistedSummariesShared(): unknown {
+    const store = this.store;
+    if (!store) return undefined;
+    const heads = store as { stateHeadOffset?: (id: string) => number | null };
+    if (typeof heads.stateHeadOffset !== 'function' || typeof WeakRef !== 'function') {
+      return store.getStateJson(this.summariesStateId);
+    }
+    const branch = store.currentBranch().id;
+    const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
+    const memo = this._persistedSummariesMemo;
+    if (memo && memo.branch === branch && memo.head === head) {
+      if (memo.value === null) return memo.raw;
+      const held = memo.value.deref();
+      if (held !== undefined) return held;
+    }
+    const value = store.getStateJson(this.summariesStateId);
+    this._persistedSummariesMemo = value !== null && typeof value === 'object'
+      ? { branch, head, value: new WeakRef(value), raw: undefined }
+      : { branch, head, value: null, raw: value };
+    return value;
+  }
+
   private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
-    const persisted = this.store?.getStateJson(this.summariesStateId);
+    const persisted = this.readPersistedSummariesShared();
     if (!Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
@@ -4973,7 +5004,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * authored node identity.
    */
   private persistedCanonicalSummariesById(): Map<string, SummaryEntry> {
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     if (!Array.isArray(stored)) return new Map();
     const copiesById = new Map<string, SummaryEntry[]>();
     for (const alternate of stored as Array<SummaryEntry | null>) {
@@ -22115,8 +22146,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.orderCompressionQueue();
   }
 
+  /** heldBackChunks' last answer, while the chunk list and store order it
+   *  read are the same objects at the same sizes (rebuildChunks replaces the
+   *  list, a listing that isn't an append replaces the order, and an append
+   *  grows it). /healthz asks on every call, through getCompressionDebt. */
+  private _heldBackMemo: {
+    chunks: readonly Chunk[]; chunkCount: number; order: Map<MessageId, number>; orderSize: number;
+    holdback: number; value: Set<number>;
+  } | null = null;
+
   protected heldBackChunks(holdback: number): Set<number> {
     if (!(holdback > 0)) return new Set();
+    const memo = this._heldBackMemo;
+    if (memo && memo.chunks === this.chunks && memo.chunkCount === this.chunks.length && memo.order === this._storeOrder
+      && memo.orderSize === this._storeOrder.size && memo.holdback === holdback) {
+      return new Set(memo.value);
+    }
+    const value = this.heldBackChunksUncached(holdback);
+    this._heldBackMemo = {
+      chunks: this.chunks, chunkCount: this.chunks.length, order: this._storeOrder, orderSize: this._storeOrder.size,
+      holdback, value: new Set(value),
+    };
+    return value;
+  }
+
+  private heldBackChunksUncached(holdback: number): Set<number> {
     const order = this._storeOrder;
     const listed = order.size > 0;
     const edge: Array<{ index: number; at: number }> = [];
