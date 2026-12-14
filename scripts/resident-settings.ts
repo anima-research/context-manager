@@ -29,6 +29,7 @@ const passthroughKeys = [
   'l1HoldbackChunks',
   'summaryTargetTokens',
   'identityReminder',
+  'dreamRecallRule',
   'witnessedIdentityReminder',
   'witnessedBeforeSequence',
   'witnessedInstruction',

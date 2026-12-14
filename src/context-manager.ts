@@ -54,7 +54,7 @@ import {
 } from './types/index.js';
 import type { DerivationManifestOptions, ExternalMemoryProvenance, ExternalMemoryStrategy, MemoryWorkItem, MemoryWorkTarget, SummaryTextEdit } from './types/index.js';
 import { isStateExistsFor } from './state-registration.js';
-import { NoFoldPlanToPreviewError } from './types/strategy.js';
+import { NoFoldPlanToPreviewError, UNNAMED_VIEW_FILTER_ID } from './types/strategy.js';
 import type { RenderStats } from './types/index.js';
 import { overRequestLimit, refuseUnreadableRequestLimit, requestOverheadContent } from './request-limit.js';
 import { MessageStore, MessageStoreEvent, MessageStoreListener, MessageWindow, MessageWindowOptions } from './message-store.js';
@@ -248,7 +248,8 @@ export interface DeriveContextOptions {
    *   fold state arrives through the store, and, at the head, the in-memory
    *   remainder is handed from the parent's strategy to the child's — so the
    *   child's first compile reproduces the parent's presentation and cache
-   *   markers when it reads through the parent's view; with a view of its
+   *   markers when it reads through the parent's view (the default, which includes
+   *   a filter the parent's strategy declares); with a view of its
    *   own (`viewFilter`) the frontier is handed over all the same, and the
    *   child renders what its view holds. Derived from an earlier point
    *   (`atSequence`), the child keeps what was persisted by then and
@@ -281,7 +282,9 @@ export interface DeriveContextOptions {
   /**
    * The derived manager's view (see ContextManagerBaseConfig.viewFilter), in
    * place of the parent's: it replaces the parent's exclusions rather than
-   * adding to them. Default: the parent's. The inherited memory was built
+   * adding to them. Default: the parent's view as its strategy reads it, that
+   * is the manager's `viewFilter` composed with the strategy's own
+   * (`ContextStrategy.viewFilter`). The inherited memory was built
    * under the parent's view, so this one keeps and leaves out what the
    * parent's does of the history that memory covers, and may differ on rows
    * the parent hasn't folded, such as those stored after the checkpoint. A
@@ -733,8 +736,9 @@ export class ContextManager {
    */
   private strategyMessageView() {
     let view = this.presentedMessageView();
-    if (this.viewFilter) {
-      view = filterMessageStoreView(view, this.viewFilter);
+    const keep = this.effectiveViewFilter();
+    if (keep) {
+      view = filterMessageStoreView(view, keep);
     }
     // Live predicate (strategies capture views across long drains). Every
     // view built above is a fresh object, so this never leaks into a store.
@@ -742,6 +746,32 @@ export class ContextManager {
     view.isCompressionHeld = (id: MessageId) => holds.has(id);
     view.hasCompressionHolds = () => holds.size > 0;
     return view;
+  }
+
+  /** Last composition of the manager's and the strategy's filters, keyed by both. */
+  private composedViewFilter: {
+    manager: (message: StoredMessage) => boolean;
+    strategy: (message: StoredMessage) => boolean;
+    keep: (message: StoredMessage) => boolean;
+  } | null = null;
+
+  /**
+   * The exclusion predicate the strategy's view applies: the manager's
+   * `viewFilter`, the strategy's own (`ContextStrategy.viewFilter`), or both
+   * composed. The composition keeps one identity while neither input
+   * changes, since filterMessageStoreView caches a filtered listing per
+   * predicate.
+   */
+  private effectiveViewFilter(): ((message: StoredMessage) => boolean) | undefined {
+    const manager = this.viewFilter;
+    const strategy = typeof this.strategy.viewFilter === 'function' ? this.strategy.viewFilter : undefined;
+    if (!strategy) return manager;
+    if (!manager) return strategy;
+    const cached = this.composedViewFilter;
+    if (cached && cached.manager === manager && cached.strategy === strategy) return cached.keep;
+    const keep = (message: StoredMessage) => manager(message) && strategy(message);
+    this.composedViewFilter = { manager, strategy, keep };
+    return keep;
   }
 
   /** This manager's messages merged with its auxiliary slots, before the view filter: the record, in record order. */
@@ -3012,7 +3042,7 @@ export class ContextManager {
         this.strategyNamespace,
         options.membrane ?? this.membrane,
         options.debugLogContext ?? this.debugLogContext,
-        options.viewFilter ?? this.viewFilter,
+        options.viewFilter ?? this.effectiveViewFilter(),
         auxiliaryStores,
       );
       // At the head the child's branch took the window's chain head as it was,
@@ -3021,6 +3051,9 @@ export class ContextManager {
       // while it is current and is of the record the child's chain ends at;
       // otherwise the child reads its own branch when it first asks.
       if (atHead) derived.windowIndex.seedFrom(this.windowIndex);
+      if (options.viewFilter === undefined && typeof this.strategy.viewFilter === 'function') {
+        derived.inheritedViewFilterId = this.strategy.viewFilterId ?? UNNAMED_VIEW_FILTER_ID;
+      }
       derived.now = this.now;
       derived.slots = { ...this.slots, auxiliaryNamespaces: [...this.slots.auxiliaryNamespaces] };
       derived.toolDefinitions = this.toolDefinitions;
@@ -3270,8 +3303,9 @@ export class ContextManager {
     // reads the agent's window before the filter, only around the messages
     // the raw entries name, and a lookup asks for a position, which the
     // window answers without reading the message (#273).
-    const storedView = this.viewFilter ? this.presentedMessageView() : view;
-    const storedMessages = this.viewFilter ? storedView.getAll() : viewMessages;
+    const filtered = this.effectiveViewFilter() !== undefined;
+    const storedView = filtered ? this.presentedMessageView() : view;
+    const storedMessages = filtered ? storedView.getAll() : viewMessages;
     const positionOf = (id: MessageId) => storedView.positionOf!(id);
     const attribution = attributeEntries(entries, storedMessages, positionOf);
 
@@ -4789,6 +4823,9 @@ export class ContextManager {
     if (text && text.length > 0) this.systemPrompt = text;
   }
 
+  /** Set by derive when the child took the parent strategy's filter as its own: that filter's id. */
+  private inheritedViewFilterId: string | undefined;
+
   private createStrategyContext(): StrategyContext {
     const self = this;
     return {
@@ -4799,6 +4836,7 @@ export class ContextManager {
       currentSequence: this.store.currentSequence(),
       store: this.store,
       namespace: this.strategyNamespace,
+      inheritedViewFilterId: this.inheritedViewFilterId,
       // Live getter, not a snapshot: strategies capture a ctx object once and
       // reuse it across a long-running drain (driveSpeculativeDrain recurses
       // with the same ctx). A snapshot taken before the session's first

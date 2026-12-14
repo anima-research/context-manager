@@ -155,6 +155,13 @@ export interface StrategyContext {
    */
   messageStore: MessageStoreView;
   /**
+   * Set by a derived manager that took its parent strategy's view filter as
+   * its own (`derive` without a `viewFilter`): the id that filter was
+   * recorded under. A strategy that records the filter it folded under
+   * counts it as present, so a child doesn't refuse the state it inherited.
+   */
+  inheritedViewFilterId?: string;
+  /**
    * The agent's window index (optional: a context a caller builds by hand
    * has none, which a strategy reads as legacy mode). A ContextManager
    * gives its own, live.
@@ -237,6 +244,9 @@ export interface ReadinessState {
   waitingDescription?: string;
 }
 
+/** The id a strategy's view filter is recorded under when it has no `viewFilterId`. */
+export const UNNAMED_VIEW_FILTER_ID = 'unnamed';
+
 /**
  * Pluggable strategy for context management.
  * Strategies control how context is selected, compressed, and maintained.
@@ -248,6 +258,48 @@ export interface ContextStrategy {
    * says so; absent or false, a binding compile's select gets none.
    */
   readsThinkingStanding?(): boolean;
+  /**
+   * A strategy's own exclusion predicate, composed (AND) with the manager's
+   * `ContextManagerBaseConfig.viewFilter` at the same choke point
+   * (`ContextManager.strategyMessageView`): a message it rejects is not part
+   * of the strategy's world, in compile, tick, preview and render stats
+   * alike, while the store keeps it. It's for a host that builds the strategy
+   * but not the manager, such as one keeping a kind of row (dreams, say) out
+   * of the conversation the agent is sent, to show it elsewhere.
+   *
+   * Read at every view build; keep its identity stable (a filtered listing
+   * is cached per predicate) and make it a pure function of the message. Set
+   * it before the manager opens: a folding strategy doesn't revisit work it
+   * has queued, so chunks built before the filter was set keep the rows it
+   * rejects. Like the manager's filter it is not retroactive: a summary
+   * written while its sources were visible stays. An L1 summary whose first
+   * or last source the filter later hides is permanently unmergeable: merging
+   * leaves it out and splits the merge run around it. This also holds when
+   * the filter is first set at a restart.
+   * Never remove or narrow the filter on a store folded under it, and don't
+   * downgrade it: the summaries skip the hidden rows, and read without the
+   * filter they look non-contiguous and are demoted. A strategy that records
+   * its filter (see `viewFilterId`) refuses such an open; 0.30.0 and earlier
+   * can't, and would demote them.
+   * A derived manager (`derive`) builds its own strategy, but unless it is
+   * given a view of its own it reads through this one's filter, composed
+   * with the manager's, as its parent does.
+   */
+  viewFilter?: (message: StoredMessage) => boolean;
+  /**
+   * A name for `viewFilter`, since a predicate can't be stored. A strategy
+   * that folds records, in its own state, that it folded under its filter
+   * and this id (AutobiographicalStrategy does); a later open whose strategy
+   * has no filter, or one with another id, is refused with
+   * `ViewFilterFoldError` before it changes anything, since reading the
+   * summaries without the filter would demote those that span the hidden
+   * rows. A filter set without an id is recorded as `"unnamed"`. Keep the id
+   * for as long as the filter's meaning is the same; give a new one when it
+   * changes on purpose. Never remove or narrow the filter, or downgrade to a
+   * version that predates this check (0.30.0 can't tell), on a store folded
+   * under it.
+   */
+  viewFilterId?: string;
   /** Strategy name for identification */
   readonly name: string;
 
@@ -343,9 +395,9 @@ export interface ContextStrategy {
    * React to rows entering the agent's window, the rows its strategy reads
    * (see ContextManager.presentRows). Called with the rows that entered, in
    * window order, every shard of a body, and a context whose view holds
-   * them, unless the manager's view filter leaves them out: a row the filter
-   * leaves out is given here all the same, and the view doesn't list it or
-   * give it a position. A presentRows whose outcome was unknown
+   * them, unless the manager's view filter or the strategy's own leaves them
+   * out: a row a filter leaves out is given here all the same, and the view
+   * doesn't list it or give it a position. A presentRows whose outcome was unknown
    * (WindowWriteOutcomeUnknownError) is heard at a later write, with the
    * rows as that call found them: a row removed meanwhile is given as it
    * was stored, though the view no longer holds it, and onRetracted with
@@ -2043,6 +2095,20 @@ export interface AutobiographicalConfig {
    * Unset: every target uses `identityReminder` (unchanged behavior).
    */
   witnessedIdentityReminder?: string;
+  /**
+   * A rule for recalling dreams, appended after the identity reminder to
+   * every L1, split-piece and merge instruction (`applyIdentityReminder`):
+   * `true` appends `DEFAULT_DREAM_RECALL_RULE`, a string appends that text,
+   * unset or `false` appends nothing (unchanged behavior). A host that
+   * stores dreams (scenes the agent dreamt, not events) sets it so that a
+   * memory never turns a dream into a fact: whatever the material marks as a
+   * dream is remembered as "I dreamt…". The rule is part of the request, so
+   * setting or changing it starts a new request shape for the refusal
+   * quarantine for L1 requests, as a template change does. A merge's
+   * quarantine record is keyed by its sources alone, so a merge quarantined
+   * before the rule was set isn't retried with it.
+   */
+  dreamRecallRule?: boolean | string;
   /**
    * Label shown before summaries in compiled context. `{tools}` in it is
    * replaced by the names of the tools called in the rounds its summary
