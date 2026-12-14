@@ -21,10 +21,8 @@ const cleanup = (): void => { if (existsSync(PATH)) rmSync(PATH, { recursive: tr
 type Probe = {
   heldBackChunks(n: number): Set<number>;
   heldBackChunksUncached(n: number): Set<number>;
-  readCompressionQuarantineProjection(strict?: boolean): Map<string, unknown>;
   readPersistedSummariesShared(): unknown;
   summariesStateId: string;
-  compressionRefusalQuarantineLedgerStateId: string;
 };
 
 async function open(): Promise<{ manager: ContextManager; strategy: Probe; reads: Map<string, number> }> {
@@ -65,30 +63,6 @@ describe('read memos behind /healthz and compression', () => {
     const debtA = JSON.stringify((strategy as unknown as { getCompressionDebt(now: number): unknown }).getCompressionDebt(1));
     const debtB = JSON.stringify((strategy as unknown as { getCompressionDebt(now: number): unknown }).getCompressionDebt(1));
     assert.equal(debtA, debtB, 'the same debt twice');
-  });
-
-  it('the quarantine projection is read once per head, and a ledger write reads it again', async () => {
-    const { manager, strategy, reads } = await open();
-    say(manager, 10);
-    const ledger = strategy.compressionRefusalQuarantineLedgerStateId;
-    const first = strategy.readCompressionQuarantineProjection();
-    const count = reads.get(ledger) ?? 0;
-    const second = strategy.readCompressionQuarantineProjection();
-    assert.equal(reads.get(ledger) ?? 0, count, 'a hit reads no slot');
-    assert.deepEqual([...second], [...first]);
-    second.set('caller-only', {});
-    assert.ok(!strategy.readCompressionQuarantineProjection().has('caller-only'), "a caller's edit doesn't reach the memo");
-    // A strict read isn't answered by a lenient projection.
-    strategy.readCompressionQuarantineProjection(true);
-    assert.equal(reads.get(ledger) ?? 0, count + 1, 'strict after lenient reads');
-    strategy.readCompressionQuarantineProjection(false);
-    assert.equal(reads.get(ledger) ?? 0, count + 1, 'lenient after strict is a hit');
-    // Any write to the ledger slot moves its head.
-    const store = manager.getStore();
-    registerStateIfAbsent(store, { id: ledger, strategy: 'append_log' } as never);
-    (store as unknown as { appendToStateJson: (id: string, v: unknown) => void }).appendToStateJson(ledger, { kind: 'noise' });
-    strategy.readCompressionQuarantineProjection();
-    assert.ok((reads.get(ledger) ?? 0) > count + 1, 'a moved head reads again');
   });
 
   it('the shared summary list is read once per head and again after a write', async () => {

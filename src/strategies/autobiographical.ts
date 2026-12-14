@@ -5597,38 +5597,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * nothing (projectCompressionQuarantineEvents): its cleared records would
    * come back. A stored null reads as no value at all.
    */
-  /**
-   * The last projection read, keyed by the branch and the head offsets of
-   * both quarantine slots: the same heads hold the same events, so the same
-   * projection, and /healthz asks for it on every call (getCompressionDebt).
-   * Each caller gets its own deep copy, so a caller's edits stay its own.
-   */
-  private _quarantineProjectionMemo: {
-    key: string; strict: boolean; value: Map<string, ActiveCompressionQuarantine>;
-  } | null = null;
-
   private readCompressionQuarantineProjection(strict = false, classifyStoreReadErrors = false): Map<string, ActiveCompressionQuarantine> {
-    if (!this.store) return new Map();
-    const heads = this.store as { stateHeadOffset?: (id: string) => number | null };
-    let memoKey: string | null = null;
-    if (typeof heads.stateHeadOffset === 'function') {
-      try {
-        memoKey = `${this.store.currentBranch().id}|${heads.stateHeadOffset(this.compressionRefusalQuarantineLedgerStateId) ?? -1}`
-          + `|${heads.stateHeadOffset(this.compressionRefusalQuarantineStateId) ?? -1}`;
-      } catch { memoKey = null; }
-    }
-    const memo = this._quarantineProjectionMemo;
-    // A strict read throws where a lenient one reads past, so only a strict
-    // projection answers a strict read; either answers a lenient one.
-    if (memoKey !== null && memo && memo.key === memoKey && (memo.strict || !strict)) {
-      return structuredClone(memo.value);
-    }
-    const projected = this.readCompressionQuarantineProjectionUncached(strict, classifyStoreReadErrors);
-    if (memoKey !== null) this._quarantineProjectionMemo = { key: memoKey, strict, value: structuredClone(projected) };
-    return projected;
-  }
-
-  private readCompressionQuarantineProjectionUncached(strict: boolean, classifyStoreReadErrors: boolean): Map<string, ActiveCompressionQuarantine> {
     if (!this.store) return new Map();
     // Only keyed prewrite reads classify store exceptions for a public result.
     // Native/mutation reads keep throwing the original failure as before.
