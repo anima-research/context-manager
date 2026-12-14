@@ -257,10 +257,15 @@ export interface ContextStrategy {
    * but not the manager, such as one keeping a kind of row (dreams, say) out
    * of the conversation the agent is sent, to show it elsewhere.
    *
-   * Read at every view build, so it can be set after construction; keep its
-   * identity stable (a filtered listing is cached per predicate) and make it
-   * a pure function of the message. Like the manager's filter it is not
-   * retroactive: a summary written while its sources were visible stays.
+   * Read at every view build; keep its identity stable (a filtered listing
+   * is cached per predicate) and make it a pure function of the message. Set
+   * it before the manager opens: a folding strategy doesn't revisit work it
+   * has queued, so chunks built before the filter was set keep the rows it
+   * rejects. Like the manager's filter it is not retroactive: a summary
+   * written while its sources were visible stays. An L1 summary whose first
+   * or last source the filter later hides is permanently unmergeable: merging
+   * leaves it out and splits the merge run around it. This also holds when
+   * the filter is first set at a restart.
    * A derived manager (`derive`) builds its own strategy, but unless it is
    * given a view of its own it reads through this one's filter, composed
    * with the manager's, as its parent does.
