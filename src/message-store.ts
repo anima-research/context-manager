@@ -261,6 +261,28 @@ function bumpEditVersion(store: object, stateId: string): void {
  *
  * On an older chronicle the write version is the best available token.
  */
+/**
+ * A whole slot's value, as getStateJson returns it, read as its raw JSON
+ * bytes (getState) and parsed in the engine. getStateJson builds a native
+ * serde Value tree of the whole slot and converts it to JS one field at a
+ * time through napi: on 276k messages (about 480 MB of JSON) it took 8.0 s
+ * and held 3.66 GB of RSS, against 5.6 s and 2.88 GB for JSON.parse of the
+ * bytes (node1 bench, 2026-12-14). Stores without getState, and a value
+ * that isn't valid JSON text, go through getStateJson as before.
+ */
+export function readWholeStateJson(store: JsStore, stateId: string): unknown {
+  const raw = (store as { getState?: (id: string) => Buffer | null }).getState;
+  if (typeof raw !== 'function') return store.getStateJson(stateId);
+  const bytes = raw.call(store, stateId);
+  if (bytes === null || bytes === undefined) return null;
+  if (bytes.length === 0) return store.getStateJson(stateId);
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return store.getStateJson(stateId);
+  }
+}
+
 function slotRevision(store: JsStore, stateId: string): number {
   const s = store as { stateHeadOffset?: (id: string) => number | null };
   if (typeof s.stateHeadOffset === 'function') return s.stateHeadOffset(stateId) ?? -1;
@@ -2286,7 +2308,7 @@ export class MessageStore {
       missReason = `${missReason}, not appends only (cached ${this.allCache.internals.length} + ${added} writes, live ${this.length()})`;
     }
     const _t = CACHE_DIAG ? Date.now() : 0;
-    const state = this.store.getStateJson(this.stateId);
+    const state = readWholeStateJson(this.store, this.stateId);
     const internals =
       !state || !Array.isArray(state) ? [] : (state as StoredMessageInternal[]);
     this.allCache = { branchId, sequence, internals, writeVersion, writeCount, gapCount: currentGapCount(this.store, this.stateId), exact: true };

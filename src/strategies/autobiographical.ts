@@ -67,7 +67,7 @@ import {
   type ToolProseHoistOptions,
 } from '../tool-prose-hoist.js';
 import { isRecallEnveloped, recallEnvelopeAddedText, wrapRecallAnswerContent } from '../recall-envelope.js';
-import { defaultTokenEstimator, MessageStore } from '../message-store.js';
+import { readWholeStateJson, defaultTokenEstimator, MessageStore } from '../message-store.js';
 import { persistMintRequestPreimage } from '../mint-preimage.js';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -4797,7 +4797,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const held = memo.value.deref();
       if (held !== undefined) return held;
     }
-    const value = store.getStateJson(this.summariesStateId);
+    const value = readWholeStateJson(store, this.summariesStateId);
     this._persistedSummariesMemo = value !== null && typeof value === 'object'
       ? { branch, head, value: new WeakRef(value), raw: undefined }
       : { branch, head, value: null, raw: value };
