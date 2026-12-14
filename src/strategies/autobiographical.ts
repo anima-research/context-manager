@@ -18810,17 +18810,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.persistKvUnifiedReceipts();
   }
 
-  /** Write the receipt chain: the receipt slot carries the head, cache and
-   *  the change lists since the last leaf base; the whole leaf table (one
-   *  entry per leaf, ~0.5 MB of run-length encoded JSON on a long history) is
-   *  rewritten to the leaf-base slot only at compaction. Writing the table on
-   *  every accepted call made the receipt most of a long session's record log
-   *  even after #148: most accepts leave the table as it was, and the rest
-   *  change a handful of leaves. */
-  /** The receipt chain the store holds. A receipt whose leaf base another
-   *  instance on this namespace has since replaced restores as a fresh chain,
-   *  as a discarded presentation does: the next solve has no continuity
-   *  preference, and its first persist writes both slots again. */
+  /** A receipt whose leaf base another instance replaced restores as a
+   *  fresh chain; its first persist writes both slots again. */
   private restoreKvUnifiedReceipts(store: JsStore): KvUnifiedReceiptChain {
     const receiptState = store.getStateJson(this.kvUnifiedReceiptStateId);
     if (!receiptState || typeof receiptState !== 'object') return new KvUnifiedReceiptChain();
@@ -18833,6 +18824,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
+  /** Write the receipt chain; the leaf table goes to its own slot only at compaction. */
   private persistKvUnifiedReceipts(): void {
     this.kvUnifiedReceipts.persist((target, value) => {
       this.writeStateJson(target === 'base' ? this.kvUnifiedLeafBaseStateId : this.kvUnifiedReceiptStateId, value);

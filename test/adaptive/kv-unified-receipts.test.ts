@@ -442,10 +442,6 @@ test('a legacy chain carrying a format-2 head (rollback, then upgrade) loads and
   assert.throws(() => KvUnifiedReceiptChain.deserialize(JSON.parse(JSON.stringify(broken))), /malformed head receipt/);
 });
 
-// ---------------------------------------------------------------------------
-// Format 3: the leaf table in its own slot, rewritten only at compaction.
-// ---------------------------------------------------------------------------
-
 type Slots = { receipt: unknown; base: unknown };
 type Write = { target: 'receipt' | 'base'; value: unknown };
 
