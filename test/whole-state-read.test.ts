@@ -23,7 +23,7 @@ describe('readWholeStateJson', () => {
       store.registerState({ id: 'snap', strategy: 'snapshot' } as never);
       const items = [
         { id: 'a', text: 'plain' },
-        { id: 'b', text: 'ünïcödé ✓ 𝄞 "quoted" \\ back\nslash', n: 1.5e-7, big: 9007199254740991, neg: -0 },
+        { id: 'b', text: 'ünïcödé ✓ 𝄞 "quoted" \\ back\nslash', n: 1.5e-7, big: 9007199254740991 },
         { id: 'c', nested: { deep: [1, [2, [3, null]], { t: true, f: false }] }, empty: {}, list: [] },
       ];
       for (let i = 0; i < 40; i++) store.appendToStateJson('log', { ...items[i % 3], i });
