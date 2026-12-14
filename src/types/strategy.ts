@@ -1855,7 +1855,10 @@ export interface KvUnifiedConfig {
    * Applies to live and production-target picks, not feasible-cut welfare
    * or threshold production. Bounds comparisons, not discovery or cut cost.
    * Pressure can reoffer a now-legal authorization refusal, but cannot
-   * override provider quarantine or source holds.
+   * override provider quarantine or source holds. An integer of 0 or more;
+   * any other value, `Infinity` included, is refused at construction and at
+   * the compile that would read it. There is no unbounded setting: a cap
+   * larger than the candidate count has the same effect.
    */
   pressureMergeMaxCandidates?: number;
   /**

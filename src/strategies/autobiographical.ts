@@ -2425,6 +2425,19 @@ export interface StrandedSummary {
   beside: Array<{ kind: 'compression-quarantine' | 'merge-quarantine' | 'hold'; id: string; side: 'before' | 'after'; level: number }>;
 }
 
+/** A refused setting's value as the operator wrote it: a number or a BigInt by its
+ *  own spelling (NaN, Infinity, 16n), anything else as JSON (or String() where JSON
+ *  gives nothing), or its type where either throws. */
+function shownValue(value: unknown): string {
+  if (typeof value === 'number') return String(value);
+  if (typeof value === 'bigint') return `${value}n`;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return typeof value;
+  }
+}
+
 /**
  * Autobiographical chunking strategy.
  * Compresses old conversation chunks into summaries in the model's own words.
@@ -2860,6 +2873,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.config.compressionInstructions = structuredClone(this.config.compressionInstructions);
     }
     validateCompressionInstructions(this.config.compressionInstructions);
+    // kv-unified's cap is refused here as well as at the compile, so a start says
+    // so; the compile's call stays for previewContext's overrides.
+    if (this.config.foldingStrategy === 'kv-unified') this.pressureMergeCap();
     if (this.config.witnessedInstruction && this.config.compressionInstructions?.templates?.witnessedChunk !== undefined) {
       throw new TypeError('Conflicting witnessed instruction configuration');
     }
@@ -20096,14 +20112,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const lambda = kv?.thinkingLambda;
     const halfLife = kv?.thinkingHalfLifeTokens;
     if (lambda !== undefined && (typeof lambda !== 'number' || !Number.isFinite(lambda) || lambda < 0)) {
-      throw new Error(`kvUnified.thinkingLambda must be a finite number of 0 or more, got ${JSON.stringify(lambda) ?? String(lambda)}`);
+      throw new Error(`kvUnified.thinkingLambda must be a finite number of 0 or more, got ${shownValue(lambda)}`);
     }
     if (lambda === undefined || lambda === 0) return null;
     // The half-life is read only where thinking is priced, and checked there.
     if (halfLife !== undefined && (typeof halfLife !== 'number' || !Number.isFinite(halfLife) || halfLife <= 0)) {
-      throw new Error(`kvUnified.thinkingHalfLifeTokens must be a finite number above 0, got ${JSON.stringify(halfLife) ?? String(halfLife)}`);
+      throw new Error(`kvUnified.thinkingHalfLifeTokens must be a finite number above 0, got ${shownValue(halfLife)}`);
     }
     return { lambda, halfLife: halfLife ?? 50_000 };
+  }
+
+  /** `kvUnified.pressureMergeMaxCandidates` as the picker takes it: an integer
+   *  of 0 or more (0 turns pressure merges off), or undefined for the picker's
+   *  default. Any other value is refused here by name, as thinkingLambda is,
+   *  where before a negative, NaN or Infinity turned pressure merges off
+   *  without a word and a fraction was floored. */
+  private pressureMergeCap(): number | undefined {
+    const kv = this.config.kvUnified as { pressureMergeMaxCandidates?: unknown } | undefined;
+    const cap = kv?.pressureMergeMaxCandidates;
+    if (cap === undefined) return undefined;
+    if (typeof cap !== 'number' || !Number.isInteger(cap) || cap < 0) {
+      throw new Error(`kvUnified.pressureMergeMaxCandidates must be an integer of 0 or more, got ${shownValue(cap)}`);
+    }
+    return cap;
   }
 
   /** The manager reads the branch's binding record for a select only where
@@ -20181,7 +20212,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           mergeThreshold: this.config.mergeThreshold ?? 6,
           fallbackRecallTokens: Math.max(1, (this.config.summaryTargetTokens ?? 2_000) + 20),
           maxCandidates: 16,
-          pressureMaxCandidates: configured.pressureMergeMaxCandidates,
+          pressureMaxCandidates: this.pressureMergeCap(),
           // One what-if solve for the whole candidate set unless the recipe
           // asks for the per-candidate ranking; the solver treats an absent
           // mode as individual.
