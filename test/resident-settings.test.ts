@@ -29,3 +29,9 @@ it('resident settings forward recipe instructions, which the constructor validat
     witnessedInstruction: 'OLD', compressionInstructions: { templates: { witnessedChunk: 'NEW' } },
   })), { name: 'TypeError', message: 'Conflicting witnessed instruction configuration' });
 });
+
+it('resident settings forward dreamRecallRule, true or a string', () => {
+  assert.equal(forward({ dreamRecallRule: true }).dreamRecallRule, true);
+  assert.equal(forward({ dreamRecallRule: 'RULE' }).dreamRecallRule, 'RULE');
+  assert.equal('dreamRecallRule' in forward({}), false);
+});
