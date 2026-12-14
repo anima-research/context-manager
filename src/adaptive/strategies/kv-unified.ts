@@ -55,6 +55,12 @@ export interface KvUnifiedOptions extends Omit<ParetoSolveOptions, 'maxTokens'> 
     /** The host's legal demand groups (including runnable queued groups).
      * Used only when no existing cut fits the nominal budget. */
     pressureGroups?: () => Iterable<readonly string[]>;
+    /** For a member of a `pressureGroups` group that the inputs list under
+     * another summary: an entry that carries a summary up a level unchanged
+     * is left out of the inputs, and the summary it carries stands in its
+     * place. Returns that summary's id and the entry's own level, or
+     * undefined for a member the inputs list as it is. */
+    standsFor?: (sourceId: string) => { readonly id: string; readonly level: number } | undefined;
   };
   /** Called when the live solve exceeds the label ceiling and the compile
    * takes the minimum-token cut instead (#252), so a host can tell whoever
@@ -298,7 +304,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     if (!Number.isFinite(cap) || cap <= 0) return [];
     const gaps = new Set(forest.gapBearingSummaryIds);
     const candidates = latentHigherLevelCandidates(inputs, forest, config, config.pressureGroups?.())
-      .filter((candidate) => !candidate.sourceIds.some((id) => gaps.has(id)))
+      .filter((candidate) => !candidate.forestSourceIds.some((id) => gaps.has(id)))
       .slice(0, cap);
     const relieving: { request: ProduceRequest; relief: number }[] = [];
     for (const candidate of candidates) {
@@ -774,7 +780,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
           return after ? winner : { score: value, candidate: c };
         }, { score: Infinity, candidate: joint.selected }).candidate
     ).frontier;
-    const used = new Set(candidates.filter((candidate) => candidate.sourceIds.some((sourceId) =>
+    const used = new Set(candidates.filter((candidate) => candidate.forestSourceIds.some((sourceId) =>
       whatIf.base.summary(sourceId)?.leafIds.some((leafId) => frontier.get(leafId) === candidate.level))));
     const approximate = Boolean(
       joint.propagation &&
@@ -802,7 +808,11 @@ export class KvUnifiedStrategy implements FoldingSolver {
 interface LatentCandidate {
   readonly id: string;
   readonly level: number;
+  /** The group's members, as the host names them and the request carries them. */
   readonly sourceIds: readonly string[];
+  /** The summaries the inputs list for `sourceIds`, in order (`standsFor`):
+   * what the candidate is priced and simulated over. */
+  readonly forestSourceIds: readonly string[];
   readonly request: ProduceRequest;
   readonly expectedRecallTokens: number;
   readonly conservativeRecallTokens: number;
@@ -857,14 +867,20 @@ function latentHigherLevelCandidates(
   const candidates: LatentCandidate[] = [];
   for (const sourceIds of groups ?? latentRootGroups(inputs, forest, Math.max(2, Math.floor(config.mergeThreshold)))) {
     if (sourceIds.length < 2 || config.blocked?.(sourceIds, groups !== undefined)) continue;
-    const sources = sourceIds.map((id) => forest.summary(id));
+    // A host group can name an entry that carries a summary up a level. The
+    // forest lists the summary it carries, so the member is found there and
+    // read at the level the host merges it at.
+    const stood = groups === undefined ? [] : sourceIds.map((id) => config.standsFor?.(id));
+    const forestSourceIds = sourceIds.map((id, i) => stood[i]?.id ?? id);
+    const sources = forestSourceIds.map((id) => forest.summary(id));
+    const levels = sources.map((source, i) => stood[i]?.level ?? source?.level);
     const first = sources[0];
     const last = sources.at(-1);
     if (!first || !last || sources.some((source, i) =>
-      !source || !rootIds.has(source.id) || source.level !== first.level ||
+      !source || !rootIds.has(source.id) || levels[i] !== levels[0] || levels[i]! < source.level ||
       !inputs.summaries.has(source.id) || getSummaryParentId(inputs.summaries.get(source.id)!) ||
       (i > 0 && sources[i - 1]!.lastSequence + 1 !== source.firstSequence))) continue;
-    const level = first.level + 1;
+    const level = levels[0]! + 1;
     const existingCosts = costsByLevel.get(level) ?? [];
     const expectedRecallTokens = quantile(existingCosts, 0.5, Math.max(1, config.fallbackRecallTokens));
     const conservativeRecallTokens = quantile(existingCosts, 0.8, Math.max(expectedRecallTokens, config.fallbackRecallTokens));
@@ -876,6 +892,7 @@ function latentHigherLevelCandidates(
       id: `__latent:L${level}:${sourceIds.join('+')}`,
       level,
       sourceIds,
+      forestSourceIds,
       request: {
         level,
         range: { firstChunkId: firstLeaf.id, lastChunkId: lastLeaf.id },
@@ -988,7 +1005,7 @@ function withLatentCandidates(
   const summaries = new Map(inputs.summaries);
   const recallPairTokens = new Map(inputs.recallPairTokens ?? []);
   for (const { candidate, recallTokens } of candidates) {
-    const sourceEntries = candidate.sourceIds.map((id) => summaries.get(id)!);
+    const sourceEntries = candidate.forestSourceIds.map((id) => summaries.get(id)!);
     for (const source of sourceEntries) {
       summaries.set(source.id, { ...source, parentId: candidate.id, mergedInto: undefined });
     }
@@ -998,7 +1015,7 @@ function withLatentCandidates(
       content: '[latent summary candidate]',
       tokens: recallTokens,
       sourceLevel: candidate.level - 1,
-      sourceIds: [...candidate.sourceIds],
+      sourceIds: [...candidate.forestSourceIds],
       sourceRange: {
         first: sourceEntries[0]!.sourceRange.first,
         last: sourceEntries.at(-1)!.sourceRange.last,
