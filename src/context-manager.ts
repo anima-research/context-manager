@@ -4793,11 +4793,8 @@ export class ContextManager {
 
   /**
    * Host hook: replace the recorded system prompt outright. Unlike
-   * setSystemPrompt, an empty or undefined value clears the slot, so a host
-   * whose agent no longer has a system prompt stops serving the old one.
-   * The change applies to mints assembled after it, which after a clear go
-   * out in their no-system-prompt shape; a mint already in flight finishes
-   * under the prompt it was built with.
+   * setSystemPrompt, an empty or undefined value clears it. A mint already
+   * in flight keeps the prompt it was built with.
    */
   replaceSystemPrompt(text: string | undefined): void {
     this.systemPrompt = text && text.length > 0 ? text : undefined;
