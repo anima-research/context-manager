@@ -18,6 +18,7 @@ const passthroughKeys = [
   'compressionToolProseFallback',
   'compressionSplitFallback',
   'compressionSplitPlaceholder',
+  'compressionSplitToolRoundPlaceholder',
   'compressionSplitMaxCallsPerChunk',
   'compressionSplitMaxCallsPer10Min',
   'compressionFallbackModel',

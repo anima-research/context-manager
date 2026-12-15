@@ -14591,8 +14591,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 // other answer leaves the chunk to quarantine, where it can be retried.
                 if (this.config.compressionSplitToolRoundPlaceholder !== true || outcome !== 'refusal') return false;
                 const ids = subset.map((m) => m.id).join(', ');
-                // Tool names are structural (set by the call), so they may be named.
-                const tools = [...new Set(subset.flatMap((m) => m.content.flatMap((b) => (b.type === 'tool_use' ? [b.name] : []))))];
+                // A tool name can be model-written text (an XML tool call is parsed from the
+                // reply), so only a name of plain identifier characters is named, at most 4.
+                const named = [...new Set(subset.flatMap((m) => m.content.flatMap((b) => (b.type === 'tool_use' ? [b.name] : []))))]
+                  .filter((name) => typeof name === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(name));
+                const tools = named.length > 4 ? [...named.slice(0, 4), '…'] : named;
                 const ph = `[Operator note — not the resident's words: one preserved tool exchange${tools.length > 0 ? ` (${tools.join(', ')})` : ''} at this point (message ids ${ids}) was not summarized in this entry; its exact source remains in the record.]`;
                 parts.push({ range: [a, b], kind: 'placeholder', toolRound: true, tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
                 return true;

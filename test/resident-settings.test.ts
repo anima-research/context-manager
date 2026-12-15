@@ -10,6 +10,12 @@ class Expose extends AutobiographicalStrategy {
 const forward = (recipeStrategy: Record<string, unknown>) =>
   residentStrategyOptions(recipeStrategy, 'test-model', 'Ada');
 
+it('resident settings forward both split placeholder options', () => {
+  const forwarded = forward({ compressionSplitFallback: true, compressionSplitPlaceholder: true, compressionSplitToolRoundPlaceholder: true });
+  assert.equal(forwarded.compressionSplitPlaceholder, true);
+  assert.equal(forwarded.compressionSplitToolRoundPlaceholder, true);
+});
+
 it('resident settings forward recipe instructions, which the constructor validates', () => {
   const recipe = JSON.parse('{"agent":{"strategy":{"compressionInstructions":{"templates":{"opening":"DRAIN CUSTOM"}},"identityReminder":"REMINDER","unknown":"ignored"}}}');
   const forwarded = forward(recipe.agent.strategy);

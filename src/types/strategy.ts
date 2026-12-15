@@ -2795,7 +2795,10 @@ export interface AutobiographicalConfig {
   /**
    * With compressionSplitFallback: a refused piece that is one indivisible tool round of two or
    * more messages is replaced by an operator-authored placeholder naming its tools and message
-   * ids (the originals stay in the record), instead of sending the chunk to quarantine. Off by default.
+   * ids (the originals stay in the record), instead of sending the chunk to quarantine. A cycle
+   * bundled into one message is compressionSplitPlaceholder's. A tool name is named only if it is
+   * 1-64 characters of letters, digits and `_ . : -`. Turning it on doesn't reopen a chunk already
+   * quarantined. Off by default.
    */
   compressionSplitToolRoundPlaceholder?: boolean;
   /** Split-stitch: max sub-calls per chunk (default 40). */
