@@ -4,12 +4,10 @@ import { rmSync } from 'node:fs';
 import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy } from '../src/index.js';
 import type { AutobiographicalOptions } from '../src/index.js';
-import { lateResultsAsText } from '../src/normalize-tool-messages.js';
 import type { Chunk } from '../src/strategies/autobiographical.js';
 
-// #354: parallel calls answered one result to a message, with a chunk ending
-// between the results. The later results' call isn't in their chunk's
-// request, and the request used to drop them.
+// Parallel calls answered one result to a message, with a chunk ending
+// between the results: the later results' chunk doesn't hold their call (#354).
 
 const STORE = './test-late-tool-results';
 const clean = () => rmSync(STORE, { recursive: true, force: true });
@@ -91,25 +89,5 @@ describe('a tool result that lands in a later chunk than its call', () => {
     );
     assert.ok(!parted, 'premise: one chunk holds every result');
     assert.deepEqual(reached(answered), RESULTS);
-  });
-});
-
-describe('lateResultsAsText', () => {
-  it('leaves an answered pair as it is, and keeps a late result\'s images and its error', () => {
-    const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'AAAA' } } as unknown as ContentBlock;
-    const pair = [{ participant: 'agent', content: [use('b')] }, { participant: 'user', content: [result('b', 'ok')] }];
-    const late = { participant: 'user', content: [result('a', [text('half'), image], { isError: true })] };
-    const out = lateResultsAsText([late, ...pair], [{ content: [use('a')] }, late, ...pair]);
-    assert.deepEqual(out, [
-      { participant: 'user', content: [text('[Error from an earlier tool call: read_file {"path":"a.txt"}]\n'), text('half'), image] },
-      ...pair,
-    ]);
-  });
-
-  it('names the id alone when two stored calls share it, and leaves a result no stored call has the id of', () => {
-    const late = [{ participant: 'user', content: [result('a', 'x')] }];
-    const shared = lateResultsAsText(late, [{ content: [use('a', 1), use('a', 2)] }]);
-    assert.deepEqual(shared[0]!.content, [text('[Result from an earlier tool call: a]\n'), text('x')]);
-    assert.deepEqual(lateResultsAsText(late, [{ content: [use('b')] }]), late);
   });
 });

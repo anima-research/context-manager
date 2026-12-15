@@ -58,7 +58,7 @@ import {
 } from './settle-summaries.js';
 import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
 import { selectKeeperL1s } from './keeper-selection.js';
-import { answeredCallIndexes, lateResultsAsText, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
+import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
 import {
   hoistToolProse,
   DEFAULT_TOOL_PROSE_FIELD,
@@ -12730,8 +12730,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // (rebuildChunks tries to avoid this, but covers only the most common
       // case). The API rejects any tool_use that isn't immediately followed
       // by its tool_result, and any tool_result that doesn't follow a use.
-      // Such a result goes as text, so it still reaches the summarizer.
-      const cleaned = stripUnpairedToolBlocks(lateResultsAsText(collapsed, allMessages));
+      const cleaned = stripUnpairedToolBlocks(collapsed, allMessages);
 
       return { llmMessages, sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped };
     };
@@ -12917,9 +12916,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const request = this.prepareCompressionAhead(authoredRequest);
     let sourceOnlyFallbackRequest: NormalizedRequest | undefined;
     if (sourceOnlyFallbackMessages) {
-      const sourceOnlyCleaned = stripUnpairedToolBlocks(lateResultsAsText(
-        this.collapseConsecutiveMessages(splitMixedToolMessages(sourceOnlyFallbackMessages)), allMessages,
-      ));
+      const sourceOnlyCleaned = stripUnpairedToolBlocks(
+        this.collapseConsecutiveMessages(splitMixedToolMessages(sourceOnlyFallbackMessages)),
+        allMessages,
+      );
       const sourceOnlyFallbackWireMessages = sourceOnlyCleaned
         .map(m => ({ participant: m.participant, content: stripEmptyTextBlocks(m.content) }))
         .filter(m => m.content.length > 0);
@@ -14411,7 +14411,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               ...subset.map((m) => ({ participant: m.participant, content: compressionInputContent(m.content) })),
               { participant: 'Context Manager', content: [{ type: 'text', text: this.applyIdentityReminder(this.getCompressionInstruction(chunk, target), this.chunkIsWitnessed(chunk)) }] as ContentBlock[] },
             ];
-            const cleaned = stripUnpairedToolBlocks(lateResultsAsText(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)), allMessages));
+            const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)), allMessages);
             // runAttempt prepares this request before dispatch and trace hashing.
             return {
               ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),
@@ -16199,7 +16199,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // target, or the raw middle, follows the last ladder answer.
     const split = splitMixedToolMessages(this.separateRecallAnswers(llmMessages));
     const collapsed = this.collapseConsecutiveMessages(split);
-    const cleaned = stripUnpairedToolBlocks(lateResultsAsText(collapsed, allMessages));
+    const cleaned = stripUnpairedToolBlocks(collapsed, allMessages);
 
     // Final wire-shape messages. Sanitize: strip empty text blocks and drop
     // any message left with no content (empty text reaches the API as a 400

@@ -122,9 +122,14 @@ export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<numb
  * case AND the very-last-message case AND any future not-yet-anticipated
  * source of unpaired blocks. Anything more specific would mislead the
  * debugger reading the compressed conversation later.
+ *
+ * A result whose call is in `stored`, the store's messages, goes as text
+ * instead of being dropped. A chunk can end between the results of parallel
+ * calls, and the summarizer would never see the later ones.
  */
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],
+  stored: ReadonlyArray<{ content: ContentBlock[] }> = [],
 ): Array<{ participant: string; content: ContentBlock[] }> {
   const starts: number[] = [];
   const blocks: ContentBlock[] = [];
@@ -139,8 +144,13 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
     paired.add(at);
   });
   return messages.map((msg, m) => {
-    const trimmed = msg.content.filter((block, b) => (block.type === 'tool_use' || block.type === 'tool_result' ? paired.has(starts[m]! + b) : true));
-    if (trimmed.length === msg.content.length) {
+    let stripped = false;
+    const trimmed = msg.content.flatMap((block, b): ContentBlock[] => {
+      if ((block.type !== 'tool_use' && block.type !== 'tool_result') || paired.has(starts[m]! + b)) return [block];
+      stripped = true;
+      return block.type === 'tool_result' ? lateResultAsText(block, stored) : [];
+    });
+    if (!stripped) {
       return { participant: msg.participant, content: msg.content };
     }
     return {
@@ -155,38 +165,18 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
   });
 }
 
-/**
- * Render each `tool_result` that answers no `tool_use` before it in
- * `messages` as text that names the call it answers, so that
- * stripUnpairedToolBlocks doesn't drop it. A compression request needs this
- * when a chunk ends between the results of parallel calls: the results in the
- * next chunk have no call there (#354). The label holds the call's input too,
- * since the request for the call's own chunk drops a call it has no result
- * for. The call is looked up in `stored`, the store's messages. If more than
- * one there has the result's id, the label gives the id; if none does, the
- * result stays as it is, and the strip drops it.
- */
-export function lateResultsAsText<T extends { participant: string; content: ContentBlock[] }>(
-  messages: readonly T[],
+/** A result sent apart from its call, as text that names the call, or nothing where `stored` has no call with its id. */
+function lateResultAsText(
+  result: Extract<ContentBlock, { type: 'tool_result' }>,
   stored: ReadonlyArray<{ content: ContentBlock[] }>,
-): Array<{ participant: string; content: ContentBlock[] }> {
-  const blocks = messages.flatMap((msg) => msg.content);
-  const answered = answeredCallIndexes(blocks);
-  const late = new Set(blocks.filter((block, i) => block.type === 'tool_result' && answered[i] === undefined));
-  if (late.size === 0) return [...messages];
-  const calls = stored.flatMap((msg) => msg.content).filter((block) => block.type === 'tool_use');
-  return messages.map((msg) => {
-    if (!msg.content.some((block) => late.has(block))) return msg;
-    const content = msg.content.flatMap((block): ContentBlock[] => {
-      if (block.type !== 'tool_result' || !late.has(block)) return [block];
-      const [call, another] = calls.filter((c) => c.id === block.toolUseId);
-      if (!call) return [block];
-      const named = another ? block.toolUseId : `${call.name} ${JSON.stringify(call.input)}`;
-      return [
-        { type: 'text', text: `[${block.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
-        ...(typeof block.content === 'string' ? [{ type: 'text' as const, text: block.content }] : block.content),
-      ];
-    });
-    return { participant: msg.participant, content: releaseEditedRawForms(msg.content, content) };
-  });
+): ContentBlock[] {
+  const [call, another] = stored.flatMap((msg) =>
+    msg.content.flatMap((block) => (block.type === 'tool_use' && block.id === result.toolUseId ? [block] : [])));
+  if (!call) return [];
+  // Ids can repeat (answeredCallIndexes), and nothing here says which of two calls it answers.
+  const named = another ? result.toolUseId : `${call.name} ${JSON.stringify(call.input)}`;
+  return [
+    { type: 'text', text: `[${result.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
+    ...(typeof result.content === 'string' ? [{ type: 'text' as const, text: result.content }] : result.content),
+  ];
 }
