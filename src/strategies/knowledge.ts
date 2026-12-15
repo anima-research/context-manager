@@ -64,11 +64,6 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     return false;
   }
 
-  /** Its chunks are cut again at every rebuild, so a refused one can come back recut. */
-  protected get holdsRecutQuarantinedChunks(): boolean {
-    return true;
-  }
-
   protected mergeLiveL1Ids(stored?: ReadonlyMap<string, SummaryEntry | undefined>): ReadonlySet<string> {
     // Like rebuildChunks' coverage map, later archived L1s own shared rows,
     // even if already parented. Recut chunks need not link to those L1s.

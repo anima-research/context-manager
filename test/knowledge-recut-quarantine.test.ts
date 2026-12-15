@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ContextManager, KnowledgeStrategy } from '../src/index.js';
-import type { Chunk } from '../src/strategies/autobiographical.js';
 import type { StrategyContext } from '../src/types/index.js';
 
 // A recut over part of a refused chunk is still sent: quarantined-span.test.ts.
@@ -13,69 +12,108 @@ import type { StrategyContext } from '../src/types/index.js';
 const dir = mkdtempSync(join(tmpdir(), 'knowledge-recut-quarantine-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const MARK = 'refused-span-mark';
 const CONFIG = {
-  compressionModel: 'same-model', targetChunkTokens: 100, recentWindowTokens: 0, headWindowTokens: 0,
+  compressionModel: 'same-model', targetChunkTokens: 1000, summaryTargetTokens: 50, recentWindowTokens: 0, headWindowTokens: 0,
   autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99, compressionRefusalCurveFallbacks: 0,
 };
 
 class KnowledgeProbe extends KnowledgeStrategy {
-  closedChunks(): Chunk[] { return this.chunks; }
-  run(chunk: Chunk, ctx: StrategyContext): Promise<void> { return this.compressChunkHierarchical(chunk, ctx); }
+  get ledgerId() { return this.compressionRefusalQuarantineLedgerStateId; }
+  tail() { return this.chunks.at(-1)!; }
+  queued(ctx: StrategyContext): boolean { return this.compressionWorkQueued(ctx.messageStore, 'hierarchical'); }
+  relief(): number { return this.queuedReliefTokens(); }
 }
 
-function summarizer() {
-  const requests: string[] = [];
+/** A store whose one chunk, the open tail, the model refuses until `accept`. */
+async function open(name: string, config: Record<string, unknown> = {}) {
+  const strategy = new KnowledgeProbe({ ...CONFIG, ...config } as never);
+  const model = { calls: 0, accept: false };
   const membrane = {
-    complete: async (request: unknown) => {
-      const text = JSON.stringify(request);
-      requests.push(text);
-      if (text.includes(MARK)) {
-        return {
-          content: [], stopReason: 'refusal', usage: { inputTokens: 100, outputTokens: 0 },
-          raw: { response: { stop_details: { category: 'cyber' } } },
-        };
-      }
-      return { content: [{ type: 'text', text: `a memory ${requests.length}` }], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } };
+    complete: async () => {
+      model.calls++;
+      return model.accept
+        ? { content: [{ type: 'text', text: 'a memory' }], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } }
+        : { content: [], stopReason: 'refusal', usage: { inputTokens: 100, outputTokens: 0 }, raw: { response: { stop_details: { category: 'cyber' } } } };
     },
   };
-  return { membrane: membrane as never, requests };
+  const manager = await ContextManager.open({ path: join(dir, name), strategy, membrane: membrane as never });
+  const ctx = (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
+  /** The tail grows by a message, and is queued again. */
+  const grow = async (): Promise<void> => {
+    manager.addMessage('User', [{ type: 'text', text: 'substantive '.repeat(12) }]);
+    await manager.compile();
+  };
+  /** The calls a tick makes. */
+  const tick = async (): Promise<number> => {
+    const before = model.calls;
+    await strategy.tick(ctx);
+    return model.calls - before;
+  };
+  const refuse = async (sizes: number): Promise<void> => {
+    for (let size = 1; size <= sizes; size++) {
+      await grow();
+      assert.ok(await tick() > 0, `size ${size} is a fresh attempt`);
+    }
+  };
+  return { strategy, model, manager, ctx, grow, tick, refuse };
 }
 
-const context = (manager: ContextManager): StrategyContext =>
-  (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
-const carriesMark = (chunk: Chunk) => chunk.messages.some((m) => JSON.stringify(m.content).includes(MARK));
+describe('KnowledgeStrategy and a refused chunk that grows', () => {
+  for (const [name, config] of [['default', {}], ['source-only fallback', { compressionSourceOnlyFallback: true }]] as const) {
+    it(`counts each size it was refused at toward the shape cap, then holds it raw (${name})`, async () => {
+      const { strategy, manager, ctx, grow, tick, refuse } = await open(`cap ${name}`, config);
+      await refuse(3);
+      await grow();
+      assert.equal(strategy.queued(ctx), false, 'the fourth size is no queued work');
+      assert.equal(strategy.relief(), 0, 'and no relief');
+      assert.deepEqual(strategy.previewCarries({ asDrain: true }), { steps: [] }, 'and no chunk a drain waits for');
+      const { count, spans } = strategy.getCompressionQuarantineStatus();
+      const ids = strategy.tail().messages.map((m) => m.id);
+      assert.deepEqual([count, spans.map((s) => [s.firstMessageId, s.lastMessageId, s.records])], [3, [[ids[0], ids.at(-1), 3]]],
+        'the status names one span, over the chunk as it stands');
 
-describe('KnowledgeStrategy and a refused chunk it cuts again', () => {
-  it('holds a recut chunk over the refused messages raw, and sends them to no request', async () => {
-    const path = join(dir, 'recut');
-    const first = new KnowledgeProbe(CONFIG as never);
-    const one = summarizer();
-    const opened = await ContextManager.open({ path, strategy: first, membrane: one.membrane });
-    for (let i = 0; i < 24; i++) {
-      opened.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: `${i === 0 ? `${MARK} ` : ''}raw-${i} ${'substantive '.repeat(12)}` }]);
-    }
-    await opened.compile();
-    const refused = first.closedChunks().find(carriesMark)!;
-    await first.run(refused, context(opened));
-    assert.equal(first.getCompressionQuarantineStatus().count, 1, 'premise: the chunk was refused into the quarantine');
-    const refusedIds = refused.messages.map((m) => m.id);
-    await opened.close();
+      assert.equal(await tick(), 0, 'a tick sends it in no request');
+      assert.ok(!strategy.tail().compressed, 'and it stays raw');
 
-    // Larger chunks: the rebuild cuts a chunk over the refused messages and more.
-    const strategy = new KnowledgeProbe({ ...CONFIG, targetChunkTokens: 220 } as never);
-    const { membrane, requests } = summarizer();
-    const manager = await ContextManager.open({ path, strategy, membrane });
-    await manager.compile();
-    const recut = strategy.closedChunks().find(carriesMark)!;
-    const ids = recut.messages.map((m) => m.id);
-    assert.notDeepEqual(ids, refusedIds, 'premise: the rebuild cut the refused chunk again');
-    assert.ok(refusedIds.every((id) => ids.includes(id)), 'premise: the new chunk holds every refused message');
+      await strategy.clearCompressionRefusalQuarantine();
+      await grow();
+      assert.ok(strategy.queued(ctx) && strategy.relief() > 0, 'premise: only the quarantine kept it out of both counts');
+      await manager.close();
+    });
+  }
 
-    await strategy.run(recut, context(manager));
-    assert.equal(requests.filter((r) => r.includes(MARK)).length, 0, 'no request carries the refused messages again');
-    assert.ok(!recut.compressed, 'the recut chunk stays raw');
-    assert.equal(strategy.getCompressionQuarantineStatus().count, 1, 'and no second refusal is quarantined');
-    await manager.close();
-  });
+  for (const config of [{ compressionFallbackModel: 'other-model' }, { compressionModel: 'other-model' }, { compressionSourceOnlyFallback: true }]) {
+    it(`sends a held chunk again under ${JSON.stringify(config)}, and its L1 clears every record`, async () => {
+      const name = `release ${Object.entries(config)}`;
+      const first = await open(name);
+      await first.refuse(3);
+      await first.manager.close();
+
+      const { strategy, model, manager, grow, tick } = await open(name, config);
+      model.accept = true;
+      await grow();
+      assert.equal(await tick(), 1);
+      assert.ok(strategy.tail().compressed);
+      assert.equal(strategy.getCompressionQuarantineStatus().count, 0);
+      await manager.close();
+    });
+  }
+
+  for (const [what, damage] of [
+    ['not a list', (ids: string[]) => ids.join()],
+    ['a list its hash is not of', (ids: string[]) => ids.slice(1)],
+  ] as const) {
+    it(`goes by the hash alone where a record's ids are ${what}`, async () => {
+      const { strategy, manager, ctx, grow, tick, refuse } = await open(`damaged ${what}`);
+      await refuse(2);
+      const store = manager.getStore();
+      const ledger = store.getStateJson(strategy.ledgerId) as { record?: { sourceIds: unknown } }[];
+      for (const { record } of ledger) if (record) record.sourceIds = damage(record.sourceIds as string[]);
+      store.setStateJson(strategy.ledgerId, ledger);
+      await grow();
+      assert.ok(strategy.queued(ctx), 'neither record holds the grown chunk');
+      assert.ok(await tick() > 0, 'and it is sent');
+      await manager.close();
+    });
+  }
 });

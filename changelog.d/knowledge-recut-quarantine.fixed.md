@@ -1,3 +1,4 @@
-- `KnowledgeStrategy`: a chunk recut over every message of one the
-  compression model refused stays held raw, instead of sending the refused
-  messages again under a new source hash.
+- `KnowledgeStrategy`: a refused chunk that grows no longer starts over at
+  every size. Its refusals count toward the cap of three attempts any chunk
+  has, a change of compression model or fallback releases it as it does any
+  chunk, and the quarantine's status and cleanup follow the grown chunk.
