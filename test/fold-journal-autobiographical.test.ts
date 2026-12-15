@@ -20,6 +20,10 @@ class SeedableStrategy extends AutobiographicalStrategy {
     this.pushSummary({ ...entry, created: 0 });
   }
 
+  dropAll(): void {
+    this.summaries = [];
+  }
+
   /** An empty summary as a store from before pushSummary refused them can hold one. */
   seedLegacy(entry: Omit<SummaryEntry, 'created'>): void {
     this.summaries.push({ ...entry, created: 0 });
@@ -42,7 +46,7 @@ async function withStore<T>(run: (path: string) => Promise<T>): Promise<T> {
 
 async function setup(path: string, options: AutobiographicalOptions = {}) {
   const strategy = new SeedableStrategy({ headWindowTokens: 0, recentWindowTokens: 8, ...options });
-  const cm = await ContextManager.open({ foldReceipts: true, path, strategy });
+  const cm = await ContextManager.open({ path, strategy });
   const ids = [
     cm.addMessage('user', text('zz-turn-one')),
     cm.addMessage('user', text('zz-turn-two')),
@@ -99,6 +103,18 @@ describe('autobiographical rendered layout', () => {
       // Each recall question and answer names its summary.
       const kinds = result.provenance!.messages.map((m) => m.kind);
       assert.equal(kinds.filter((k) => k === 'summary').length, 6);
+      cm.close();
+    });
+  });
+
+  it('expands a summary as it was at the compile, though the strategy dropped its summaries since', async () => {
+    await withStore(async (path) => {
+      const { cm, strategy, ids } = await setup(path);
+      seedAll(strategy, ids);
+      const expected = structuredClone((await cm.compile(BUDGET)).provenance!.layout);
+      const late = (await cm.compile(BUDGET)).provenance!;
+      strategy.dropAll();
+      assert.deepEqual(late.layout, expected);
       cm.close();
     });
   });
@@ -370,7 +386,7 @@ describe('kv-unified rendered layout', () => {
   it('covers every view message in exactly one unit, names the summaries it folds into, and records the fold', async () => {
     await withStore(async (path) => {
       const strategy = new SeedableStrategy({ adaptiveResolution: true, foldingStrategy: 'kv-unified', headWindowTokens: 0, recentWindowTokens: 100, kvUnified } as AutobiographicalOptions);
-      const cm = await ContextManager.open({ foldReceipts: true, path, strategy });
+      const cm = await ContextManager.open({ path, strategy });
       const ids: string[] = [];
       for (let i = 0; i < 40; i++) ids.push(cm.addMessage(i % 2 ? 'Claude' : 'user', text(`turn ${i} ${'lorem ipsum dolor sit amet '.repeat(20)}`)));
       for (let s = 0; s < 4; s++) {

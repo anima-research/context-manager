@@ -121,7 +121,7 @@ function cleanup(): void {
 }
 
 async function open(strategy = new ScriptedStrategy()): Promise<{ cm: ContextManager; strategy: ScriptedStrategy }> {
-  const cm = await ContextManager.open({ foldReceipts: true, path: STORE, strategy, namespace: 'agents/tester' });
+  const cm = await ContextManager.open({ path: STORE, strategy, namespace: 'agents/tester' });
   return { cm, strategy };
 }
 
@@ -748,7 +748,7 @@ describe('fold journal', () => {
     const { cm: a } = await open();
     const ids = add(a, 4);
     const narrowing = new ScriptedStrategy();
-    const b = await ContextManager.open({ foldReceipts: true, store: a.getStore(), strategy: narrowing, namespace: 'agents/tester' });
+    const b = await ContextManager.open({ store: a.getStore(), strategy: narrowing, namespace: 'agents/tester' });
     assert.equal((await acceptCompile(a))?.kind, 'baseline');
     narrowing.plan.set(ids[0]!, 'omit');
     narrowing.plan.set(ids[1]!, 'omit');
@@ -866,43 +866,51 @@ describe('compile provenance', () => {
   beforeEach(cleanup);
   afterEach(cleanup);
 
-  it('builds no layout, and accepts no round, on a manager opened without foldReceipts', async () => {
-    let described = 0;
+  it('reads what the rendered summaries cover only once the layout is read', async () => {
+    let read = 0;
     class Counting extends ScriptedStrategy {
       override describeRenderedSummaries(ids: readonly string[]) {
-        described++;
-        return super.describeRenderedSummaries(ids);
+        return new Map([...super.describeRenderedSummaries(ids)].map(([id, info]) => [id, {
+          ...info,
+          get leaves() { read++; return info.leaves; },
+        }] as const));
       }
     }
-    const strategy = new Counting();
-    const plain = await ContextManager.open({ path: STORE, strategy, namespace: 'agents/tester' });
-    const ids = add(plain, 3);
+    const { cm, strategy } = await open(new Counting());
+    const ids = add(cm, 3);
     for (const id of ids.slice(0, 2)) strategy.plan.set(id, { summary: 'L1-0', level: 1 });
-    const without = await plain.compile(BUDGET);
-    assert.equal(without.provenance!.layout, null);
-    assert.equal('journalMark' in without.provenance!, false);
-    assert.equal(described, 0, 'no summary is described for a layout nobody takes');
-    assert.throws(() => plain.acceptRound({ provenance: without.provenance! }), /foldReceipts: true/);
-    assert.equal(layoutRecords(plain.getStore()).length, 0);
-
-    // The same compile with it: only the layout and the mark are more.
-    const same = new ScriptedStrategy();
-    same.plan = strategy.plan;
-    const keeping = await ContextManager.open({ foldReceipts: true, store: plain.getStore(), strategy: same, namespace: 'agents/tester' });
-    const kept = await keeping.compile(BUDGET);
-    assert.ok(kept.provenance!.layout, 'setup: the strategy reports a layout');
-    assert.deepEqual(without.messages, kept.messages);
-    assert.deepEqual(without.provenance!.messages, kept.provenance!.messages);
-    assert.deepEqual([...without.rawBodies!], [...kept.rawBodies!]);
-    assert.equal(keeping.acceptRound({ provenance: kept.provenance! })?.kind, 'baseline');
-    if (ContextManager.supportsDerivation(plain.getStore())) {
-      const child = await keeping.derive({ branch: 'child', strategy: new ScriptedStrategy() });
-      assert.ok((await child.compile(BUDGET)).provenance!.layout, 'a derived manager takes its parent\'s setting');
-      child.close();
-    }
-    keeping.close();
-    plain.close();
+    const { provenance } = await cm.compile(BUDGET);
+    assert.equal(read, 0, 'a compile nobody accepts walks none of them');
+    assert.equal(cm.acceptRound({ provenance: provenance! })?.kind, 'baseline');
+    assert.equal(read, 1);
+    assert.equal(provenance!.layout, provenance!.layout, 'one object, however often it is read');
+    assert.equal(read, 1);
+    cm.close();
   });
+
+  for (const presented of [false, true]) {
+    it(`a layout read late is the compile's own, whatever changed since (${presented ? 'rows presented' : 'the window is the record'})`, async () => {
+      const { cm, strategy } = await open();
+      const ids = add(cm, 6);
+      if (presented) cm.presentRows([]);
+      for (const id of ids.slice(0, 2)) strategy.plan.set(id, { summary: 'L1-0', level: 1 });
+      strategy.plan.set(ids[2]!, 'omit');
+      const expected = structuredClone((await cm.compile(BUDGET)).provenance!.layout);
+      assert.equal(expected!.keyedBy, presented ? 'ordinal' : 'sequence');
+
+      const late = await cm.compile(BUDGET);
+      cm.editMessage(ids[3]!, [{ type: 'text', text: 'edited since, to something a good deal longer than it was' }]);
+      cm.removeMessage(ids[4]!);
+      const added = add(cm, 2, 'later');
+      if (presented) cm.presentRows(added);
+      strategy.plan.clear();
+      strategy.plan.set(ids[5]!, { summary: 'L1-1', level: 1 });
+      for (const message of late.messages) message.content = [];
+      await cm.compile(BUDGET);
+      assert.deepEqual(late.provenance!.layout, expected);
+      cm.close();
+    });
+  }
 
   it('names the raw bodies and summaries behind each compiled message, and spliced injections', async () => {
     const { cm, strategy } = await open();
@@ -1012,7 +1020,7 @@ describe('fold journal size', () => {
     // Anarchid's passthrough probe: one message and one accepted round per
     // turn, a 6k budget, other records between the messages (gapped
     // sequences, the journal's own records among them).
-    const cm = await ContextManager.open({ foldReceipts: true, path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
+    const cm = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
     const store = cm.getStore();
     const budget: TokenBudget = { maxTokens: 6000, reserveForResponse: 0 };
     let filled = -1;
@@ -1072,7 +1080,7 @@ describe('fold journal size', () => {
     // A small window: each unchanged round writes a small delta record, so the
     // records soon outweigh the snapshot, and a rebuild never reads more than
     // about two snapshots' worth.
-    const cm = await ContextManager.open({ foldReceipts: true, path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
+    const cm = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
     for (let i = 0; i < 10; i++) cm.addMessage('user', [{ type: 'text', text: `message ${i}` }]);
     const { journal } = fastJournal(cm);
     for (let round = 0; round < 60; round++) {
@@ -1096,7 +1104,7 @@ describe('fold journal size', () => {
     // A history of 100,000 messages behind a raw window, sequences two apart,
     // and arrivals only (no fold, so no receipt). Its snapshot outweighs 300
     // small deltas, so no snapshot follows, however many deltas there are.
-    let cm = await ContextManager.open({ foldReceipts: true, path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
+    let cm = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
     const branch = cm.currentBranchRef();
     const omitted = 99_950;
     let members = Array.from({ length: 100_000 }, (_, i) => 2 * (i + 1));
@@ -1136,7 +1144,7 @@ describe('fold journal size', () => {
     // message turning omitted is one change, which it reports only when the
     // rebuild holds every arrival, and every unit in place.
     cm.close();
-    cm = await ContextManager.open({ foldReceipts: true, path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
+    cm = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy(), namespace: 'agents/tester' });
     const receipt = fastJournal(cm).journal.accept(provenance(layoutOf({ k: 'o', n: 1 })), Date.now(), undefined);
     assert.deepEqual(receipt?.changes?.map((c) => [c.first.sequence, c.last.sequence, c.before.form, c.after.form]),
       [[members.at(-1), members.at(-1), 'raw', 'omitted']]);
@@ -1500,7 +1508,7 @@ describe('fold journal durability and index', () => {
     const provenance = (await cm.compile(BUDGET)).provenance!;
     assert.throws(() => new FoldJournal(cm.getStore(), 'agents/other').accept(provenance, Date.now(), undefined),
       /namespace "agents\/tester" can't be accepted by the manager of "agents\/other"/);
-    const other = await ContextManager.open({ foldReceipts: true, store: cm.getStore(), strategy: new ScriptedStrategy(), namespace: 'agents/other' });
+    const other = await ContextManager.open({ store: cm.getStore(), strategy: new ScriptedStrategy(), namespace: 'agents/other' });
     assert.throws(() => other.acceptRound({ provenance }), /accept it on the manager that compiled it/);
     assert.equal(layoutRecords(cm.getStore()).length, 0);
     other.close();
@@ -1513,7 +1521,7 @@ describe('fold journal durability and index', () => {
     const provenance = (await cm.compile(BUDGET)).provenance!;
     const otherPath = `${STORE}-other`;
     rmSync(otherPath, { recursive: true, force: true });
-    const other = await ContextManager.open({ foldReceipts: true, path: otherPath, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    const other = await ContextManager.open({ path: otherPath, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
     try {
       add(other, 3);
       assert.throws(() => other.acceptRound({ provenance }), /has no live branch with that id and creation time, and this namespace has no readable record of one, so accepting it here again is refused the same way/);
@@ -1571,7 +1579,7 @@ describe('fold journal durability and index', () => {
         target = lastRecord(store);
         await cm.switchBranch(main.name);
       } else {
-        const other = await ContextManager.open({ foldReceipts: true, store, strategy: new ScriptedStrategy(), namespace: 'agents/other' });
+        const other = await ContextManager.open({ store, strategy: new ScriptedStrategy(), namespace: 'agents/other' });
         const otherReceipt = await acceptCompile(other);
         assert.equal(otherReceipt?.kind, 'baseline');
         target = otherReceipt!.id;
@@ -1833,7 +1841,7 @@ describe('fold journal durability and index', () => {
         return real.getRecord(id);
       },
     });
-    cm = await ContextManager.open({ foldReceipts: true, store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    cm = await ContextManager.open({ store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
     const errors: string[] = [];
     const error = console.error;
     console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
@@ -1863,7 +1871,7 @@ describe('fold journal durability and index', () => {
         return real.getRecord(id);
       },
     });
-    cm = await ContextManager.open({ foldReceipts: true, store: odd, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    cm = await ContextManager.open({ store: odd, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
     const errors: string[] = [];
     const error = console.error;
     console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
@@ -1886,7 +1894,7 @@ describe('fold journal durability and index', () => {
     const real = JsStore.openOrCreate({ path: STORE });
     let failSync = false;
     const flaky = wrapStore(real, { sync: () => { if (failSync) throw new Error('EIO (injected)'); real.sync(); } });
-    cm = await ContextManager.open({ foldReceipts: true, store: flaky, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    cm = await ContextManager.open({ store: flaky, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
     const errors: string[] = [];
     const error = console.error;
     console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
@@ -1938,7 +1946,7 @@ describe('fold journal durability and index', () => {
     const real = JsStore.openOrCreate({ path: STORE });
     // An object with no prototype has no toString, so String() throws on it.
     const flaky = wrapStore(real, { sync: () => { throw Object.create(null); } });
-    cm = await ContextManager.open({ foldReceipts: true, store: flaky, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    cm = await ContextManager.open({ store: flaky, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
     const errors: string[] = [];
     const error = console.error;
     const printable = (arg: unknown): string => { try { return String(arg); } catch { return '(unprintable)'; } };
@@ -1967,8 +1975,8 @@ describe('fold journal durability and index', () => {
     let reads = 0;
     const counted = wrapStore(real, { getRecord: (id: string) => { reads++; return real.getRecord(id); } });
     // Two namespaces new to the store: the first reads the history, the second nothing more of it.
-    const first = await ContextManager.open({ foldReceipts: true, store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/first' });
-    const second = await ContextManager.open({ foldReceipts: true, store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/second' });
+    const first = await ContextManager.open({ store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/first' });
+    const second = await ContextManager.open({ store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/second' });
     for (const m of [first, second]) m.addMessage('user', [{ type: 'text', text: 'hello' }]);
     reads = 0;
     assert.equal((await acceptCompile(first))?.kind, 'baseline');
@@ -1979,7 +1987,7 @@ describe('fold journal durability and index', () => {
     assert.ok(reads <= 3, `the second reads none of it again: ${reads}`);
     // The branch the history holds was noted on the way: it still compares
     // with its newest record, not as unrecorded.
-    const original = await ContextManager.open({ foldReceipts: true, store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    const original = await ContextManager.open({ store: counted, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
     original.addMessage('user', [{ type: 'text', text: 'and more' }]);
     assert.equal(await acceptCompile(original), null, 'an arrival, compared with the branch\'s newest record');
     original.close();

@@ -396,9 +396,9 @@ export interface CompileProvenance {
   /** Parallel to `CompileResult.messages`. */
   messages: CompiledMessageSources[];
   /**
-   * The rendered layout, or null when the manager wasn't opened with
-   * `foldReceipts: true` or the strategy does not report one (see
-   * `ContextStrategy.renderedForms`). Opaque to callers.
+   * The rendered layout, or null when the strategy does not report one
+   * (see `ContextStrategy.renderedForms`). Opaque to callers. Built when
+   * first read, as of the compile, and the same object from then on.
    */
   readonly layout: RenderedLayout | null;
   /** The active strategy's name. */

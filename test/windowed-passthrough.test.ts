@@ -91,7 +91,7 @@ describe('WindowedPassthroughStrategy: a branch change', () => {
 describe('WindowedPassthroughStrategy: the selection cause', () => {
   it('is \'window\' for a compile that moved the anchor, as its accepted round\'s receipt says', async () => {
     const strategy = new WindowedPassthroughStrategy({ reAnchorFraction: 0.5 });
-    const manager = await ContextManager.open({ foldReceipts: true, path: freshPath(), strategy });
+    const manager = await ContextManager.open({ path: freshPath(), strategy });
     overflow(manager);
 
     const moved = await manager.compile(BUDGET);

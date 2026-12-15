@@ -302,7 +302,7 @@ describe('a body is an ingestion, not its content hash', () => {
     const path = './test-reposted-body';
     rmSync(path, { recursive: true, force: true });
     try {
-      const cm = await ContextManager.open({ foldReceipts: true, path, strategy: new Chunked() });
+      const cm = await ContextManager.open({ path, strategy: new Chunked() });
       const doc = Array.from({ length: 12 }, (_, i) => `Paragraph ${i} of the shared document, long enough to shard. `).join('');
       const first = cm.addMessage('alice', [text(doc)]);
       const firstShards = cm.getAllMessages().filter((m) => m.bodyGroupId).length;
@@ -923,7 +923,7 @@ describe('sharded writes declare their group size', () => {
     const path = './test-shard-filtered-head';
     rmSync(path, { recursive: true, force: true });
     try {
-      const cm = await ContextManager.open({ foldReceipts: true,
+      const cm = await ContextManager.open({
         path,
         strategy: new Halves(),
         viewFilter: (m) => !(m.bodyGroupId && m.shardIndex === 0),

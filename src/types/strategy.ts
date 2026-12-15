@@ -725,8 +725,12 @@ export interface RequestIdentity {
 /** What a rendered summary covers, for layout reporting. */
 export interface RenderedSummaryInfo {
   level: number;
-  /** The stored message ids the summary covers. */
-  leaves: readonly MessageId[];
+  /**
+   * The stored message ids the summary covers. Read only once a compile's
+   * layout is, which can be after later writes: a strategy can work them out
+   * then, from what the summary covered when it was described.
+   */
+  readonly leaves: readonly MessageId[];
   /** 'authored' | 'summarizer' | 'harness' | 'unknown'. */
   method: string;
 }

@@ -249,8 +249,14 @@ export function attributeEntries(
  * evenly across the messages a composite entry carries; a summary's tokens
  * are the estimates of the entries that render it, named in every unit the
  * summary renders (comparisons count each summary once per side).
+ *
+ * Only an accepted compile's layout is read, and it names every message of
+ * the view, so this takes at once what a later write can change (the
+ * rendered content's estimates, and the ordinals) and leaves the walks over
+ * the view and the summaries' leaves to the function it returns. The view's
+ * array and its messages are never changed in place (WindowIndex.listing).
  */
-export function buildRenderedLayout(opts: {
+export function renderedLayout(opts: {
   view: readonly StoredMessage[];
   entries: readonly ContextEntry[];
   rawComplete: ReadonlyMap<MessageId, boolean>;
@@ -262,7 +268,7 @@ export function buildRenderedLayout(opts: {
   cause?: string;
   /** Each view message's window-index ordinal, once rows are presented (see RenderedLayout.keyedBy). */
   ordinalOf?: (id: MessageId) => number | undefined;
-}): RenderedLayout {
+}): () => RenderedLayout {
   const rawTokens = new Map<MessageId, number>();
   const summaryTokens = new Map<string, number>();
   const partialSummaries = new Set<string>();
@@ -284,6 +290,45 @@ export function buildRenderedLayout(opts: {
     }
   }
 
+  const ordinalOf = opts.ordinalOf;
+  const ordinals = ordinalOf && opts.view.map((msg) => {
+    const ordinal = ordinalOf(msg.id);
+    if (ordinal === undefined) {
+      throw new Error(`the rendered layout can't name ${msg.id}: the compile's view holds it, and the window it lists has no ordinal for it`);
+    }
+    return ordinal;
+  });
+
+  const { view, rawComplete, summaryInfo, calibration, cause } = opts;
+  return once(() => layoutOver({ view, ordinals, rawComplete, summaryInfo, rawTokens, summaryTokens, partialSummaries, totalTokens, calibration, cause }));
+}
+
+/** `build`'s result, built when first asked for; then nothing it was built from is held. */
+function once<T>(build: () => T): () => T {
+  let pending: (() => T) | undefined = build;
+  let built: T;
+  return () => {
+    if (pending) {
+      built = pending();
+      pending = undefined;
+    }
+    return built;
+  };
+}
+
+function layoutOver(opts: {
+  view: readonly StoredMessage[];
+  ordinals: number[] | undefined;
+  rawComplete: ReadonlyMap<MessageId, boolean>;
+  summaryInfo: ReadonlyMap<string, RenderedSummaryInfo>;
+  rawTokens: ReadonlyMap<MessageId, number>;
+  summaryTokens: ReadonlyMap<string, number>;
+  partialSummaries: ReadonlySet<string>;
+  totalTokens: number;
+  calibration: number;
+  cause: string | undefined;
+}): RenderedLayout {
+  const { ordinals, rawTokens, summaryTokens, partialSummaries } = opts;
   // Which rendered summaries cover each message.
   const coveredBy = new Map<MessageId, string[]>();
   for (const [id, info] of opts.summaryInfo) {
@@ -297,22 +342,11 @@ export function buildRenderedLayout(opts: {
     }
   }
 
-  const ordinalOf = opts.ordinalOf;
-  const members: number[] = [];
   const memberIds: MessageId[] = [];
   const memberSequences: number[] = [];
   // The layout's units are read-only once returned; here each run grows.
   const units: Array<Growing<LayoutUnit>> = [];
   for (const msg of opts.view) {
-    if (ordinalOf) {
-      const ordinal = ordinalOf(msg.id);
-      if (ordinal === undefined) {
-        throw new Error(`the rendered layout can't name ${msg.id}: the compile's view holds it, and the window it lists has no ordinal for it`);
-      }
-      members.push(ordinal);
-    } else {
-      members.push(msg.sequence);
-    }
     memberIds.push(msg.id);
     memberSequences.push(msg.sequence);
     if (rawTokens.has(msg.id)) {
@@ -345,12 +379,12 @@ export function buildRenderedLayout(opts: {
 
   return {
     v: 3,
-    keyedBy: ordinalOf ? 'ordinal' : 'sequence',
-    members,
+    keyedBy: ordinals ? 'ordinal' : 'sequence',
+    members: ordinals ?? [...memberSequences],
     memberIds,
     memberSequences,
     units,
-    totalTokens: Math.round(totalTokens),
+    totalTokens: Math.round(opts.totalTokens),
     calibration: opts.calibration,
     ...(opts.cause ? { cause: opts.cause } : {}),
   };

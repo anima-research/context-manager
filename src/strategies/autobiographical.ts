@@ -24921,7 +24921,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Layout reporting: the messages each rendered summary covers (its leaf
    * messages, expanded through merged children), its level, and its method.
    * This strategy does not record who authored a summary, so the method is
-   * 'unknown'.
+   * 'unknown'. The leaves are expanded when read, from the entries held at
+   * this call: a summary's sources are never changed in place.
    */
   describeRenderedSummaries(ids: readonly string[]): ReadonlyMap<string, RenderedSummaryInfo> {
     const byId = new Map<string, SummaryEntry>();
@@ -24930,19 +24931,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const id of ids) {
       const summary = byId.get(id);
       if (!summary) continue;
-      const leaves: string[] = [];
-      const stack: string[] = [summary.id];
-      const seen = new Set<string>();
-      while (stack.length > 0) {
-        const next = stack.pop()!;
-        if (seen.has(next)) continue;
-        seen.add(next);
-        const s = byId.get(next);
-        if (!s) continue;
-        if (s.sourceLevel === 0) leaves.push(...s.sourceIds);
-        else stack.push(...s.sourceIds);
-      }
-      out.set(id, { level: summary.level, leaves, method: 'unknown' });
+      out.set(id, {
+        level: summary.level,
+        get leaves() {
+          const leaves: string[] = [];
+          const stack: string[] = [summary.id];
+          const seen = new Set<string>();
+          while (stack.length > 0) {
+            const next = stack.pop()!;
+            if (seen.has(next)) continue;
+            seen.add(next);
+            const s = byId.get(next);
+            if (!s) continue;
+            if (s.sourceLevel === 0) leaves.push(...s.sourceIds);
+            else stack.push(...s.sourceIds);
+          }
+          return leaves;
+        },
+        method: 'unknown',
+      });
     }
     return out;
   }
