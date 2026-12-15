@@ -42,7 +42,7 @@ async function withStore<T>(run: (path: string) => Promise<T>): Promise<T> {
 
 async function setup(path: string, options: AutobiographicalOptions = {}) {
   const strategy = new SeedableStrategy({ headWindowTokens: 0, recentWindowTokens: 8, ...options });
-  const cm = await ContextManager.open({ path, strategy });
+  const cm = await ContextManager.open({ foldReceipts: true, path, strategy });
   const ids = [
     cm.addMessage('user', text('zz-turn-one')),
     cm.addMessage('user', text('zz-turn-two')),
@@ -370,7 +370,7 @@ describe('kv-unified rendered layout', () => {
   it('covers every view message in exactly one unit, names the summaries it folds into, and records the fold', async () => {
     await withStore(async (path) => {
       const strategy = new SeedableStrategy({ adaptiveResolution: true, foldingStrategy: 'kv-unified', headWindowTokens: 0, recentWindowTokens: 100, kvUnified } as AutobiographicalOptions);
-      const cm = await ContextManager.open({ path, strategy });
+      const cm = await ContextManager.open({ foldReceipts: true, path, strategy });
       const ids: string[] = [];
       for (let i = 0; i < 40; i++) ids.push(cm.addMessage(i % 2 ? 'Claude' : 'user', text(`turn ${i} ${'lorem ipsum dolor sit amet '.repeat(20)}`)));
       for (let s = 0; s < 4; s++) {

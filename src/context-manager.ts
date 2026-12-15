@@ -200,6 +200,15 @@ interface ContextManagerBaseConfig {
    * `viewFilter`, when also set, applies to the merged view.
    */
   auxiliaryMessageViews?: Array<{ namespace?: string }>;
+  /**
+   * Build each compile's rendered layout (`provenance.layout`), which
+   * `acceptRound` records and compares. The layout names every message of
+   * the strategy's view, so a compile pays for the whole history: set it
+   * only on a manager whose rounds are accepted. Default: false, where
+   * `provenance.layout` is null and `acceptRound` throws. A derived manager
+   * takes its parent's.
+   */
+  foldReceipts?: boolean;
 }
 
 /**
@@ -334,6 +343,7 @@ export interface ReopenDerivedOptions {
    */
   viewFilter?: (message: StoredMessage) => boolean;
   debugLogContext?: boolean;
+  foldReceipts?: boolean;
 }
 
 /** Thrown when the installed Chronicle cannot bind a handle to a branch. */
@@ -615,6 +625,8 @@ export class ContextManager {
   /** A close() came from inside a write: the owned store closes when that write returns. */
   private storeCloseAfterWrite = false;
   private debugLogContext: boolean;
+  /** Whether compiles build the layout acceptRound takes (see ContextManagerBaseConfig.foldReceipts). */
+  private foldReceipts = false;
   /** Namespace passed to strategies for scoping their persistent state slots. */
   private strategyNamespace: string;
   /** stderr lines about this manager's work, each naming its namespace (#239). */
@@ -946,6 +958,7 @@ export class ContextManager {
       auxiliaryStores,
     );
     if (config.now) manager.now = config.now;
+    manager.foldReceipts = config.foldReceipts === true;
     manager.slots = {
       messageNamespace,
       contextNamespace: config.namespace,
@@ -3022,6 +3035,7 @@ export class ContextManager {
       // otherwise the child reads its own branch when it first asks.
       if (atHead) derived.windowIndex.seedFrom(this.windowIndex);
       derived.now = this.now;
+      derived.foldReceipts = this.foldReceipts;
       derived.slots = { ...this.slots, auxiliaryNamespaces: [...this.slots.auxiliaryNamespaces] };
       derived.toolDefinitions = this.toolDefinitions;
       derived.systemPrompt = this.systemPrompt;
@@ -3106,6 +3120,7 @@ export class ContextManager {
       ...(options.tokenEstimator ? { tokenEstimator: options.tokenEstimator } : {}),
       ...(options.viewFilter ? { viewFilter: options.viewFilter } : {}),
       ...(options.debugLogContext !== undefined ? { debugLogContext: options.debugLogContext } : {}),
+      ...(options.foldReceipts !== undefined ? { foldReceipts: options.foldReceipts } : {}),
     });
     manager.derivation = structuredClone(derivation);
     return manager;
@@ -3319,8 +3334,8 @@ export class ContextManager {
       let rawComplete = attribution.rawComplete;
       if (binding) {
         const without = new Set(binding.record.without);
-        if (without.size > 0) {
-          markThinkingLeftOut(messageSources, without);
+        if (without.size > 0) markThinkingLeftOut(messageSources, without);
+        if (without.size > 0 && this.foldReceipts) {
           // Keyed by each stored member of a body, as attribution keys it.
           const complete = new Map(rawComplete);
           for (const id of without) {
@@ -3328,6 +3343,8 @@ export class ContextManager {
           }
           rawComplete = complete;
         }
+      }
+      if (binding && this.foldReceipts) {
         // Each entry keeps the thinking the compile sent of it: an entry the
         // compile splits (a bundled tool cycle) is bound part by part, so one
         // part can keep what another leaves out. The record's `without` is
@@ -3595,7 +3612,7 @@ export class ContextManager {
     injected: ContentBlock[][],
     cause: string | undefined,
   ): RenderedLayout | null {
-    if (!this.strategy.renderedForms) return null;
+    if (!this.foldReceipts || !this.strategy.renderedForms) return null;
     const summaryIds = new Set<string>();
     for (const entry of entries) for (const s of entry.summaries ?? []) summaryIds.add(s.id);
     const summaryInfo = summaryIds.size > 0
@@ -3648,7 +3665,8 @@ export class ContextManager {
 
   /**
    * Accept a compile whose provider round succeeded. Call once a round that
-   * carried `provenance`'s messages has stood. A compile is accepted once:
+   * carried `provenance`'s messages has stood. Only a manager opened with
+   * `foldReceipts: true` accepts; any other throws. A compile is accepted once:
    * repeat calls (later rounds of the same compile, or a retry after an
    * uncertain failure, from this manager or another of its namespace on the
    * store, before or after a reopen) are no-ops. Compares the compile's
@@ -3701,6 +3719,9 @@ export class ContextManager {
     presentation?: Presentation;
   }): FoldReceipt | null {
     this.requireOpen('acceptRound');
+    if (!this.foldReceipts) {
+      throw new Error('acceptRound needs the layouts a manager builds only with `foldReceipts: true`: open this one with it');
+    }
     return this.write(() => this.foldJournal.accept(args.provenance, args.acceptedAt ?? Date.now(), args.usage, args.presentation));
   }
 

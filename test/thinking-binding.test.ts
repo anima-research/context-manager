@@ -67,7 +67,7 @@ function thinkingByText(result: CompileResult): Record<string, boolean> {
 }
 
 async function open(path = STORE, strategy: ContextStrategy = new PassthroughStrategy(), namespace?: string) {
-  return ContextManager.open({ path, strategy, ...(namespace ? { namespace } : {}) });
+  return ContextManager.open({ foldReceipts: true, path, strategy, ...(namespace ? { namespace } : {}) });
 }
 
 /** U1, A1 (thinking), U2, A2 (thinking). */
@@ -762,7 +762,7 @@ describe('thinking binding: compile', () => {
   it('a reply long enough to shard and not noted goes without its thinking, every shard read as partial', async () => {
     cleanup();
     const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, targetChunkTokens: 50, autoTickOnNewMessage: false, headWindowTokens: 0 });
-    const manager = await ContextManager.open({ path: STORE, strategy });
+    const manager = await ContextManager.open({ foldReceipts: true, path: STORE, strategy });
     manager.addMessage('User', [text('U1')]);
     await manager.compile(BIG, undefined, BIND_DROP);
     const before = manager.getAllMessages().length;
