@@ -139,6 +139,16 @@ describe('overBudgetElideOldest', () => {
       }));
   }
 
+  it('holds the cut within the budget, not its grace', () =>
+    withStore({ overBudgetGraceRatio: 0.2 }, async ({ manager, add }) => {
+      for (let n = 0; n < 40; n++) add();
+      for (let turn = 0; turn < 10; turn++) {
+        const { leftOut, planVsActual } = (await manager.compile(BUDGET)).renderStats!;
+        assert.ok(leftOut && planVsActual!.planned <= BUDGET.maxTokens, `turn ${turn}: ${planVsActual!.planned} tokens planned`);
+        add();
+      }
+    }));
+
   it('leaves out raw messages before folded ones, and takes them back as their summary lands', () =>
     withStore({}, async ({ manager, strategy, ids, add }) => {
       for (let n = 0; n < 40; n++) add();

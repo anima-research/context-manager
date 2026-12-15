@@ -17409,11 +17409,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * history before them stays, cached prefix included. Folded ones go after,
    * oldest first. A tool call goes with its results, and a raw pin keeps its
    * whole round, as the newest message does, which the recent window doesn't
-   * hold when it alone outgrows it. What the last compile left out stays out while the plan
-   * fits with it, the grace kept for estimator drift, so that the cut, and with it the cached
-   * prefix, doesn't move at every message; a message comes back once
-   * compression folds it deeper. Undefined when all this may leave out isn't
-   * enough.
+   * hold when it alone outgrows it. What the last compile left out stays out
+   * while the plan fits with it, the grace kept for estimator drift, so that
+   * the cut, and with it the cached prefix, doesn't move at every message; a
+   * message comes back once compression folds it deeper. Undefined when all
+   * this may leave out isn't enough.
    */
   private leaveOutToFit(
     inputs: PickerInputs,
