@@ -743,6 +743,21 @@ type ImageVerdict = {
   over: CeilingKinds;
 };
 
+/** What each message of a listing costs before any image is stripped
+ *  (AutobiographicalStrategy.pricesAsSent), and what that was priced under. */
+interface PricesAsSent {
+  messages: readonly StoredMessage[];
+  pruning: ToolPruningDecision;
+  calibration: number;
+  msgCap: number | undefined;
+  /** Each message's price in the form it's sent in (prunedForSend). */
+  sent: number[];
+  /** The stored messages' prices, summed. */
+  total: number;
+  /** The messages whose cut sends an image, oldest first, each with what the stored messages before it cost. */
+  images: Array<{ at: number; before: number }>;
+}
+
 /** The count limit and the byte limit, by the ceiling that can set each. */
 type CeilingKinds = { images: boolean; bytes: boolean };
 
@@ -2375,6 +2390,15 @@ function cycleParts(content: ContentBlock[]): ContentBlock[][] {
   return parts;
 }
 
+/** Whether `listing` is `prev` with messages only added at its end. The store
+ *  keeps a message's object until an edit, so what was read off each earlier
+ *  message then still holds. */
+function onlyGrew(prev: readonly unknown[], listing: readonly unknown[]): boolean {
+  if (listing.length < prev.length) return false;
+  for (let i = 0; i < prev.length; i++) if (listing[i] !== prev[i]) return false;
+  return true;
+}
+
 const TOP_LEVEL_IMAGES = Symbol('top-level images');
 /** Which of its message's image groups a block's images belong to, for the
  *  verdicts postStripEstimates keeps: a tool result's are its call's, and a
@@ -3824,6 +3848,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this._salience = null;
     this._exactL1 = null;
     this._postStripMemo = null;
+    this._pricesAsSent = null;
     this._coverageMemo = null;
     delete this.kvUnifiedReuse.forest;
     delete this.kvUnifiedReuse.tree;
@@ -8031,12 +8056,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (memo && memo.listing === messages) return memo.values;
     const values = new Float64Array(messages.length);
     let from = 0;
-    if (memo && messages.length >= memo.listing.length) {
-      const prev = memo.listing;
-      let i = 0;
-      while (i < prev.length && messages[i] === prev[i]) i++;
-      if (i === prev.length) { values.set(memo.values); from = prev.length; }
-    }
+    if (memo && onlyGrew(memo.listing, messages)) { values.set(memo.values); from = memo.listing.length; }
     for (let i = from; i < messages.length; i++) values[i] = AutobiographicalStrategy.staticSalience(messages[i]);
     this._salience = { listing: messages, values };
     return values;
@@ -8057,12 +8077,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A listing that keeps every earlier element (same object, so same id
     // and position: the store reuses message objects until an edit) only
     // grew at the end — add the tail instead of rehashing the whole store.
-    let from = 0;
-    if (prev && prev.length > 0 && messages.length >= prev.length) {
-      let i = 0;
-      while (i < prev.length && messages[i] === prev[i]) i++;
-      if (i === prev.length) from = prev.length;
-    }
+    const from = prev && onlyGrew(prev, messages) ? prev.length : 0;
     // A dry select puts back the order it found, by reference (select()), so
     // it extends a copy instead of writing into that one.
     const order = from === 0
@@ -21933,12 +21948,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const calibration = store.getTokenCalibration?.() ?? 1;
     const ignoreSize = !!this.config.attachmentsIgnoreSize;
     const memo = this._recordChunks;
-    let reusable = memo !== null && memo.records === this.chunkRecords && memo.calibration === calibration &&
-      memo.ignoreSize === ignoreSize && listing.length >= memo.listing.length;
-    if (reusable) {
-      const prev = memo!.listing;
-      for (let i = 0; i < prev.length; i++) if (listing[i] !== prev[i]) { reusable = false; break; }
-    }
+    const reusable = memo !== null && memo.records === this.chunkRecords && memo.calibration === calibration &&
+      memo.ignoreSize === ignoreSize && onlyGrew(memo.listing, listing);
     const entries: NonNullable<typeof memo>['entries'] = [];
     let orphaned = 0;
     for (let r = 0; r < this.chunkRecords.length; r++) {
@@ -22716,7 +22727,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       memo.stripDepth === stripDepth && memo.maxLive === maxLive && memo.maxLiveBytes === maxLiveBytes &&
       memo.ratio === ratio && memo.pruning === pruning && memo.msgCap === msgCap
     ) return memo.out;
-    const out = new Array<number>(messages.length);
+    const prices = this.pricesAsSent(store, messages, pruning, memoCalibration);
+    const out = prices.sent.slice();
     // What applyImageStripping's asEstimated applies: by message position,
     // each block's images (a tool result's by its call's id, the top-level
     // images together), each with its payload (imagePayload) and whether the
@@ -22743,57 +22755,90 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const calibration = store.getTokenCalibration?.() ?? 1;
     let liveImagesSeen = 0;
     let liveImageBytes = 0;
-    // Depth from the newest message, this one included, in the store's
-    // calibrated estimate, as getImageStripStart sums it: the message that
-    // crosses the depth is beyond it, and the strip replaces its images.
-    // (`raw` and `rawDepth` are pre-strip, not uncalibrated.)
-    let rawDepth = 0;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const raw = store.estimateTokens(messages[i]);
-      rawDepth += raw;
-      const sent = this.prunedForSend(store, messages[i]!);
-      let est = sent === messages[i] ? raw : store.estimateTokens(sent);
-      if (stripActive) {
-        // The images the cut sends (cappedForSend), whose verdicts the strip
-        // applies, so a cut that leaves one out takes it off at its full
-        // price, through the cut's extra, rather than here.
-        // Block by block, which walks the cut's images in imagesIn's order.
-        const cut = this.cappedForSend(store, messages[i]!, msgCap).content;
-        const groups = new Map<unknown, ImageVerdict[]>();
-        let ruleLeft = replay !== undefined ? replay.get(messages[i]!.id) ?? 0 : undefined;
-        for (const block of cut) {
-          const group = imageGroup(block);
-          for (const b of imagesIn([block])) {
-            const bytes = inlineImageBytes(b);
-            const beyondDepth = stripDepth > 0 && rawDepth > stripDepth;
-            const beyondCount = maxLive > 0 && liveImagesSeen >= maxLive;
-            const beyondBytes = maxLiveBytes > 0 && liveImageBytes + bytes > maxLiveBytes;
-            let keep: boolean;
-            if (ruleLeft !== undefined) {
-              keep = !(ruleLeft > 0);
-              if (!keep) ruleLeft--;
-            } else {
-              keep = !(beyondDepth || beyondCount || beyondBytes);
-            }
-            if (keep) {
-              liveImagesSeen++;
-              liveImageBytes += bytes;
-            } else {
-              est -= strippedImageSaving(b, placeholderPrice, calibration);
-            }
-            let judged = groups.get(group);
-            if (!judged) groups.set(group, judged = []);
-            judged.push({ key: imagePayload(b), keep, over: { images: beyondCount, bytes: beyondBytes } });
+    // The strip changes the price of a message that sends an image, and no other.
+    for (let n = stripActive ? prices.images.length - 1 : -1; n >= 0; n--) {
+      const { at: i, before } = prices.images[n]!;
+      // Depth from the newest message, this one included, in the store's
+      // calibrated estimate, as getImageStripStart sums it: the message that
+      // crosses the depth is beyond it, and the strip replaces its images.
+      const depth = prices.total - before;
+      let est = out[i]!;
+      // The images the cut sends (cappedForSend), whose verdicts the strip
+      // applies, so a cut that leaves one out takes it off at its full
+      // price, through the cut's extra, rather than here.
+      // Block by block, which walks the cut's images in imagesIn's order.
+      const cut = this.cappedForSend(store, messages[i]!, msgCap).content;
+      const groups = new Map<unknown, ImageVerdict[]>();
+      let ruleLeft = replay !== undefined ? replay.get(messages[i]!.id) ?? 0 : undefined;
+      for (const block of cut) {
+        const group = imageGroup(block);
+        for (const b of imagesIn([block])) {
+          const bytes = inlineImageBytes(b);
+          const beyondDepth = stripDepth > 0 && depth > stripDepth;
+          const beyondCount = maxLive > 0 && liveImagesSeen >= maxLive;
+          const beyondBytes = maxLiveBytes > 0 && liveImageBytes + bytes > maxLiveBytes;
+          let keep: boolean;
+          if (ruleLeft !== undefined) {
+            keep = !(ruleLeft > 0);
+            if (!keep) ruleLeft--;
+          } else {
+            keep = !(beyondDepth || beyondCount || beyondBytes);
           }
+          if (keep) {
+            liveImagesSeen++;
+            liveImageBytes += bytes;
+          } else {
+            est -= strippedImageSaving(b, placeholderPrice, calibration);
+          }
+          let judged = groups.get(group);
+          if (!judged) groups.set(group, judged = []);
+          judged.push({ key: imagePayload(b), keep, over: { images: beyondCount, bytes: beyondBytes } });
         }
-        if (groups.size > 0) verdicts.set(i, groups);
       }
+      verdicts.set(i, groups);
       // Belt and braces: a message never costs less than nothing.
       out[i] = Math.max(0, est);
     }
     this._postStripMemo = { messages, calibration: memoCalibration, stripDepth, maxLive, maxLiveBytes, ratio, pruning, msgCap, out, verdicts };
     return out;
   }
+
+  /**
+   * What each message costs as it's sent, before any image is stripped, and
+   * which of them send an image. A message's price depends on nothing that
+   * comes after it unless toolPruning replaces results, so while the listing
+   * only grows, only the messages added to it are priced.
+   */
+  private pricesAsSent(
+    store: MessageStoreView,
+    messages: readonly StoredMessage[],
+    pruning: ToolPruningDecision,
+    calibration: number,
+  ): PricesAsSent {
+    const msgCap = this.config.maxMessageTokens;
+    const kept = this._pricesAsSent;
+    const samePruning = kept !== null && (kept.pruning === pruning ||
+      (kept.pruning.inputCap === pruning.inputCap && kept.pruning.replaced.size === 0 && pruning.replaced.size === 0));
+    const reusable = kept !== null && samePruning && kept.calibration === calibration && kept.msgCap === msgCap &&
+      onlyGrew(kept.messages, messages);
+    const prices: PricesAsSent = reusable
+      ? { ...kept, messages, pruning }
+      : { messages, pruning, calibration, msgCap, sent: [], total: 0, images: [] };
+    // Unset while the lists grow in place, so a throw can't leave them half grown.
+    this._pricesAsSent = null;
+    for (let i = prices.sent.length; i < messages.length; i++) {
+      const msg = messages[i]!;
+      const stored = store.estimateTokens(msg);
+      const sent = this.prunedForSend(store, msg);
+      prices.sent.push(sent === msg ? stored : store.estimateTokens(sent));
+      if (hasImage(this.cappedForSend(store, msg, msgCap).content)) prices.images.push({ at: i, before: prices.total });
+      prices.total += stored;
+    }
+    this._pricesAsSent = prices;
+    return prices;
+  }
+
+  private _pricesAsSent: PricesAsSent | null = null;
 
   private _postStripMemo: {
     messages: readonly StoredMessage[]; calibration: number; stripDepth: number; maxLive: number; maxLiveBytes: number; ratio: number | undefined; pruning: object; msgCap: number | undefined; out: number[];
@@ -24316,8 +24361,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * cached as the message's own are, for as long as the store keeps the
    * message's object (across an append; an edit or a branch switch gives
    * every message a new one). An override must likewise give one
-   * form for one message and decision: postStripEstimates keeps its prices
-   * per listing and decision.
+   * form for one message and decision, two that replace nothing and cap
+   * inputs alike being one: pricesAsSent keeps each message's price across them.
    */
   protected prunedForSend(store: MessageStoreView, msg: StoredMessage): StoredMessage {
     const pruning = this._toolPruningInUse?.store === store ? this._toolPruningInUse.pruning : this.toolPruning(store);
