@@ -8,8 +8,9 @@
  * now one edit of it, and entries that go are one redaction.
  *
  * The let-go is then more writes than two, so a process can stop at more
- * places in it. Wherever it stops, the next open finishes it: the last test
- * stops one after each of its writes in turn.
+ * places in it. Wherever it stops, the next open finishes it: the last tests
+ * stop one after each of its writes in turn, both for a row that leaves and
+ * for the open that finds a summary's rows no longer stand together.
  */
 
 import { after, describe, it } from 'node:test';
@@ -17,8 +18,9 @@ import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, PassthroughStrategy } from '../src/index.js';
 import type { MessageId, SummaryEntry } from '../src/index.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'cm-unfold-writes-'));
@@ -56,8 +58,11 @@ async function quietly<T>(fn: () => Promise<T> | T): Promise<T> {
   }
 }
 
-const open = (path: string) =>
-  quietly(() => ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() }));
+const open = (at: string | JsStore) =>
+  quietly(() => ContextManager.open({
+    ...(typeof at === 'string' ? { path: at } : { store: at }),
+    namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane(),
+  }));
 
 /** A store of `count` presented messages, every one that can be folded folded, and its ids. */
 async function foldedStore(name: string, count: number): Promise<{ path: string; ids: MessageId[] }> {
@@ -77,9 +82,9 @@ async function foldedStore(name: string, count: number): Promise<{ path: string;
 
 const listOf = <T>(cm: ContextManager, id: string): T[] => (cm.getStore().getStateJson(id) as T[] | null) ?? [];
 
-/** Every write to the strategy's states while `run` runs, through `each`, which makes it or doesn't. */
-async function writesThrough<T>(cm: ContextManager, each: (name: keyof Writes, id: string, make: () => unknown) => unknown, run: () => T): Promise<T> {
-  const store = cm.getStore() as unknown as Writes;
+/** Every write to the store's states while `run` runs, through `each`, which makes it or doesn't. */
+async function writesThrough<T>(on: JsStore, each: (name: keyof Writes, id: string, make: () => unknown) => unknown, run: () => Promise<T> | T): Promise<T> {
+  const store = on as unknown as Writes;
   const names = ['setStateJson', 'appendToStateJson', 'editStateItem', 'redactStateItems'] as const;
   for (const name of names) {
     const real = store[name];
@@ -121,7 +126,7 @@ describe("letting go of a row writes what it changes, not the whole lists", () =
     const logSize = () => { cm.getStore().sync(); return statSync(join(path, 'records.log')).size; };
     const before = logSize();
     const whole: string[] = [];
-    await writesThrough(cm, (name, id, make) => {
+    await writesThrough(cm.getStore(), (name, id, make) => {
       if (name === 'setStateJson' && (id === SUMMARIES || id === CHUNKS)) whole.push(id);
       return make();
     }, () => cm.retractRows([row]));
@@ -133,23 +138,27 @@ describe("letting go of a row writes what it changes, not the whole lists", () =
     cm.close();
   });
 
-  it('stopped after any one of its writes, is finished by the next open', async () => {
-    const { path, ids } = await foldedStore('stops', 60);
-    const row = ids[4]!;
-    /** The summaries and records left once a let-go of the row stops after `writes` of its writes and the store is opened again. */
+  /**
+   * Runs a let-go of `row` on a copy of the store at `path`, once whole and
+   * once stopped after each of its writes to the strategy's lists. `run` gets
+   * the copy's store, and makes the let-go inside `letGo`. The next open must
+   * leave what the whole let-go leaves.
+   */
+  async function assertFinished(path: string, row: MessageId, run: (store: JsStore, letGo: (go: () => unknown) => Promise<unknown>) => Promise<unknown>) {
     const afterStop = async (writes: number) => {
-      const copy = join(dir, `stops-${writes}`);
+      const copy = `${path}-${writes}`;
       cpSync(path, copy, { recursive: true });
-      const cm = await open(copy);
+      const store = JsStore.openOrCreate({ path: copy });
       let made = 0;
       let stopped = false;
-      await writesThrough(cm, (_name, id, make) => {
+      await run(store, (go) => writesThrough(store, (_name, id, make) => {
         const ofLetGo = id === SUMMARIES || id === CHUNKS || id === QUEUE;
         stopped ||= ofLetGo && made === writes;
         if (stopped) return undefined;
         if (ofLetGo) made++;
         return make();
-      }, () => { cm.retractRows([row]); cm.close(); });
+      }, go));
+      store.close();
       const reopened = await open(copy);
       assertConsistent(reopened, row, `stopped after write ${writes}`);
       const left = {
@@ -170,5 +179,26 @@ describe("letting go of a row writes what it changes, not the whole lists", () =
       assert.equal(made, writes, 'premise: it stopped there');
       assert.deepEqual(left, whole.left, `stopped after write ${writes} of ${whole.made}: what the whole let-go leaves`);
     }
+  }
+
+  it('stopped after any one of its writes, is finished by the next open', async () => {
+    const { path, ids } = await foldedStore('stops', 60);
+    const row = ids[4]!;
+    await assertFinished(path, row, async (store, letGo) => {
+      const cm = await open(store);
+      await letGo(() => { cm.retractRows([row]); cm.close(); });
+    });
+  });
+
+  it("an open that lets go of a summary whose rows no longer stand together, stopped after any one of its writes, is finished by the next", async () => {
+    const { path, ids } = await foldedStore('demotes', 60);
+    const row = ids[4]!;
+    // Taken out and presented again at the end through a strategy that folds
+    // nothing, so only the next folding open sees the summary over it split.
+    const plain = await quietly(() => ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() }));
+    plain.retractRows([row], { undone: true });
+    plain.presentRows([row]);
+    plain.close();
+    await assertFinished(path, row, (store, letGo) => letGo(async () => (await open(store)).close()));
   });
 });

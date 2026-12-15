@@ -449,6 +449,7 @@ describe('a half-written unfold', () => {
     const covering = state.summaries.find((s) => s.level === 1 && s.sourceIds.includes(row));
     const second = state.summaries.find((s) => s.level === 1 && s !== covering && !s.sourceIds.includes(row));
     assert.ok(covering && second, 'premise: an L1 over the row and one beside it');
+    const beside = covering.sourceIds.find((id) => id !== row)!;
     const store = cm.getStore() as unknown as { setStateJson: StateWrite; getStateJson: (id: string) => unknown };
     // The kept L1's text holds a lone high half, in memory as the model
     // wrote it; the store holds U+FFFD there.
@@ -481,7 +482,7 @@ describe('a half-written unfold', () => {
     });
     let lines: string[];
     try {
-      lines = await linesDuring(async () => { cm.retractRows([ids[4]!], { undone: true }); });
+      lines = await linesDuring(async () => { cm.retractRows([beside], { undone: true }); });
     } finally {
       undo();
     }
