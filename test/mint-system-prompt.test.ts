@@ -16,7 +16,8 @@
  * served exactly insofar as the host keeps the prompt stable across the
  * compressed span; where it has changed, the memory is authored under the
  * current policy and the older text is not recoverable from here. See
- * ContextManager.setSystemPrompt.
+ * ContextManager.setSystemPrompt and ContextManager.replaceSystemPrompt;
+ * the latter also clears the slot on an empty or undefined value.
  *
  * The fix mirrors the tool-definition precedent: ContextManager
  * .setSystemPrompt(text) -> StrategyContext.systemPrompt -> the `system`
@@ -32,12 +33,14 @@
  * that both mint families carry the set prompt, that it leads the request
  * rather than being spliced into the replayed messages, that an undeclared
  * host leaves the pre-threading request shape untouched, and that
- * KnowledgeStrategy inherits it. Two pin the SLOT, which is last-value-wins
- * behaviour, not history: 'a later non-empty call replaces the recorded
- * prompt' and 'an empty or undefined later call never downgrades a recorded
- * prompt'. No case here asserts that a mint receives the prompt that was in
- * force during the span it compresses, because the mechanism does not retain
- * one.
+ * KnowledgeStrategy inherits it. Five pin the SLOT, which is last-value-wins
+ * behaviour, not history. Two are setSystemPrompt's: 'a later non-empty call
+ * replaces the recorded prompt' and 'an empty or undefined later call never
+ * downgrades a recorded prompt'. Three are replaceSystemPrompt's: a clear by
+ * undefined, a clear by '', and a replacement followed by a clear and then a
+ * setSystemPrompt that restores a prompt. No case here asserts that a mint
+ * receives the prompt that was in force during the span it compresses,
+ * because the mechanism does not retain one.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -114,6 +117,8 @@ interface WorkloadOptions {
   laterSystemPrompts?: Array<string | undefined>;
   /** replaceSystemPrompt calls made after those, in order. */
   replacedSystemPrompts?: Array<string | undefined>;
+  /** setSystemPrompt calls made after the replacements, in order. */
+  setAfterReplace?: string[];
   knowledge?: boolean;
   turns?: number;
   strategyOptions?: Record<string, unknown>;
@@ -148,6 +153,7 @@ async function runWorkload(options: WorkloadOptions = {}): Promise<NormalizedReq
   if (options.systemPrompt !== undefined) manager.setSystemPrompt(options.systemPrompt);
   for (const later of options.laterSystemPrompts ?? []) manager.setSystemPrompt(later);
   for (const replaced of options.replacedSystemPrompts ?? []) manager.replaceSystemPrompt(replaced);
+  for (const set of options.setAfterReplace ?? []) manager.setSystemPrompt(set);
 
   const turns = options.turns ?? 40;
   for (let i = 0; i < turns; i++) {
@@ -245,8 +251,14 @@ describe('Mint requests: the host system prompt', () => {
     });
     assert.ok(replaced.some(isL1) && replaced.some(isMerge), 'expected L1 mints and merges');
     for (const request of replaced) assert.strictEqual(request.system, 'you are zz-archivist, renamed');
-    const restored = await runWorkload({ systemPrompt: ZZ_SYSTEM_PROMPT, replacedSystemPrompts: [undefined, ZZ_SYSTEM_PROMPT] });
-    assert.ok(restored.length > 0, 'expected mint calls');
+    const restored = await runWorkload({
+      systemPrompt: ZZ_SYSTEM_PROMPT,
+      replacedSystemPrompts: ['you are zz-archivist, renamed', undefined],
+      setAfterReplace: [ZZ_SYSTEM_PROMPT],
+      turns: 60,
+      strategyOptions: { mergeThreshold: 2 },
+    });
+    assert.ok(restored.some(isL1) && restored.some(isMerge), 'expected L1 mints and merges');
     for (const request of restored) assert.strictEqual(request.system, ZZ_SYSTEM_PROMPT);
   });
 
