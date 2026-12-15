@@ -135,6 +135,23 @@ describe('split-stitch L1 fallback', () => {
     assert.ok(!texts(sub).some((t) => /^\[CM\] Recall memory/.test(t)), 'no recall pairs on sub-request');
   });
 
+  it('every piece is sent the system prompt the mint was built with, whatever the host sets meanwhile', async () => {
+    const { calls, membrane } = cumulativeMembrane({ refuseAt: 2 });
+    const { complete } = membrane as { complete(request: NormalizedRequest): Promise<unknown> };
+    let manager: ContextManager | undefined;
+    const fx = await build({
+      complete: (request: NormalizedRequest) => {
+        manager!.replaceSystemPrompt(calls.length % 2 ? undefined : `changed during call ${calls.length}`);
+        return complete(request);
+      },
+    }, { split: true });
+    manager = fx.manager;
+    manager.setSystemPrompt('as the mint began');
+    await fx.strategy.run(fx.target, managerContext(manager));
+    assert.equal(fx.strategy.entries().length, 1, 'setup: the chunk was stitched');
+    assert.deepEqual(calls.map((c) => c.system), calls.map(() => 'as the mint began'));
+  });
+
   it('single message that refuses alone: placeholder only when compressionSplitPlaceholder is on', async () => {
     const off = await build(cumulativeMembrane({ refuseAt: 2, alwaysRefuse: 'raw-2' }).membrane, { split: true, placeholder: false });
     await off.strategy.run(off.target, managerContext(off.manager));
