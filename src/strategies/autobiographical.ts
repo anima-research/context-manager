@@ -17408,7 +17408,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * free the most each, compression summarizes them next, and the folded
    * history before them stays, cached prefix included. Folded ones go after,
    * oldest first. A tool call goes with its results, and a raw pin keeps its
-   * whole round. What the last compile left out stays out while that keeps
+   * whole round, as the newest message does, which the recent window doesn't
+   * hold when it alone outgrows it. What the last compile left out stays out while that keeps
    * the plan under the hard budget, so that the cut, and with it the cached
    * prefix, doesn't move at every message; a message comes back once
    * compression folds it deeper. Undefined when all this may leave out isn't
@@ -17441,7 +17442,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       rounds.at(-1)!.push(c);
       roundEnd = Math.max(roundEnd, answeredAt.get(c.sequence) ?? c.sequence);
     }
-    const free = [...rounds.filter((round) => !round.some((c) => c.pinned)), ...folded];
+    const newest = chunks.filter((c) => !holdsSystemChange(messages[c.sequence]!.content)).at(-1);
+    const free = [...rounds.filter((round) => !round.some((c) => c.pinned || c === newest)), ...folded];
     const kept = free.filter((unit) => unit.every(held));
     const order = [...kept, ...free.filter((unit) => !unit.every(held))];
     const cut = (count: number) => {

@@ -188,6 +188,23 @@ describe('overBudgetElideOldest', () => {
       }
     }));
 
+  it('never leaves out the newest message, though it alone outgrows the recent window', () =>
+    withStore({}, async (o) => {
+      for (let n = 0; n < 20; n++) o.add();
+      o.add([{ type: 'text', text: 'word '.repeat(3_600) + 'the end' }]);
+      let sent = 0;
+      for (let maxTokens = 2_000; maxTokens <= 6_000; maxTokens += 200) {
+        await o.reopen();
+        try {
+          assert.match(textOf((await o.manager.compile({ maxTokens, reserveForResponse: 0 })).messages.at(-1)!), /the end$/);
+          sent++;
+        } catch (err) {
+          assert.match((err as Error).message, /Adaptive plan check/, `at ${maxTokens}`);
+        }
+      }
+      assert.ok(sent > 5, `${sent} compiles went through`);
+    }));
+
   it('leaves nothing out when dropping a provisional multiplier makes the plan fit', () =>
     withStore({}, async (o) => {
       for (let n = 0; n < 9; n++) o.add();
