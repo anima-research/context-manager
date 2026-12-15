@@ -196,19 +196,25 @@ function emptyMembrane() {
 }
 
 /**
- * Run `fn` with the store refusing every write of `ids` (setStateJson), as a
- * write that fails after the window's tombstone landed does.
+ * Run `fn` with the store refusing every write of `ids`, whole or of one
+ * entry, as a write that fails after the window's tombstone landed does.
+ * `refused` hears of each.
  */
-function refusingWrites<T>(store: JsStore, ids: readonly string[], fn: () => T): T {
-  const real = store.setStateJson.bind(store);
-  (store as unknown as { setStateJson: typeof real }).setStateJson = (id: string, value: unknown) => {
-    if (ids.includes(id)) throw new Error(`zz the store refused the write of ${id}`);
-    return real(id, value);
-  };
+function refusingWrites<T>(store: JsStore, ids: readonly string[], fn: () => T, refused?: () => void): T {
+  const own = store as unknown as Record<string, (id: string, ...rest: unknown[]) => unknown>;
+  const names = ['setStateJson', 'editStateItem', 'redactStateItems'];
+  for (const name of names) {
+    const real = own[name]!;
+    own[name] = (id, ...rest) => {
+      if (!ids.includes(id)) return real.call(store, id, ...rest);
+      refused?.();
+      throw new Error(`zz the store refused the write of ${id}`);
+    };
+  }
   try {
     return fn();
   } finally {
-    (store as unknown as { setStateJson: typeof real }).setStateJson = real;
+    for (const name of names) delete own[name];
   }
 }
 
@@ -1071,14 +1077,8 @@ describe('a retraction through another instance sharing the store', () => {
       const loose = a.getPresentedMessages().map((m) => m.id).filter((id) => !folded.has(id));
       assert.ok(loose.length >= 1, `premise: a row nothing folds: ${JSON.stringify(internals(A).chunkRecords)}`);
 
-      const realWrite = store.setStateJson.bind(store);
       const realRead = store.getStateJson.bind(store);
       let readFails = false;
-      handle.setStateJson = (id: string, value: unknown) => {
-        if (id !== SUMMARIES) return realWrite(id, value);
-        readFails = true;
-        throw new Error('zz the store refused the write of the summaries');
-      };
       handle.getStateJson = (id: string) => {
         if (readFails && id === SUMMARIES) {
           readFails = false;
@@ -1088,9 +1088,10 @@ describe('a retraction through another instance sharing the store', () => {
       };
       let first: string[];
       try {
-        first = await linesDuring(async () => { a.retractRows([row], { undone: true }); });
+        first = await linesDuring(async () => {
+          refusingWrites(store, [SUMMARIES], () => { a.retractRows([row], { undone: true }); }, () => { readFails = true; });
+        });
       } finally {
-        delete handle.setStateJson;
         delete handle.getStateJson;
       }
       assert.ok(first.some((line) => line.includes('zz the store refused')), `premise: the let-go's write threw: ${first.join('\n')}`);
@@ -1111,7 +1112,6 @@ describe('a retraction through another instance sharing the store', () => {
         `the store no longer holds the L1 over the row: ${stored(store, SUMMARIES).map((s) => s.id).join(', ')}`,
       );
     } finally {
-      delete handle.setStateJson;
       delete handle.getStateJson;
       for (const call of calls) call.release();
       a.close();
