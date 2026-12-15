@@ -601,26 +601,21 @@ describe('MessageStore — native history index (time/channel queries)', () => {
     store.close();
   });
 
-  it('registerHistoryIndexes at construction is a silent no-op on a chronicle build without the capability', () => {
+  it('opening a store builds no history index; the first query does, and later appends keep it', () => {
     const { store, messages } = openStore();
-    for (let i = 0; i < 3; i++) messages.append('user', textBlock(`m${i}`));
+    const id1 = messages.append('user', textBlock('one'), { channelId: 'c' }).id;
+    const native = store as unknown as {
+      queryStateIndexRange(id: string, field: string, opts: object): number[] | null;
+      getStateIndexValueCounts(id: string, field: string): unknown[] | null;
+    };
+    assert.equal(native.queryStateIndexRange('messages', '/timestamp', {}), null);
+    assert.equal(native.getStateIndexValueCounts('messages', '/metadata/channelId'), null);
+
+    assert.deepEqual(messages.queryByChannel('c').messages.map((m) => m.id), [id1]);
+    const id2 = messages.append('user', textBlock('two'), { channelId: 'c' }).id;
+    assert.deepEqual(messages.queryByChannel('c').messages.map((m) => m.id), [id1, id2]);
+    assert.equal(native.queryStateIndexRange('messages', '/timestamp', {}), null, 'only the queried fields');
     store.close();
-
-    // Re-open with registerStateFieldIndex hidden, simulating an older
-    // chronicle install — mirrors message-store-window.test.ts's
-    // getStateSlice-hiding Proxy for the same purpose.
-    const store2 = JsStore.openOrCreate({ path: TEST_STORE_PATH });
-    const legacyStore = new Proxy(store2, {
-      get(target, prop, receiver) {
-        if (prop === 'registerStateFieldIndex') return undefined;
-        const v = Reflect.get(target, prop, receiver);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    }) as JsStore;
-
-    // Construction must not throw even though registration is skipped.
-    assert.doesNotThrow(() => new MessageStore(legacyStore));
-    store2.close();
   });
 
   it('query/count methods throw a clear error when the native index-query capability is absent', () => {

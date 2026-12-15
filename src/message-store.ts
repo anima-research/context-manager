@@ -58,7 +58,7 @@ const DEFAULT_MESSAGE_STATE_ID = 'messages';
 
 /**
  * JSON-pointer field paths registered as native chronicle secondary indexes
- * on the message slot (see MessageStore.registerHistoryIndexes). Shared
+ * on the message slot at the first query (see queryIndexOrHeal). Shared
  * constants so registration and every query call agree on the exact path.
  *
  * TWO channel-id schemas are indexed, not one (2026-09, downstream
@@ -86,9 +86,7 @@ const CHANNEL_FIELD_EXTERNAL = '/metadata/external/channelId';
 
 /**
  * Thrown by the query-by-time/channel methods when the underlying chronicle
- * build predates the field-index capability (registerHistoryIndexes will
- * have silently skipped registration at construction in that case — see its
- * doc for why that's a silent skip rather than a throw). Unlike the
+ * build predates the field-index capability. Unlike the
  * point-lookup/slice feature-detects elsewhere in this file, there is no
  * slow-scan fallback to degrade to here: a best-effort O(n)
  * re-implementation would defeat the entire point of this API (callers
@@ -103,8 +101,8 @@ const HISTORY_INDEX_UNSUPPORTED_MSG = 'Chronicle history index unsupported — u
  * (see queryIndexOrHeal). Distinct from HISTORY_INDEX_UNSUPPORTED_MSG:
  * that one means this chronicle build doesn't have the capability at all
  * (checked once, up front, by each call site's own typeof guard); this one
- * means the capability exists and the index WAS registered (at
- * construction, via registerHistoryIndexes) but chronicle is reporting it
+ * means the capability exists and the index WAS registered but chronicle
+ * is reporting it
  * as currently unqueryable — e.g. a cross-branch write on the same
  * `stateId` poisoned it (chronicle drops an index rather than mix two
  * branches' ordinals — see registerStateFieldIndex's doc in
@@ -435,7 +433,6 @@ export class MessageStore {
     this.blobManager = new BlobManager(store);
     recordBaselineRevision(store, this.stateId);
     this.rebuildIndex();
-    this.registerHistoryIndexes();
   }
 
   /**
@@ -478,41 +475,6 @@ export class MessageStore {
         tokenCalibration: this.tokenCalibration,
       },
     });
-  }
-
-  /**
-   * Register the native chronicle secondary indexes that back
-   * queryByTime/queryByChannel/queryByTimeAndChannel/getChannelCounts/
-   * getChannelTokenStats: `/timestamp` (numeric), plus TWO channel-id
-   * indexes — `/metadata/channelId` and `/metadata/external/channelId`
-   * (both string) — on this store's message slot. See the dual-schema
-   * block comment on CHANNEL_FIELD_TOP/CHANNEL_FIELD_EXTERNAL above for
-   * why there are two.
-   *
-   * Best-effort: `registerStateFieldIndex` is a NEW chronicle capability
-   * (2026-09) that may not exist on an older `@animalabs/chronicle` install
-   * — e.g. a resident whose native module hasn't been rebuilt/updated yet.
-   * Feature-detected exactly like getStateItemJson/getStateSlice elsewhere
-   * in this file: skip silently rather than throw, since registration is
-   * purely a setup step. The query methods above throw a clear, specific
-   * error if called against a store that never got indexes registered
-   * (HISTORY_INDEX_UNSUPPORTED_MSG) — callers need to know they can't rely
-   * on the fast path rather than have it silently degrade into a full scan
-   * that would defeat the reason for calling it.
-   *
-   * Safe to call unconditionally on every construction (including every
-   * sibling MessageStore sharing this JsStore): registration is idempotent
-   * and cheap once the persisted index is fresh — chronicle checks the
-   * slot's item count before doing any rebuild work.
-   */
-  private registerHistoryIndexes(): void {
-    const s = this.store as {
-      registerStateFieldIndex?: (stateId: string, field: string, kind: string) => void;
-    };
-    if (typeof s.registerStateFieldIndex !== 'function') return;
-    s.registerStateFieldIndex(this.stateId, TIMESTAMP_FIELD, 'number');
-    s.registerStateFieldIndex(this.stateId, CHANNEL_FIELD_TOP, 'string');
-    s.registerStateFieldIndex(this.stateId, CHANNEL_FIELD_EXTERNAL, 'string');
   }
 
   /**
@@ -1604,20 +1566,14 @@ export class MessageStore {
   }
 
   /**
-   * Re-register a single field index — the self-heal step `queryIndexOrHeal`
-   * takes on a `null` result, after `registerHistoryIndexes` already
-   * registered both indexes at construction. `registerStateFieldIndex` is
-   * documented idempotent/cheap when the persisted index is already fresh,
-   * and does a full rebuild when it isn't (e.g. after the cross-branch
-   * poisoning `queryStateIndexRange`'s doc describes) — so re-calling it
-   * with the exact same `(stateId, field, kind)` is chronicle's own
-   * prescribed recovery path, not a guess. No-ops defensively if the
-   * capability has vanished entirely, same as registerHistoryIndexes
-   * (shouldn't happen — queryIndexOrHeal is only reached after the caller's
-   * own typeof guard on the sibling query method already passed, and the
-   * two capabilities land together in one chronicle release).
+   * Register one history index on this store's branch: at the first query
+   * that needs it, and again when something dropped it. Every index costs
+   * memory and a maintained copy per branch in chronicle, and most slots
+   * (subagents', branches left behind) are never queried. A registration
+   * that isn't fresh reads the whole slot once; chronicle then keeps the
+   * index current and saves it with the store.
    */
-  private reregisterHistoryIndex(field: string, kind: 'number' | 'string'): void {
+  private registerHistoryIndex(field: string, kind: 'number' | 'string'): void {
     const s = this.store as {
       registerStateFieldIndex?: (stateId: string, field: string, kind: string) => void;
     };
@@ -1632,17 +1588,17 @@ export class MessageStore {
    * distinct from an empty array, which is a real "no matches" result and
    * must pass through untouched.
    *
-   * Since `registerHistoryIndexes` already registered this index at
-   * construction, a `null` here means something disturbed it since. Self-
-   * heal: re-register (reregisterHistoryIndex) and retry the query exactly
-   * once. If it's STILL `null`, the index is unusable right now — throw
+   * A `null` means this is the first query of the index on the branch, or
+   * that something dropped it since: register it (registerHistoryIndex) and
+   * retry the query exactly once. If it's STILL `null`, the index is
+   * unusable right now — throw
    * HISTORY_INDEX_UNAVAILABLE_MSG rather than let a `null` silently reach
    * `.map()`/`.length` downstream (the bug this helper exists to prevent).
    */
   private queryIndexOrHeal<T>(query: () => T | null, field: string, kind: 'number' | 'string'): T {
     const first = query();
     if (first !== null) return first;
-    this.reregisterHistoryIndex(field, kind);
+    this.registerHistoryIndex(field, kind);
     const second = query();
     if (second !== null) return second;
     throw new Error(HISTORY_INDEX_UNAVAILABLE_MSG);
@@ -1651,8 +1607,7 @@ export class MessageStore {
   /**
    * Capability-checked wrapper over the native numeric-range query call
    * against the `/timestamp` field index. Throws HISTORY_INDEX_UNSUPPORTED_MSG
-   * if this chronicle build never has the capability at all (see
-   * registerHistoryIndexes); throws HISTORY_INDEX_UNAVAILABLE_MSG if the
+   * if this chronicle build never has the capability at all; throws HISTORY_INDEX_UNAVAILABLE_MSG if the
    * capability exists but the specific index can't be queried right now
    * even after a self-heal retry (see queryIndexOrHeal). Returns ordinals
    * only — content is fetched separately via ordinalsToMessages.
