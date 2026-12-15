@@ -504,13 +504,13 @@ test('format 3 writes the leaf table only at compaction, and every persisted sta
     assert.deepEqual(restored.head, chain.head);
     assert.deepEqual(restored.cache, chain.cache);
     assert.deepEqual(sortedLeaves(restored.leaves), sortedLeaves(chain.leaves));
+    const persisted = chain.persistedLeafState!;
+    assert.ok(persisted.deltas < 256 && persisted.deltaBytes * persisted.deltas <= 2 * persisted.baseBytes);
   });
   const bases = writes.filter((w) => w.target === 'base').length;
   assert.equal(writes[0].target, 'base', 'a chain with no base writes one first');
   assert.ok(bases >= 2 && bases <= 30, `the table is rewritten at compactions only (${bases} of 300 calls)`);
   assert.ok(receiptBytes * 4 < fullBytes, `format 3 wrote ${receiptBytes} B where rewriting the table wrote ${fullBytes} B`);
-  const persisted = chain.persistedLeafState!;
-  assert.ok(persisted.deltas < 256 && persisted.deltaBytes * persisted.deltas <= 2 * persisted.baseBytes);
 });
 
 test('format 3 restores after a crash at any point in its write sequence, starting from a format-2 receipt', () => {
