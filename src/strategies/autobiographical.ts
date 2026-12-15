@@ -17404,16 +17404,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * What a plan over the hard budget leaves out to come down to the folding
-   * target (overBudgetElideOldest). Raw messages go first, oldest first: they
-   * free the most each, compression summarizes them next, and the folded
-   * history before them stays, cached prefix included. Folded ones go after,
-   * oldest first. A tool call goes with its results, and a raw pin keeps its
-   * whole round, as the newest message does, which the recent window doesn't
-   * hold when it alone outgrows it. What the last compile left out stays out
-   * while the plan fits with it, the grace kept for estimator drift, so that
-   * the cut, and with it the cached prefix, doesn't move at every message; a
-   * message comes back once compression folds it deeper. Undefined when all
-   * this may leave out isn't enough.
+   * target (overBudgetElideOldest), or undefined when that can't be enough.
+   * Raw messages go first, oldest first: they free the most, and compression
+   * summarizes them next. A tool call goes with its results, and a round that
+   * holds a raw pin or the newest message stays. What the last compile left
+   * out stays out while the plan fits the budget with it, so the cut, and the
+   * cached prefix with it, doesn't move at every message.
    */
   private leaveOutToFit(
     inputs: PickerInputs,
@@ -17466,7 +17462,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const tokens = [...left.values()].reduce((sum, m) => sum + m.tokens, 0);
       return { left, notes, sent, planTokens, total: { messages: left.size, tokens } };
     };
-    if (kept.length > 0 && cut(kept.length).planTokens <= totalBudget) return cut(kept.length);
+    const heldCut = kept.length > 0 ? cut(kept.length) : undefined;
+    if (heldCut && heldCut.planTokens <= totalBudget) return heldCut;
     const least = cut(order.length).planTokens;
     if (least > rejectionBudget) return undefined;
     const target = Math.min(targetBudget, rejectionBudget);
@@ -18214,8 +18211,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         },
       });
 
-    /** Whether the plan leaves the message out; the first of a run gives way to the run's note. */
-    const leavesOut = (id: MessageId): boolean => {
+    /** Skips a message the plan leaves out, sending the run's note in place of its first. False for one that is sent. */
+    const skipLeftOut = (id: MessageId): boolean => {
       const content = leftOut?.notes.get(id);
       if (content) {
         const tokens = this.estimateTokens(content);
@@ -18230,7 +18227,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let i = segStart;
     while (i < segEnd && i < messages.length) {
       const msg = messages[i];
-      if (headMessageIds.has(msg.id) || leavesOut(msg.id)) {
+      if (headMessageIds.has(msg.id) || skipLeftOut(msg.id)) {
         i++; // sent in the head (headPositions), or left out
         continue;
       }
@@ -18337,7 +18334,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         for (const shard of shards) {
           if (leftOut?.left.has(shard.id)) {
             flushRun();
-            leavesOut(shard.id);
+            skipLeftOut(shard.id);
             continue;
           }
           const resolution = levelAt(positionOf.get(shard.id) ?? -1, shard.id);
