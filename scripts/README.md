@@ -1,9 +1,15 @@
 # Adaptive-resolution migration scripts
 
-The compiled scripts ship in the npm package, under `dist/scripts`, as operator
-tooling: an install can run them as
+The compiled scripts ship in the npm package, under `dist/scripts`. The ones
+meant for operators — the store audit, repair, drain and inspection scripts
+(`audit-topology`, `repair-topology`, `drain-autobiographical`,
+`inspect-store`), which connectome-host's `docs/DEPLOYMENTS.md` tells
+operators to run from the host's `node_modules` — run from an install as
 `node node_modules/@animalabs/context-manager/dist/scripts/<name>.js`. The
-compiled tests under `dist/test` don't ship (#489).
+rest are development tools, which expect this checkout around them
+(`replay-strategy` reads `playground/data/`, which isn't packed;
+`replay-l1-prompt` isn't packed at all). The compiled tests under
+`dist/test` don't ship (#489).
 
 ## migrate-llr.ts
 

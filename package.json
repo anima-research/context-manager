@@ -15,6 +15,7 @@
   "files": [
     "dist/src",
     "dist/scripts",
+    "!dist/scripts/replay-l1-prompt.*",
     "src"
   ],
   "scripts": {

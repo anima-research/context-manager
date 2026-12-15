@@ -148,8 +148,12 @@ jobs:
             echo "::error::the package lists compiled tests or build state (above); package.json's files is wrong"
             exit 1
           fi
-          printf '%s\n' "$listing" | grep -q '^package/dist/scripts/drain-autobiographical\.js$'
-          printf '%s\n' "$listing" | grep -q '^package/dist/src/index\.js$'
+          # What consumers resolve to: Node's import and types, Bun's (src/index.ts, which connectome-host
+          # runs on), and the operator scripts connectome-host's DEPLOYMENTS.md names.
+          for f in src/index.ts dist/src/index.js dist/src/index.d.ts \
+                   dist/scripts/audit-topology.js dist/scripts/repair-topology.js dist/scripts/drain-autobiographical.js dist/scripts/inspect-store.js; do
+            printf '%s\n' "$listing" | grep -qxF "package/$f" || { echo "::error::the package lacks $f"; exit 1; }
+          done
 
       - name: Install the package and import it
         working-directory: ${{ runner.temp }}
