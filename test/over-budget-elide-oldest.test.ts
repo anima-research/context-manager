@@ -164,7 +164,8 @@ describe('overBudgetElideOldest', () => {
     }));
 
   it('keeps a tool call with its results, and a pinned one with its whole round', () =>
-    withStore({}, async ({ manager, ids, add }) => {
+    withStore({}, async (o) => {
+      const { ids, add } = o;
       add();
       add();
       for (let n = 2; n < 40; n += 2) {
@@ -172,9 +173,10 @@ describe('overBudgetElideOldest', () => {
         add([words(n), { type: 'tool_use', id, name: 'look', input: {} }]);
         add([{ type: 'tool_result', toolUseId: id, content: `m${n + 1} ` + 'word '.repeat(150) }]);
       }
-      manager.pinRange(ids[6]!, ids[6]!);
+      o.manager.pinRange(ids[6]!, ids[6]!);
       for (let maxTokens = 2_600; maxTokens < 3_400; maxTokens += 100) {
-        const { messages, renderStats } = await manager.compile({ maxTokens, reserveForResponse: 0 });
+        await o.reopen(); // forgets the cut before, so each budget makes its own
+        const { messages, renderStats } = await o.manager.compile({ maxTokens, reserveForResponse: 0 });
         assert.ok(renderStats!.leftOut, 'premise: some are left out');
         const blocks = messages.flatMap((m) => m.content);
         const calls = blocks.flatMap((b) => (b.type === 'tool_use' ? [b.id] : []));
