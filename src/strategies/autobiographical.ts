@@ -7694,7 +7694,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     this.requireBranchMutation('setMergedInto');
     entry.mergedInto = mergedIntoId;
-    this.writeStoredSummary(entry, 'setMergedInto', 'merge state');
+    // A merge keeps its sources through the model's call, and a load during
+    // it (takeUpStoreState) replaces them: the copy held now is the one to
+    // mark and write.
+    const held = this.summaryById(entry.id) ?? entry;
+    held.mergedInto = mergedIntoId;
+    this.writeStoredSummary(held, 'setMergedInto', 'merge state');
   }
 
   /** Write a summary this instance changed in memory over every stored copy of it. */
