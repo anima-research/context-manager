@@ -106,10 +106,10 @@ describe('lateResultsAsText', () => {
     ]);
   });
 
-  it('names the id alone when two stored calls share it, or none has it', () => {
+  it('names the id alone when two stored calls share it, and leaves a result no stored call has the id of', () => {
     const late = [{ participant: 'user', content: [result('a', 'x')] }];
-    for (const stored of [[{ content: [use('a', 1), use('a', 2)] }], []]) {
-      assert.deepEqual(lateResultsAsText(late, stored)[0]!.content, [text('[Result from an earlier tool call: a]\n'), text('x')]);
-    }
+    const shared = lateResultsAsText(late, [{ content: [use('a', 1), use('a', 2)] }]);
+    assert.deepEqual(shared[0]!.content, [text('[Result from an earlier tool call: a]\n'), text('x')]);
+    assert.deepEqual(lateResultsAsText(late, [{ content: [use('b')] }]), late);
   });
 });

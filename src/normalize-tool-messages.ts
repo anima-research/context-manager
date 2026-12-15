@@ -162,8 +162,9 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
  * when a chunk ends between the results of parallel calls: the results in the
  * next chunk have no call there (#354). The label holds the call's input too,
  * since the request for the call's own chunk drops a call it has no result
- * for. The call is looked up in `stored`, the store's messages. If no call
- * there has the result's id, or more than one does, the label gives the id.
+ * for. The call is looked up in `stored`, the store's messages. If more than
+ * one there has the result's id, the label gives the id; if none does, the
+ * result stays as it is, and the strip drops it.
  */
 export function lateResultsAsText<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],
@@ -179,7 +180,8 @@ export function lateResultsAsText<T extends { participant: string; content: Cont
     const content = msg.content.flatMap((block): ContentBlock[] => {
       if (block.type !== 'tool_result' || !late.has(block)) return [block];
       const [call, another] = calls.filter((c) => c.id === block.toolUseId);
-      const named = call && !another ? `${call.name} ${JSON.stringify(call.input)}` : block.toolUseId;
+      if (!call) return [block];
+      const named = another ? block.toolUseId : `${call.name} ${JSON.stringify(call.input)}`;
       return [
         { type: 'text', text: `[${block.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
         ...(typeof block.content === 'string' ? [{ type: 'text' as const, text: block.content }] : block.content),
