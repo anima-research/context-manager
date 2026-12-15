@@ -1594,6 +1594,9 @@ test('one pressure compile shares the archive across new offers and skips it for
   const store = fx.manager.getStore();
   const get = t.mock.method(store, 'getStateJson');
   const archiveReads = () => get.mock.calls.filter(({ arguments: [id] }) => id.endsWith('/autobio:summaries')).length;
+  // Another writer moves the slot, so the strategy can't use its own list.
+  const slot = store.listStates().map(({ id }) => id).find((id) => id.endsWith('/autobio:summaries'))!;
+  store.editStateItem(slot, 0, Buffer.from(JSON.stringify(store.getStateItemJson(slot, 0))));
   await fx.manager.compile(grace);
   assert.equal(fx.selected.queued().length, 3, 'three exact groups actually append');
   const appendReads = archiveReads();

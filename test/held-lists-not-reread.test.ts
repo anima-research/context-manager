@@ -17,6 +17,8 @@ import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 
 const SUMMARIES = 'default/autobio:summaries';
 const CHUNKS = 'default/autobio:chunks';
+/** A summary only another writer knows. */
+const FOREIGN = { id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 8, sourceIds: ['gone'], sourceRange: { first: 'gone', last: 'gone' }, created: 1 };
 type Row = { id: string; level?: number; mergedInto?: string; compressed?: boolean; summaryId?: string };
 
 const membrane = {
@@ -62,7 +64,7 @@ const rows = (store: JsStore, id: string): Row[] => JSON.parse(store.getState(id
 function assertLinked(store: JsStore): void {
   const summaries = rows(store, SUMMARIES);
   assert.equal(new Set(summaries.map((s) => s.id)).size, summaries.length, 'no summary stored twice');
-  const parents = summaries.filter((s) => (s.level ?? 1) > 1) as Array<Row & { sourceIds: string[] }>;
+  const parents = summaries.filter((s) => (s.level ?? 1) > 1 && s.id !== FOREIGN.id) as Array<Row & { sourceIds: string[] }>;
   assert.ok(parents.length > 0, 'premise: a merge landed');
   for (const parent of parents) {
     for (const id of parent.sourceIds) assert.equal(summaries.find((s) => s.id === id)?.mergedInto, parent.id);
@@ -89,13 +91,13 @@ describe('lists held as the store holds them', () => {
     const { manager, store, reads } = await open(storePath(t));
     say(manager, 8);
     await drain(manager);
-    store.setStateJson(SUMMARIES, [{ id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 8, sourceIds: ['gone'], sourceRange: { first: 'gone', last: 'gone' }, created: 1 }, ...rows(store, SUMMARIES)]);
+    store.setStateJson(SUMMARIES, [FOREIGN, ...rows(store, SUMMARIES)]);
     reads.clear();
     say(manager, 60);
     await drain(manager);
     assertLinked(store);
     assert.ok((reads.get(SUMMARIES) ?? 0) > 0, 'the moved slot was read');
-    assert.equal(rows(store, SUMMARIES).find((s) => s.id === 'L9-900')?.mergedInto, undefined);
+    assert.equal(rows(store, SUMMARIES).find((s) => s.id === FOREIGN.id)?.mergedInto, undefined);
     manager.close();
   });
 
