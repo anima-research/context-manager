@@ -154,3 +154,37 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
     };
   });
 }
+
+/**
+ * Render each `tool_result` that answers no `tool_use` before it in
+ * `messages` as text that names the call it answers, so that
+ * stripUnpairedToolBlocks doesn't drop it. A compression request needs this
+ * when a chunk ends between the results of parallel calls: the results in the
+ * next chunk have no call there (#354). The label holds the call's input too,
+ * since the request for the call's own chunk drops a call it has no result
+ * for. The call is looked up in `stored`, the store's messages. If no call
+ * there has the result's id, or more than one does, the label gives the id.
+ */
+export function lateResultsAsText<T extends { participant: string; content: ContentBlock[] }>(
+  messages: readonly T[],
+  stored: ReadonlyArray<{ content: ContentBlock[] }>,
+): Array<{ participant: string; content: ContentBlock[] }> {
+  const blocks = messages.flatMap((msg) => msg.content);
+  const answered = answeredCallIndexes(blocks);
+  const late = new Set(blocks.filter((block, i) => block.type === 'tool_result' && answered[i] === undefined));
+  if (late.size === 0) return [...messages];
+  const calls = stored.flatMap((msg) => msg.content).filter((block) => block.type === 'tool_use');
+  return messages.map((msg) => {
+    if (!msg.content.some((block) => late.has(block))) return msg;
+    const content = msg.content.flatMap((block): ContentBlock[] => {
+      if (block.type !== 'tool_result' || !late.has(block)) return [block];
+      const [call, another] = calls.filter((c) => c.id === block.toolUseId);
+      const named = call && !another ? `${call.name} ${JSON.stringify(call.input)}` : block.toolUseId;
+      return [
+        { type: 'text', text: `[${block.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
+        ...(typeof block.content === 'string' ? [{ type: 'text' as const, text: block.content }] : block.content),
+      ];
+    });
+    return { participant: msg.participant, content: releaseEditedRawForms(msg.content, content) };
+  });
+}
