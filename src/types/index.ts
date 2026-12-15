@@ -92,6 +92,7 @@ export type {
   SummaryOverviewStrategy,
   RenderStats,
   CalibrationReset,
+  LeftOutHistory,
   RequestOverhead,
   RenderStatsCapableStrategy,
   RenderedSummaryInfo,

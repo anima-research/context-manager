@@ -844,7 +844,9 @@ and re-introducing one via the objective notation would repeat it.
     injections, accounting for provisional calibration when applicable,
     and subtracting any reserved stub cost. The strategy does not apply
     grace to the already-capped W. The plan check throws `OverBudgetError`
-    on `finalTokens > rejectionBudget`, regardless of `exhausted`.
+    on `finalTokens > rejectionBudget`, regardless of `exhausted`. With
+    `overBudgetElideOldest` it instead leaves middle messages out of the
+    request, never out of the store, where that is enough to fit.
 
     For example, at W = 782 with 20% grace, an 860-token plan compiled
     without a request limit (rejection budget 938). With

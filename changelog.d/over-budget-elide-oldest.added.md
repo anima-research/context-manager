@@ -1,1 +1,1 @@
-- `overBudgetElideOldest`: an adaptive plan still over the hard budget leaves out the oldest middle messages until it fits, instead of refusing the compile.
+- `overBudgetElideOldest`: when an adaptive plan is over the hard budget and nothing else makes it fit, the compile leaves middle messages out of the request instead of refusing, raw ones first, oldest first. A note in the context says where and how much, `RenderStats.leftOut` and `PreviewResult.leftOut` tell the host, and the store keeps every message. Off by default.
