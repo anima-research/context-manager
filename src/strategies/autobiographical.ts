@@ -3903,7 +3903,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     rec.summaryId = summaryId;
     if (!this.store) return;
     const store = this.store;
-    const stored = store.getStateJson(this.chunksStateId);
+    const stored = this.placesAreStored(this.chunksStateId, this.chunkRecords)
+      ? this.chunkRecords
+      : store.getStateJson(this.chunksStateId);
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.chunksStateId);
       return;
@@ -4774,17 +4776,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * every compile.
    */
   /**
-   * The persisted summary list, for callers that only read it (findExactL1,
-   * persistedCanonicalSummariesById), shared while the slot's head stays
-   * where it was: one compression read the whole list several times
-   * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
-   * Held by a WeakRef, so the copy costs no memory the collector wants.
-   * Callers must not mutate what it returns.
+   * The persisted summary list, for callers that only read it: this
+   * instance's own while nothing else has written the state
+   * (stillHeldAsStored), since a second copy of the list takes hundreds of
+   * MB to parse on a long-lived agent. Where something has, the store's,
+   * shared while the slot's head stays where it was and held by a WeakRef,
+   * so the copy costs no memory the collector wants. Callers must not
+   * mutate what it returns.
    */
   private _persistedSummariesMemo: { branch: string; head: number; value: WeakRef<object> | null; raw: unknown } | null = null;
   private readPersistedSummariesShared(): unknown {
     const store = this.store;
     if (!store) return undefined;
+    if (this.stillHeldAsStored(this.summariesStateId)) return this.summaries;
     const heads = store as { stateHeadOffset?: (id: string) => number | null };
     if (typeof heads.stateHeadOffset !== 'function' || typeof WeakRef !== 'function') {
       return store.getStateJson(this.summariesStateId);
@@ -6612,7 +6616,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   private chunkRecordChangedInStore(recordId: string | undefined, sources: readonly MessageId[] | undefined): boolean {
     if (recordId === undefined || sources === undefined || !this.chunkPersistenceEnabled || !this.store) return false;
-    const stored = this.store.getStateJson(this.chunksStateId);
+    const stored = this.stillHeldAsStored(this.chunksStateId)
+      ? this.chunkRecords
+      : this.store.getStateJson(this.chunksStateId);
     if (!Array.isArray(stored)) return false;
     const key = sources.join('\u0000');
     return !loadedChunkRecords<ChunkRecord>(stored).some(
@@ -7706,8 +7712,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // clobbering them (4 summaries lost in the 2026-07 Lena incident, leaving
     // duplicate-id copies with diverging mergedInto). Update every stored
     // copy with this id so past duplicates converge too.
+    // The mirror's places are the log's while nothing else has written it
+    // (placesAreStored), and are then read there: a merge writes each of its
+    // sources, and parsed the whole log for each.
     const store = this.store;
-    const stored = store.getStateJson(this.summariesStateId);
+    const mirrored = this.summaries.includes(entry);
+    const stored = mirrored && this.placesAreStored(this.summariesStateId, this.summaries)
+      ? this.summaries
+      : store.getStateJson(this.summariesStateId);
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -7721,6 +7733,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         found = true;
       }
     }
+    // An entry the mirror no longer holds was changed in the store alone.
+    if (!mirrored) this.heldAsStoredAt.delete(this.summariesStateId);
     if (!found) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       this.diag.warn(
@@ -7846,7 +7860,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
     if (!this.store) return undefined;
     if (view?.lineage !== undefined) return view.lineage;
-    const stored = this.store.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -8854,7 +8868,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.refreshMergeQuarantine();
     if (this.mergeQuarantine.size === 0) return;
     // The local archive can predate a sibling's new summaries or parents.
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     if (this.store && !Array.isArray(stored) && this.summaries.length > 0) return;
     const summaries = Array.isArray(stored) ? stored as SummaryEntry[] : this.summaries;
     const byId = new Map(summaries.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]));
@@ -9421,6 +9435,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
+   * Whether each entry of `mirror`, this instance's list of the state, is at
+   * the same place in the store's. The lengths differ where the load left
+   * out a record it can't read (loadedChunkRecords).
+   */
+  private placesAreStored(stateId: string, mirror: readonly object[]): boolean {
+    return this.stillHeldAsStored(stateId) && this.store?.getStateLen(stateId) === mirror.length;
+  }
+
+  /**
    * One of this instance's writes of its summaries or chunk records, which
    * memory has taken already, or takes as it returns (`write`). Where this
    * instance still held the state as the store did before the write, it
@@ -9744,7 +9767,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *
    * For a list, `places` is `was` place for place, null where an entry goes
    * and a copy where one changes. Where the store still holds the list as
-   * this instance does (stillHeldAsStored), its places are the store's, and
+   * this instance does (placesAreStored), its places are the store's, and
    * each such entry is a write of its own size: the changed ones first, then
    * the ones that go, last first, so a summary goes before those it was made
    * from. The whole list, hundreds of MB on a long-lived agent, is written
@@ -9768,7 +9791,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private writeUnfolded(stateId: string, was: readonly object[], value: readonly object[], take: () => void, places?: ReadonlyArray<object | null>): void {
     const store = this.store;
     try {
-      const byEntry = places && this.stillHeldAsStored(stateId) && store?.getStateLen(stateId) === was.length;
+      const byEntry = places && this.placesAreStored(stateId, was);
       this.writeHeldState(stateId, () => {
         if (!byEntry) {
           store?.setStateJson(stateId, value);
@@ -10538,7 +10561,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
     const held = parented.size;
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     let dropped = false;
     if (Array.isArray(stored)) {
       const ids = new Set(sources.map((source) => source.id));
@@ -17157,7 +17180,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       exactL1.add(summary.sourceIds.join(':'));
     }
     // tick adopts an exact L1 the store holds too (findExactL1).
-    const persisted = this.store?.getStateJson(this.summariesStateId);
+    const persisted = this.readPersistedSummariesShared();
     for (const summary of Array.isArray(persisted) ? (persisted as SummaryEntry[]) : []) {
       if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.add(summary.sourceIds.join(':'));
     }

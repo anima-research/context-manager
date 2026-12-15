@@ -1588,7 +1588,7 @@ for (const path of ['threshold', 'pressure', 'range'] as const) {
   });
 }
 
-test('one pressure compile shares the archive across new offers and skips it for queued groups', async t => {
+test('a pressure compile offers groups, new or queued, without reading the archive back', async t => {
   const fx = await pressureRunFixture(t);
   const grace = fx.graceBudget();
   const store = fx.manager.getStore();
@@ -1600,7 +1600,7 @@ test('one pressure compile shares the archive across new offers and skips it for
   get.mock.resetCalls();
   await fx.manager.compile(grace);
   assert.equal(fx.selected.queued().length, 3);
-  assert.deepEqual({ appendReads, reofferReads: archiveReads() }, { appendReads: 1, reofferReads: 0 });
+  assert.deepEqual({ appendReads, reofferReads: archiveReads() }, { appendReads: 0, reofferReads: 0 });
 });
 
 for (const cap of [0, 1]) {
