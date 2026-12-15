@@ -1,139 +1,152 @@
 /**
- * A summary that will still land in a gap gets a partner (lone L1s, #334's
- * shape by another road).
+ * A summary that lands in a gap after both its neighbours merged, and
+ * `carryStrandedSummaries`.
  *
- * A turn's inputs are pinned raw for the turn (agent-framework's
- * turn-inputs pin). While the turn runs, the chunker cuts the rows after
- * them, so the pinned rows stand as a gap no chunk owns between two runs of
- * L1s. The run before the gap read as interior and merged at two, and the
- * newest run after it merged as it grew. At the turn's end the pin goes, the
- * rows are chunked and their L1 lands between two L2s: alone at its level for
- * good, and every level above splits there. A resident on a long-turn model
- * held 47 such L1s, 40 of them landed after both neighbours had merged, and
- * they stranded 52 summaries above them (~112k tokens of its floor).
+ * agent-framework pins a turn's inputs raw for the turn. In a long turn the
+ * chunker cuts the rows after them and those merge, so when the pin goes the
+ * inputs' L1 lands between two higher summaries. No merge takes it there, and
+ * it parts every level above. The option carries it up to its neighbours'
+ * level, whenever it lands and however high they have climbed by then.
  *
- * A gap that will still be filled (a listed message no chunk or L1 owns yet,
- * or a message of a chunk queued and not compressed) now reads as a wait, as
- * a pending retry's hole does, and the member beside it on each side stays
- * out of every group, so what lands has a partner.
+ * What stands alone is read from the summaries here, not from
+ * getStrandedSummaries, so a summary the strategy leaves alone and doesn't
+ * list fails these tests.
  */
 
-import { after, describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 
 import { ContextManager } from '../src/index.js';
 import { AutobiographicalStrategy } from '../src/strategies/autobiographical.js';
 import type { SummaryEntry } from '../src/types/strategy.js';
-import { runGroups, runsAtLevel, strandedIn, type StoreRunsInput } from '../src/strategies/merge-runs.js';
 
-function summary(id: string, first: number, last: number, level = 1): SummaryEntry {
-  return {
-    id, level, content: `s ${id}`, tokens: 100, sourceLevel: level - 1,
-    sourceIds: Array.from({ length: last - first + 1 }, (_, i) => `m-${first + i}`),
-    sourceRange: { first: `m-${first}`, last: `m-${last}` }, created: 1,
-  } as SummaryEntry;
+const STORE = './test-late-fill-lone-l1-store';
+const CHUNK = 4; // messages a chunk takes at this size
+const wipe = () => rmSync(STORE, { recursive: true, force: true });
+
+interface Lane {
+  summaries: SummaryEntry[];
+  mergeQueue: Array<{ sourceIds: string[] }>;
+  pendingCompressionWork?: { chunk: { messages: Array<{ id: string }> } };
+  enqueueMergeForRange(level: number, first: string, last: string): void;
 }
-const run = (prefix: string, n: number, from: number): SummaryEntry[] =>
-  Array.from({ length: n }, (_, i) => summary(`${prefix}${i}`, from + i * 10, from + i * 10 + 9));
-const sizes = (groups: SummaryEntry[][]): number[] => groups.map((g) => g.length);
-const ids = (groups: SummaryEntry[][]): string[][] => groups.map((g) => g.map((s) => s.id));
 
-describe('the run rule beside a gap that will still be filled', () => {
-  const position = new Map(Array.from({ length: 400 }, (_, i) => [`m-${i}`, i] as const));
-  const input = (summaries: SummaryEntry[], fill?: (at: number) => boolean): StoreRunsInput<SummaryEntry> => ({
-    summaries, parentOf: () => undefined, queued: new Set<string>(), position, held: new Set<string>(), pending: [], spanBase: 1500, mergeK: 6,
-    ...(fill ? { fillsAt: fill } : {}),
-  });
-  // a0..a5 over 0..59, the gap 60..69, b0..b5 over 70..129, a hole at 130..139 nothing fills, c0..c2 over 140..169
-  const a = run('a', 6, 0);
-  const b = run('b', 6, 70);
-  const c = run('c', 3, 140);
-  const gap = (at: number) => at >= 60 && at <= 69;
-
-  it('reads the run before the gap as waiting, and keeps its last member back for what lands', () => {
-    const [before] = runsAtLevel(input([...a, ...b, ...c], gap), 1).runs;
-    assert.equal(before!.waiting, true);
-    assert.deepEqual(sizes(runGroups(before!, 6)), [5], 'six before the gap: five, and a5 waits beside it');
-    assert.deepEqual(sizes(runGroups(before!, 6, true)), [5], 'with the rest asked for too: a waiting run keeps its partner');
-    const [control] = runsAtLevel(input([...a, ...b, ...c]), 1).runs;
-    assert.deepEqual([control!.waiting, sizes(runGroups(control!, 6))], [false, [6]], 'control: with no fill, the run is interior and merges whole');
-  });
-
-  it('keeps the first member of the run after the gap back for what lands', () => {
-    const runs = runsAtLevel(input([...a, ...b, ...c], gap), 1).runs;
-    const after = runs[1]!;
-    assert.equal(after.fillBefore, true);
-    assert.deepEqual(ids(runGroups(after, 6)), [['b1', 'b2', 'b3', 'b4', 'b5']], 'b0 stays beside the gap');
-    const control = runsAtLevel(input([...a, ...b, ...c]), 1).runs[1]!;
-    assert.deepEqual(ids(runGroups(control, 6)), [['b0', 'b1', 'b2', 'b3', 'b4', 'b5']], 'control: with no fill, b0 merges');
-  });
-
-  it('lists no lone summary beside a gap that will be filled as a stray', () => {
-    const lone = [summary('a5', 50, 59), summary('b0', 70, 79), ...c];
-    assert.deepEqual(strandedIn(runsAtLevel(input(lone, gap), 1).runs), []);
-    assert.deepEqual(strandedIn(runsAtLevel(input(lone), 1).runs).map((x) => x.s.id), ['a5', 'b0'], 'control: with no fill, both are strays');
-  });
-
-  it('never leaves nothing behind in a waiting run, at thresholds 2 to 6', () => {
-    for (let threshold = 2; threshold <= 6; threshold++) {
-      for (let n = 1; n <= 3 * threshold + 1; n++) {
-        const [waiting] = runsAtLevel(input([...run('w', n, 0).map((s, i) => summary(s.id, i, i)), ...c], (at) => at === n), 1).runs;
-        assert.equal(waiting!.waiting, true);
-        const taken = runGroups(waiting!, threshold).reduce((sum, g) => sum + g.length, 0);
-        assert.ok(n - taken >= 1, `threshold ${threshold}, waiting run of ${n}: ${n - taken} left beside the gap`);
-        assert.ok(runGroups(waiting!, threshold).every((g) => g.length >= 2), `threshold ${threshold}, run of ${n}: no group of one`);
-      }
-    }
-  });
-});
-
-describe('a turn\'s pinned inputs in the middle of a resident\'s store', () => {
-  const STORE = './test-late-fill-lone-l1-store';
-  const wipe = () => { if (existsSync(STORE)) rmSync(STORE, { recursive: true, force: true }); };
-  after(wipe);
-  const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'what happened here, in a few words' }] }) };
-  const config = {
-    adaptiveResolution: true, hierarchical: true, speculativeProduction: true, autoTickOnNewMessage: false, compressionModel: 'mock',
-    headWindowTokens: 0, recentWindowTokens: 80, l1HoldbackChunks: 0, minChunkCharsForLLM: 0, targetChunkTokens: 20, mergeThreshold: 3,
+async function openStore(mergeThreshold: number, carryStrandedSummaries: boolean) {
+  let onCall: (() => Promise<void>) | undefined;
+  const membrane = {
+    complete: async () => {
+      const held = onCall;
+      onCall = undefined;
+      await held?.();
+      return { stopReason: 'end_turn', content: [{ type: 'text', text: 'what happened here, in a few words' }] };
+    },
   };
-
-  async function settle(manager: ContextManager, strategy: AutobiographicalStrategy): Promise<void> {
+  const strategy = new AutobiographicalStrategy({
+    adaptiveResolution: true, hierarchical: true, speculativeProduction: true, autoTickOnNewMessage: false, compressionModel: 'mock',
+    headWindowTokens: 0, recentWindowTokens: 80, l1HoldbackChunks: 0, minChunkCharsForLLM: 0, targetChunkTokens: 20,
+    mergeThreshold, carryStrandedSummaries,
+  } as never);
+  const manager = await ContextManager.open({ path: STORE, strategy, namespace: 'probe', membrane: membrane as never });
+  const lane = strategy as unknown as Lane;
+  const rows: string[] = [];
+  const settle = async (): Promise<void> => {
     for (let guard = 0; guard < 200; guard++) {
       const progress = strategy.getProgressSnapshot();
       if (guard > 0 && !progress.pending && progress.l1QueueLength === 0 && progress.mergeQueueLength === 0) return;
       await manager.tick();
     }
     assert.fail('premise: the queues drain');
+  };
+  const add = (n: number): string[] => {
+    const from = rows.length;
+    for (let i = from; i < from + n; i++) rows.push(manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: `message ${i} ` + 'w '.repeat(20) }]));
+    return rows.slice(from);
+  };
+  /** Add a chunk's worth at a time, each settled, as a turn's rounds arrive. */
+  const grow = async (n: number): Promise<void> => {
+    for (let i = 0; i < n; i += CHUNK) { add(CHUNK); await settle(); }
+  };
+  /** The summaries with no parent, and where each stands. */
+  const roots = () => {
+    const at = new Map(rows.map((id, i) => [id, i] as const));
+    return lane.summaries.filter((s) => !(s.parentId ?? s.mergedInto))
+      .map((s) => ({ id: s.id, level: s.level, first: at.get(s.sourceRange.first)!, last: at.get(s.sourceRange.last)! }));
+  };
+  /** Each of them that stands beside none of its level, less the level's last, which waits to grow. */
+  const alone = (): string[] => roots().filter((s, _, all) => {
+    const peers = all.filter((x) => x.level === s.level);
+    return peers.some((x) => x.first > s.last) && !peers.some((x) => x.last + 1 === s.first || x.first === s.last + 1);
+  }).map((s) => s.id).sort();
+  const l1Over = (row: string) => lane.summaries.find((s) => s.level === 1 && s.sourceIds.includes(row));
+  return { strategy, manager, lane, rows, settle, add, grow, roots, alone, l1Over, holdNextCall: (hold: () => Promise<void>) => { onCall = hold; } };
+}
+
+describe('a summary that lands late in a gap', () => {
+  const { warn } = console;
+  afterEach(() => { console.warn = warn; wipe(); });
+
+  /** A turn of `during` rows over pinned inputs, after `before` rows; `inCall` runs while the inputs' own compression call is out. */
+  async function turn(carry: boolean, before: number, during: number, inCall?: (lane: Lane, rows: string[]) => void) {
+    wipe();
+    console.warn = () => {};
+    const s = await openStore(3, carry);
+    try {
+      await s.grow(before);
+      const inputs = s.add(CHUNK);
+      const pin = s.manager.pinRange(inputs[0]!, inputs.at(-1)!);
+      await s.grow(during);
+      s.manager.unpin(pin);
+      let ran = false;
+      if (inCall) {
+        s.holdNextCall(async () => {
+          assert.ok(s.lane.pendingCompressionWork?.chunk.messages.some((m) => m.id === inputs[0]), 'premise: the call out is the inputs\' own');
+          inCall(s.lane, s.rows);
+          ran = true;
+        });
+      }
+      s.add(2 * CHUNK);
+      await s.settle();
+      assert.equal(ran, inCall !== undefined, 'premise: what runs in the call ran');
+      const late = s.l1Over(inputs[0]!);
+      assert.ok(late, 'premise: the freed inputs compressed');
+      const beside = s.roots().filter((x) => x.last + 1 === before || x.first === before + CHUNK).map((x) => x.level);
+      return { merged: !!late.mergedInto, alone: s.alone(), beside };
+    } finally { s.manager.close(); }
   }
 
-  it('lands the inputs\' L1 beside a partner once the pin goes, so no L1 is left alone', async () => {
+  const demand = (lane: Lane, rows: string[]): void => {
+    const before = lane.mergeQueue.length;
+    for (let i = 0; i < 2; i++) lane.enqueueMergeForRange(2, rows[0]!, rows.at(-1)!);
+    assert.ok(lane.mergeQueue.length > before, 'premise: the demand took a group beside the gap');
+  };
+
+  for (const { name, before, during, level, inCall } of [
+    { name: 'after a short turn', before: 12, during: 24, level: 2 },
+    { name: 'after a turn long enough for L3s on both sides', before: 36, during: 72, level: 3 },
+    { name: 'when a compile demands merges beside it during its own model call', before: 8, during: 12, level: 2, inCall: demand },
+  ]) {
+    it(`folds in ${name}`, async () => {
+      const off = await turn(false, before, during, inCall);
+      assert.deepEqual([off.merged, off.beside], [false, [level, level]], 'control: with the option off, it stands alone between higher summaries');
+      const on = await turn(true, before, during, inCall);
+      assert.deepEqual([on.merged, on.alone], [true, []]);
+    });
+  }
+
+  it('beside a pin that stays, leaves nothing alone that the stray list doesn\'t name', async () => {
     wipe();
-    const strategy = new AutobiographicalStrategy(config as never);
-    const manager = await ContextManager.open({ path: STORE, strategy, namespace: 'probe', membrane: membrane as never });
-    const { warn } = console;
     console.warn = () => {};
+    const s = await openStore(6, true);
     try {
-      const add = (n: number): string[] => Array.from({ length: n }, (_, i) =>
-        manager.addMessage(i % 2 ? 'agent' : 'user', [{ type: 'text', text: `message ${i} ` + 'w '.repeat(20) }]));
-      add(12); // three chunks of four
-      const inputs = add(4); // the turn's inputs, pinned for the turn
-      const pin = manager.pinRange(inputs[0]!, inputs[3]!);
-      add(24); // the turn's own rows: six chunks past the pinned gap
-      await settle(manager, strategy);
-      const lane = strategy as unknown as { summaries: SummaryEntry[] };
-      assert.ok(lane.summaries.some((s) => s.level === 2), 'premise: merges ran while the inputs were pinned');
-      manager.unpin(pin);
-      add(8); // the turn ends; the next rows chunk the freed inputs
-      await settle(manager, strategy);
-      const l1 = lane.summaries.find((s) => s.level === 1 && s.sourceIds.includes(inputs[0]!));
-      assert.ok(l1, 'premise: the freed inputs compressed');
-      const stranded = strategy.getStrandedSummaries().summaries;
-      assert.ok(stranded, 'premise: the stray list was read');
-      assert.deepEqual(stranded.map((s) => s.id), [], `no stray; the inputs' L1 ${l1.id} ${l1.mergedInto ? `merged into ${l1.mergedInto}` : 'stands alone'}`);
-    } finally {
-      console.warn = warn;
-      manager.close();
-    }
+      await s.grow(24);
+      const pinned = s.add(CHUNK);
+      s.manager.pinRange(pinned[0]!, pinned.at(-1)!);
+      await s.grow(40);
+      const listed = s.strategy.getStrandedSummaries().summaries;
+      assert.ok(listed, 'premise: the stray list was read');
+      assert.deepEqual(s.alone(), listed.map((x) => x.id).sort());
+      assert.equal(s.lane.summaries.find((x) => x.level === 1 && !x.mergedInto && s.rows.indexOf(x.sourceRange.last) < 48), undefined, 'no L1 waits beside the pin');
+    } finally { s.manager.close(); }
   });
 });

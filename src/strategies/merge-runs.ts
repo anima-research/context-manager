@@ -25,8 +25,6 @@ export interface MergeRun<S> {
   last: number;
   newest: boolean;
   waiting: boolean;
-  /** A summary will still land right before the run (StoreRunsInput.fillsAt): its first member waits beside it. */
-  fillBefore?: boolean;
 }
 
 export interface LevelRuns<S> {
@@ -75,17 +73,6 @@ export interface StoreRunsInput<S extends RunSummary> {
   spanBase: number;
   mergeK: number;
   planning?: boolean;
-  /**
-   * Whether an L1 will still land at `position`: a listed message no chunk
-   * and no L1 owns yet, which the chunker takes once nothing holds it raw
-   * (a turn's inputs are pinned raw for the turn), or a message of a chunk
-   * queued and not yet compressed. A run that ends just before such a place
-   * waits, as one before a pending retry's hole does, and a run beside one
-   * keeps its member beside it out of every group (runGroups), so the L1
-   * that lands has a partner instead of standing alone between two parents.
-   * Absent, no place is read so.
-   */
-  fillsAt?: (position: number) => boolean;
 }
 
 export function placeOf(s: RunSummary, position: ReadonlyMap<string, number>): [number, number] | undefined {
@@ -186,22 +173,15 @@ export function runsAtLevel<S extends RunSummary>(
   // isn't stranded: the run before it waits, as the newest run does. A run
   // can grow only up to the next run or the first held summary after it,
   // whichever comes first, so it waits only for a retry pending before that.
-  // A place an L1 will still fill (fillsAt: rows no chunk holds yet, a chunk
-  // queued and not compressed) holds the run before it waiting too. Without
-  // it the run read as interior and merged at two, the run after it merged
-  // as it grew, and the L1 that landed later stood alone between their
-  // parents for good, splitting every level above it.
-  const fills = (at: number): boolean => at >= 0 && input.fillsAt?.(at) === true;
   const waitsFor = (end: number, next: number): boolean => {
     const bound = Math.min(next, heldFirsts.find((p) => p > end) ?? Infinity) - 1;
-    return pending.some((p) => p.level <= level && p.first <= bound && p.last >= end + 1) || (end + 1 <= bound && fills(end + 1));
+    return pending.some((p) => p.level <= level && p.first <= bound && p.last >= end + 1);
   };
   const runs: MergeRun<S>[] = [];
   let run: Placed<S>[] = [];
   let runEnd = -Infinity;
   const close = (next: number): void => {
-    const first = run[0]!.first;
-    runs.push({ members: run, first, last: runEnd, newest: false, waiting: waitsFor(runEnd, next), ...(fills(first - 1) ? { fillBefore: true } : {}) });
+    runs.push({ members: run, first: run[0]!.first, last: runEnd, newest: false, waiting: waitsFor(runEnd, next) });
   };
   for (const x of placed) {
     if (run.length > 0 && x.first !== runEnd + 1) {
@@ -214,7 +194,7 @@ export function runsAtLevel<S extends RunSummary>(
   }
   if (run.length > 0) {
     const newest = !(heldEnd > runEnd) && !(input.planning && cantGrowPast(input, level, runEnd));
-    const last: MergeRun<S> = { members: run, first: run[0]!.first, last: runEnd, newest, waiting: false, ...(fills(run[0]!.first - 1) ? { fillBefore: true } : {}) };
+    const last: MergeRun<S> = { members: run, first: run[0]!.first, last: runEnd, newest, waiting: false };
     last.waiting = !last.newest && waitsFor(runEnd, Infinity);
     runs.push(last);
   }
@@ -222,7 +202,7 @@ export function runsAtLevel<S extends RunSummary>(
 }
 
 export function strandedIn<S>(runs: readonly MergeRun<S>[]): Placed<S>[] {
-  return runs.filter((r) => r.members.length === 1 && !r.newest && !r.waiting && !r.fillBefore).map((r) => r.members[0]!);
+  return runs.filter((r) => r.members.length === 1 && !r.newest && !r.waiting).map((r) => r.members[0]!);
 }
 
 /**
@@ -336,29 +316,13 @@ export function newestGroupSize(n: number, threshold: number): number {
   return threshold - 1 >= 2 ? threshold - 1 : n;
 }
 
-/**
- * The groups a run merges in, oldest first. A summary that will still land
- * beside the run gets a partner: with one to land before it (fillBefore) the
- * first member stays out of every group, and a waiting run never gives up
- * its last member, nor merges its rest. Otherwise the summary that lands
- * beside it stands alone between two parents.
- */
 export function runGroups<S>(run: MergeRun<S>, threshold: number, rest = false): S[][] {
-  const members = run.members.map((m) => m.s).slice(run.fillBefore ? 1 : 0);
+  const members = run.members.map((m) => m.s);
   const groups: S[][] = [];
   let at = 0;
   if (run.newest || run.waiting) {
     for (let size = newestGroupSize(members.length - at, threshold); size > 0; size = newestGroupSize(members.length - at, threshold)) {
       groups.push(members.slice(at, (at += size)));
-    }
-    if (run.waiting) {
-      // Keep the member beside the hole: take one fewer from the last group,
-      // or leave that group whole to wait when one fewer would be a group of one.
-      if (at === members.length && groups.length > 0) {
-        const lastGroup = groups.pop()!;
-        if (lastGroup.length - 1 >= 2) groups.push(lastGroup.slice(0, -1));
-      }
-      return groups;
     }
     if (rest && members.length - at >= 2) groups.push(members.slice(at));
     return groups;

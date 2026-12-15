@@ -3819,8 +3819,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this._storeOrder = new Map();
     this._storeOrderSource = undefined;
     this._chunkByPosition = null;
-    this._chunkerHead = null;
-    this._chunkByPositionOf = null;
     this._l1ByMessage = null;
     this._recordChunks = null;
     this._salience = null;
@@ -15236,86 +15234,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       spanBase: this.config.mergeMaxSourceSpanMessages ?? 1500,
       mergeK: this.config.mergeThreshold ?? 6,
       planning: this.landsAsPlanned(),
-      fillsAt: this.mergeFillReader(),
-    };
-  }
-
-  /** The chunk list `_chunkByPosition` was built over (rebuildChunks). */
-  private _chunkByPositionOf: readonly Chunk[] | null = null;
-  /** The first and last message of the head window the chunker last left out (getCompressibleMessages); null before it has run. */
-  private _chunkerHead: { first: MessageId | undefined; last: MessageId | undefined } | null = null;
-
-  /**
-   * The merge runs' `fillsAt` (merge-runs.ts): whether an L1 will still land
-   * at a place of the merge index (mergePositionIndex), as the store stands.
-   * - A listed message no chunk record and no live L1 owns, after the first
-   *   one a chunk owns and outside the head window: the chunker takes it
-   *   once nothing keeps it raw. A turn's inputs are pinned raw for the turn
-   *   (agent-framework's turn-inputs pin), so through a long turn they stand
-   *   as a gap with chunks cut past them, and their L1 lands when the turn
-   *   ends; a message an unpin freed waits for the chunker's next pass. A
-   *   system change stays raw for good, so it is no such place, nor is the
-   *   head window the chunker last left out. Until the chunker has run, no
-   *   such message is read as one.
-   * - A message of a chunk that is queued (compressionQueue), not yet
-   *   compressed, and was cut after the chunk that stands next past it: the
-   *   rows of such a gap, chunked once their pin went, wait there for their
-   *   L1. A chunk pending in its turn holds nothing, as before (a retry's
-   *   hole is pendingRetrySpans'), and a chunk the queue leaves out (held,
-   *   overlap-blocked) is no such place while it is left out.
-   * Neither is a message the compression quarantine holds: its L1 waits for
-   * a clear, and the stray rule applies beside it as before. A place past
-   * the last listing reads as none. What it needs is read once per input,
-   * and only when a place could be one.
-   */
-  private mergeFillReader(): (position: number) => boolean {
-    const listing = this._storeOrderSource as readonly StoredMessage[] | undefined;
-    // No listing yet (the store has not been read): no place is one.
-    if (!listing) return () => false;
-    const byPosition = this._chunkByPosition?.listing === listing && this._chunkByPositionOf === this.chunks ? this._chunkByPosition.chunks : null;
-    const headIds = this._chunkerHead;
-    const order = this._storeOrder;
-    const head = headIds === null ? null
-      : headIds.first === undefined || headIds.last === undefined ? { start: 0, end: 0 }
-      : { start: order.get(headIds.first) ?? Infinity, end: (order.get(headIds.last) ?? -Infinity) + 1 };
-    let firstOwned: number | undefined;
-    let chunkById: Map<MessageId, Chunk> | undefined;
-    let quarantined: Set<MessageId> | undefined;
-    let queued: Set<number> | undefined;
-    const chunkAt = (position: number): Chunk | undefined => {
-      // The owner table is the last rebuild's; a chunk list replaced since is read by id.
-      if (byPosition) return byPosition[position];
-      if (!chunkById) {
-        chunkById = new Map();
-        for (const c of this.chunks) for (const m of c.messages ?? []) chunkById.set(m.id, c);
-      }
-      const message = listing[position];
-      return message ? chunkById.get(message.id) : undefined;
-    };
-    return (position) => {
-      const message = listing[position];
-      if (!message) return false;
-      const chunk = chunkAt(position);
-      if (chunk) {
-        queued ??= new Set(this.compressionQueue);
-        if (chunk.compressed || !queued.has(chunk.index)) return false;
-        // Only a chunk cut after one that stands past it: a gap filled late.
-        // A chunk pending in its turn holds nothing (pendingRetrySpans).
-        let at = position;
-        while (at < listing.length && chunkAt(at) === chunk) at++;
-        const next = at < listing.length ? chunkAt(at) : undefined;
-        if (!next || !(next.index < chunk.index)) return false;
-      } else {
-        if (!head || (position >= head.start && position < head.end)) return false;
-        if (firstOwned === undefined) {
-          firstOwned = listing.length;
-          for (let at = 0; at < listing.length; at++) if (chunkAt(at)) { firstOwned = at; break; }
-        }
-        if (position < firstOwned || this.l1ByMessageIndex().has(message.id)) return false;
-        if (!Array.isArray(message.content) || holdsSystemChange(message.content)) return false;
-      }
-      quarantined ??= this.quarantinedMessageIds(this.quarantinedChunkSources());
-      return !quarantined.has(message.id);
     };
   }
 
@@ -21968,7 +21886,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const headStart = this.getHeadWindowStartIndex(store);
     const headEnd = this.getHeadWindowEnd(store);
     const recentStart = this.getRecentWindowStart(store);
-    this._chunkerHead = { first: headEnd > headStart ? messages[headStart]?.id : undefined, last: headEnd > headStart ? messages[headEnd - 1]?.id : undefined };
     const pinned = this.forceRawPinPositions(messages);
     const out: StoredMessage[] = [];
     for (let i = 0; i < recentStart; i++) {
@@ -22009,7 +21926,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const consumed = new Uint8Array(listing.length);
     const byPosition: (Chunk | undefined)[] = new Array(listing.length);
     this._chunkByPosition = { listing, chunks: byPosition };
-    this._chunkByPositionOf = this.chunks;
     // A record resolves to the same message objects at the same positions as
     // last time when the listing only grew (the store keeps message objects
     // until an edit, which replaces them all), so its messages and token sum

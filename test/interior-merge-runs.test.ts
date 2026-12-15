@@ -301,10 +301,8 @@ describe('a drain after a rebuild', () => {
     const eager = await drain(new AutobiographicalStrategy(config(0) as never));
     try {
       const released = l1Over(eager.summaries, m, 4);
-      assert.ok(released, 'premise: the released message compressed');
-      // The resident's own rule now waits for the chunk cut late beside a0-a3
-      // too (fillsAt), so its summary isn't left alone there either.
-      assert.deepEqual(eager.stranded, []);
+      assert.ok(released && !released.mergedInto, 'premise: the released message compressed, and nothing took it');
+      assert.deepEqual(eager.stranded, [released.id]);
     } finally { eager.close(); }
   });
 
