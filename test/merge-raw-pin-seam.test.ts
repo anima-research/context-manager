@@ -214,7 +214,9 @@ describe('merges that would cross a raw pin', () => {
     const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'x' }] }) };
     const { manager, p, all } = await openAroundRawPin(STORES[0], membrane);
     p.demand(2, all[10], all[70]);
-    assert.deepEqual(p.queue().map((m) => m.sourceIds), [['L1-0', 'L1-1', 'L1-2']]);
+    // The pinned message's L1 is still to land (fillsAt): the run before it
+    // waits with its partner, and the run after it keeps L1-3 beside it.
+    assert.deepEqual(p.queue().map((m) => m.sourceIds), [['L1-4', 'L1-5']]);
     manager.close();
   });
 
