@@ -1,0 +1,37 @@
+name: Temporary memory numbers
+on:
+  push:
+    branches: [tmp/memory-numbers]
+permissions:
+  contents: read
+jobs:
+  numbers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+      - name: Build main and both PRs
+        run: |
+          for b in main:72f5d9f letgo:7547bcd onecopy:eb2e271; do
+            git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
+            (cd "/tmp/b/${b%%:*}" && npm ci --silent)
+          done
+      - name: Measure
+        run: |
+          set -euo pipefail
+          n() { node --expose-gc --max-old-space-size=6000 tmp-numbers/numbers.mjs "$@" | tee -a /tmp/results.jsonl; }
+          n make-folded /tmp/b/main /tmp/folded 3000
+          for i in 1 2 3; do for b in main letgo; do n letgo /tmp/b/$b /tmp/folded 150; done; done
+          n make-history /tmp/b/main /tmp/history 30000
+          for i in 1 2 3; do for b in main onecopy; do for m in 1 3; do
+            rm -rf /tmp/h; cp -r /tmp/history /tmp/h
+            n history /tmp/b/$b /tmp/h $m
+          done; done; done
+      - if: always()
+        run: cat /tmp/results.jsonl >> "$GITHUB_STEP_SUMMARY" || true
