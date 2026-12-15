@@ -6,7 +6,6 @@
  *  - window bounds & clamping (empty store, offset past end, limit <= 0)
  *  - getTail/getFrom equivalence with their old getAll().slice() semantics
  *  - bodyGroup edge alignment (windows never split a shard run when asked)
- *  - the no-getStateSlice fallback path (chronicle <= 0.2.1 boxes)
  *  - resolveBlobs: false passes blob_ref placeholders through un-inflated
  */
 
@@ -165,31 +164,6 @@ describe('MessageStore.getWindow', () => {
     assert.equal(w3.startIndex, 0);
     assert.equal(w3.messages.length, 3);
     s2.close();
-  });
-
-  it('falls back to full materialization when getStateSlice is unavailable (chronicle <= 0.2.1)', () => {
-    const { store, messages } = openStore();
-    for (let i = 0; i < 6; i++) messages.append('user', textBlock(`m${i}`));
-
-    // Same store, but with getStateSlice hidden — simulates an old chronicle.
-    const legacyStore = new Proxy(store, {
-      get(target, prop, receiver) {
-        if (prop === 'getStateSlice') return undefined;
-        const v = Reflect.get(target, prop, receiver);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    }) as JsStore;
-    const legacyMessages = new MessageStore(legacyStore);
-
-    const modern = messages.getWindow(2, 3);
-    const legacy = legacyMessages.getWindow(2, 3);
-    assert.deepEqual(
-      legacy.messages.map((m) => m.id),
-      modern.messages.map((m) => m.id),
-    );
-    assert.equal(legacy.startIndex, modern.startIndex);
-    assert.equal(legacy.totalCount, modern.totalCount);
-    store.close();
   });
 
   it('resolveBlobs: false passes blob_ref placeholders through un-inflated', () => {

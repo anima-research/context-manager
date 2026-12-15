@@ -58,33 +58,9 @@ describe('the manager\'s diagnostics', () => {
     assert.match(select[0]!, / ns=agents\/tern$/);
   });
 
-  it('names an isolated slot\'s namespace on its write-version lines, and the shared slot\'s none (CM_CACHE_DIAG)', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'cm-cache-slot-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const prior = process.env.CM_CACHE_DIAG;
-    t.after(() => {
-      if (prior === undefined) delete process.env.CM_CACHE_DIAG;
-      else process.env.CM_CACHE_DIAG = prior;
-    });
-    const lines: string[] = [];
-    t.mock.method(console, 'error', (...args: unknown[]) => { lines.push(String(args[0])); });
-    const isolated = await ContextManager.open({ path: join(dir, 'isolated'), namespace: 'agents/tern', isolate: true });
-    const shared = await ContextManager.open({ path: join(dir, 'shared'), namespace: 'agents/kite' });
-    // Read at each write, so it can be set here.
-    process.env.CM_CACHE_DIAG = '1';
-    isolated.addMessage('User', [{ type: 'text', text: 'hello' }]);
-    shared.addMessage('User', [{ type: 'text', text: 'hello' }]);
-    isolated.close();
-    shared.close();
-    const bumps = lines.filter((line) => line.startsWith('[cm-cache] writeVersion bump'));
-    assert.equal(bumps.length, 2, lines.join('\n'));
-    assert.ok(bumps[0]!.startsWith('[cm-cache] writeVersion bump agents/tern/messages ') && bumps[0]!.endsWith(' ns=agents/tern'), bumps[0]);
-    assert.ok(bumps[1]!.startsWith('[cm-cache] writeVersion bump messages ') && !bumps[1]!.includes(' ns='), bumps[1]);
-  });
-
-  // message-store.ts reads CM_CACHE_DIAG for its cache-miss and write-through lines when it
-  // loads, so they print only in a process started with it set: this test runs one.
-  it('names an isolated slot\'s namespace on its cache-miss and write-through lines, and the shared slot\'s none (CM_CACHE_DIAG at start)', (t) => {
+  // message-store.ts reads CM_CACHE_DIAG for its cache-miss lines when it loads, so they
+  // print only in a process started with it set: this test runs one.
+  it('names an isolated slot\'s namespace on its cache-miss lines, and the shared slot\'s none (CM_CACHE_DIAG at start)', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'cm-cache-start-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const script = `
@@ -93,12 +69,9 @@ describe('the manager\'s diagnostics', () => {
       for (const [name, namespace] of [['isolated', 'agents/tern'], ['shared', undefined]]) {
         const store = JsStore.openOrCreate({ path: ${JSON.stringify(dir)} + '/' + name });
         MessageStore.register(store, namespace);
-        // Each store's cache starts cold, a miss. The sibling's cache is stale once the other
-        // store appends, so its own append's write-through is deferred to its next read.
-        const own = new MessageStore(store, { namespace });
-        const sibling = new MessageStore(store, { namespace });
-        own.append('User', [{ type: 'text', text: 'one' }]);
-        sibling.append('User', [{ type: 'text', text: 'two' }]);
+        const messages = new MessageStore(store, { namespace });
+        messages.append('User', [{ type: 'text', text: 'one' }]);
+        messages.getAll();
         store.close();
       }
     `;
@@ -112,17 +85,12 @@ describe('the manager\'s diagnostics', () => {
     });
     assert.equal(result.error, undefined, String(result.error));
     assert.equal(result.status, 0, result.stderr);
-    const cacheLines = result.stderr.split('\n').filter((line) =>
-      line.startsWith('[cm-cache] getAllInternal MISS') ||
-      // On a branch whose freshness token is slotRevision, the write-through on
-      // a stale cache is done at the append (extended) or given up (dropped),
-      // never deferred; main's wording is kept acceptable for a merge-back.
-      /^\[cm-cache\] append write-through (deferred|extended|dropped) \(cache wasn't current before the append\)/.test(line));
+    const cacheLines = result.stderr.split('\n').filter((line) => line.startsWith('[cm-cache] getAllInternal MISS'));
     const linesOf = (slot: string) => cacheLines.filter((line) => line.includes(` stateId=${slot} `));
     const isolated = linesOf('agents/tern/messages');
     const shared = linesOf('messages');
     for (const lines of [isolated, shared]) {
-      assert.ok(lines.some((line) => line.includes(' MISS ')) && lines.some((line) => / (deferred|extended|dropped) /.test(line)), result.stderr);
+      assert.equal(lines.length, 1, result.stderr);
     }
     assert.ok(isolated.every((line) => line.endsWith(' ns=agents/tern')), isolated.join('\n'));
     assert.ok(shared.every((line) => !line.includes(' ns=')), shared.join('\n'));

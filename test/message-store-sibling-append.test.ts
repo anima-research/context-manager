@@ -1,7 +1,9 @@
 /**
- * Two MessageStore instances over one store: a local append must not
- * re-certify an id index or a materialized cache that a sibling's write had
- * already made stale.
+ * MessageStores over one store share one copy of the slot's messages, which
+ * each one's writes are made to as well.
+ *
+ * Each used to hold its own copy, which a sibling's write made stale: a
+ * local append must not re-certify an id index or messages it changed.
  *
  * Reproducer by Astra (2026-10-07): A stores [A, B, C] and warms its caches;
  * a sibling removes A; A appends D; A.get(id-of-B) returned C under B's id,
@@ -110,14 +112,14 @@ describe('MessageStore siblings on one store', () => {
       });
       assert.equal(reads, 0, 'the cache stayed hot through local edit, remove and append');
 
-      // A sibling's write still costs exactly the reload it is owed.
+      // Nor does a sibling's write cost one.
       const sibling = new MessageStore(root);
       const siblingReads = countingSlotReads(() => {
         sibling.edit(first.id, [{ type: 'text', text: 'A-sibling' }]);
         a.append('user', [{ type: 'text', text: 'F' }]);
         assert.equal(text(a.getAll()[0]), 'A-sibling');
       });
-      assert.ok(siblingReads >= 1, 'a sibling write forces a rebuild here');
+      assert.equal(siblingReads, 0, 'a sibling writes to the same messages');
     } finally {
       root.close();
       rmSync(dir, { recursive: true, force: true });
@@ -160,8 +162,60 @@ function pointLookupsDuring(run: () => void): number[] {
   return indices;
 }
 
-describe("a sibling's appends reach a warm cache without a whole-slot reload (#251)", () => {
-  it("reads a sibling's appends by point lookup, in order", (t) => {
+describe('MessageStores on one slot share its messages', () => {
+  it('a second one reads and holds nothing of its own', (t) => {
+    const { root, reader } = siblings(t);
+    const held = reader.getAll();
+    const reads = countingSlotReads(() => {
+      const second = new MessageStore(root);
+      assert.equal(second.getAll(), held, 'the same messages, not another copy of them');
+      assert.equal(second.sequenceOf(held[1]!.id), held[1]!.sequence);
+    });
+    assert.equal(reads, 0);
+    const isolated = new MessageStore(root, { namespace: 'other' });
+    assert.deepEqual(isolated.getAll(), [], "another slot's messages are its own");
+  });
+
+  it('an unused one reads nothing, and the first read is one', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cm-slot-lazy-'));
+    const path = join(dir, 'store');
+    const written = JsStore.create({ path });
+    MessageStore.register(written);
+    const ids = ['A', 'B', 'C'].map((s) => new MessageStore(written).append('user', [{ type: 'text', text: s }]).id);
+    written.close();
+    const root = JsStore.openOrCreate({ path });
+    t.after(() => { root.close(); rmSync(dir, { recursive: true, force: true }); });
+    let stores: MessageStore[] = [];
+    assert.equal(countingSlotReads(() => { stores = [new MessageStore(root), new MessageStore(root)]; }), 0);
+    assert.equal(countingSlotReads(() => assert.equal(text(stores[0]!.get(ids[1]!)), 'B')), 1);
+    assert.equal(countingSlotReads(() => assert.deepEqual(texts(stores[1]!), ['A', 'B', 'C'])), 0);
+  });
+
+  it("messages that are held aren't looked up through chronicle, which would keep a copy of the slot for it", (t) => {
+    const { reader, first } = siblings(t);
+    reader.append('user', [{ type: 'text', text: 'C' }]);
+    const lookups = pointLookupsDuring(() => {
+      assert.equal(text(reader.get(first.id)), 'A');
+      assert.deepEqual(reader.getWindow(0, 2).messages.map((m) => text(m)), ['A', 'B']);
+      reader.edit(first.id, [{ type: 'text', text: 'A-edited' }]);
+      assert.equal(text(reader.get(first.id)), 'A-edited');
+    });
+    assert.deepEqual(lookups, []);
+  });
+
+  it('what a write leaves in memory is what the store reads back', (t) => {
+    const { root, reader, first } = siblings(t);
+    const odd = { type: 'text', text: 'lone \uD800 half', extra: undefined } as never;
+    reader.edit(first.id, [odd]);
+    const added = reader.append('user', [odd], { z: 1, a: undefined } as never);
+    const held = [reader.get(first.id)!, reader.get(added.id)!];
+    const view = (root as JsStore & { view(branch: string): JsStore }).view(root.currentBranch().name);
+    const cold = new MessageStore(view); // another handle: a copy of its own, read from the store
+    assert.notEqual(cold.getAll(), reader.getAll());
+    for (const message of held) assert.equal(JSON.stringify(message), JSON.stringify(cold.get(message.id)));
+  });
+
+  it("holds a sibling's appends, in order", (t) => {
     const { reader, sibling } = siblings(t);
     const appended = sibling.append('user', [{ type: 'text', text: 'X' }]);
     sibling.append('user', [{ type: 'text', text: 'Y' }]);
@@ -170,13 +224,7 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
       lookups = pointLookupsDuring(() => assert.deepEqual(texts(reader), ['A', 'B', 'X', 'Y']));
     });
     assert.equal(reads, 0, "the sibling's appends cost no reload");
-    // A lookup of a cached record would cost chronicle's per-item rebuild at every read after a write.
-    assert.deepEqual(lookups, [2, 3], 'only the appended records are looked up, none of the cached ones');
-    let lookupsAfter: number[] = [];
-    const readsAfter = countingSlotReads(() => {
-      lookupsAfter = pointLookupsDuring(() => reader.getAll());
-    });
-    assert.deepEqual([readsAfter, lookupsAfter], [0, []], 'and the extended cache is current: the next read neither reloads nor looks anything up');
+    assert.deepEqual(lookups, [], 'nor a lookup');
     assert.equal(countingSlotReads(() => assert.equal(text(reader.get(appended.id)), 'X')), 0, 'and finds the appended record by id');
   });
 
@@ -197,7 +245,7 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
   });
 
   for (const write of ['edit', 'remove'] as const) {
-    it(`still reloads after a sibling's ${write} and then an append`, (t) => {
+    it(`holds a sibling's ${write} and then its append`, (t) => {
       const { reader, sibling, first } = siblings(t);
       if (write === 'edit') sibling.edit(first.id, [{ type: 'text', text: 'A-sibling' }]);
       else sibling.remove(first.id);
@@ -205,13 +253,11 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
       const reads = countingSlotReads(() => {
         assert.deepEqual(texts(reader), write === 'edit' ? ['A-sibling', 'B', 'X'] : ['B', 'X']);
       });
-      assert.equal(reads, 1, `a sibling's ${write} costs the reload it is owed`);
+      assert.equal(reads, 0, `a sibling's ${write} is made to the same messages`);
     });
   }
 
   it("reloads a slot whose length a write outside MessageStore changed, with a sibling's append", (t) => {
-    // The append moved the write version by one and the direct write took a
-    // record out, so the slot's length is the cache's, not the cache's plus one.
     const { root, reader, sibling } = siblings(t);
     sibling.append('user', [{ type: 'text', text: 'X' }]);
     const raw = root.getStateJson('messages') as unknown[];
@@ -224,7 +270,6 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
 
   it("reloads when an appended record doesn't read by point lookup", (t) => {
     const { reader, sibling } = siblings(t);
-    sibling.append('user', [{ type: 'text', text: 'X' }]);
     const proto = JsStore.prototype as unknown as { getStateItemJson(id: string, index: number): unknown };
     const original = proto.getStateItemJson;
     proto.getStateItemJson = function (this: JsStore, id: string, index: number) {
@@ -232,6 +277,7 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
     };
     let reads: number;
     try {
+      sibling.append('user', [{ type: 'text', text: 'X' }]);
       reads = countingSlotReads(() => {
         assert.deepEqual(texts(reader), ['A', 'B', 'X']);
       });
@@ -241,26 +287,7 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
     assert.equal(reads, 1, 'the slot is reloaded, not the cache left short');
   });
 
-  it("reloads without recursing on a chronicle that has no point lookup", (t) => {
-    const { reader, sibling } = siblings(t);
-    sibling.append('user', [{ type: 'text', text: 'X' }]);
-    const proto = JsStore.prototype as unknown as { getStateItemJson?: unknown };
-    const original = proto.getStateItemJson;
-    delete proto.getStateItemJson;
-    let reads: number;
-    try {
-      reads = countingSlotReads(() => {
-        assert.deepEqual(texts(reader), ['A', 'B', 'X']);
-      });
-    } finally {
-      proto.getStateItemJson = original;
-    }
-    assert.ok(reads >= 1, 'the slot is reloaded');
-  });
-
-  it('reloads where no version moved but the last record isn\'t the cached one, as the revalidation by count and last record does', (t) => {
-    // A write outside MessageStore replaced the last record: the length is the cache's and no version
-    // moved, so nothing was appended, and the cache isn't current either.
+  it('reloads after a write outside MessageStore that leaves the count as it was', (t) => {
     const { root, reader } = siblings(t);
     const raw = root.getStateJson('messages') as Array<Record<string, unknown>>;
     root.setStateJson('messages', [raw[0], { ...raw[1], id: 'replaced', content: [{ type: 'text', text: 'Z' }] }]);
@@ -273,7 +300,7 @@ describe("a sibling's appends reach a warm cache without a whole-slot reload (#2
   it('reloads on another branch, where the cached records may not be the slot\'s', (t) => {
     // On the side branch a record is replaced outside MessageStore, and a
     // sibling appends one: the slot grew by the one append, as it would have
-    // on the cache's own branch, so only the branch tells the cache is wrong.
+    // on the first branch.
     const { root, reader, sibling } = siblings(t);
     root.createBranch('side');
     root.switchBranch('side');

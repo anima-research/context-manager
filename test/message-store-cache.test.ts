@@ -12,10 +12,10 @@
  * ambient traffic arrived faster than it could be ingested and the agent
  * looked permanently wedged (the mythos incident).
  *
- * The fix: mutators write through the cache (append pushes, edit replaces,
- * remove splices; range/bodyGroup removals invalidate), and when only
- * foreign slots moved the sequence the cache revalidates in O(1) via
- * item-count + last-record identity instead of re-materializing.
+ * Every write through a MessageStore is made to the held messages too, and
+ * they are the slot's while chronicle's revision of that slot
+ * (stateHeadOffset) stands where they were read or written, which writes to
+ * other slots don't move.
  *
  * These tests pin CORRECTNESS of every new cache path. (The perf win is
  * measured, not asserted — timing assertions flake in CI.)
@@ -154,7 +154,7 @@ describe('MessageStore — materialized cache write-through & revalidation', () 
     assert.deepEqual(texts(manager), ['b', 'd', 'f'], 'append after removals');
   });
 
-  it('range removal invalidates cleanly', async () => {
+  it('range removal writes through', async () => {
     const manager = await openManager();
 
     const ids: string[] = [];

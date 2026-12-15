@@ -88,8 +88,7 @@ const CHANNEL_FIELD_EXTERNAL = '/metadata/external/channelId';
  * Thrown by the query-by-time/channel methods when the underlying chronicle
  * build predates the field-index capability (registerHistoryIndexes will
  * have silently skipped registration at construction in that case — see its
- * doc for why that's a silent skip rather than a throw). Unlike the
- * point-lookup/slice feature-detects elsewhere in this file, there is no
+ * doc for why that's a silent skip rather than a throw). There is no
  * slow-scan fallback to degrade to here: a best-effort O(n)
  * re-implementation would defeat the entire point of this API (callers
  * reach for it specifically to avoid materializing/scanning the whole
@@ -138,180 +137,66 @@ interface NativeIndexEqOpts {
 }
 
 /**
- * Cross-instance write versions, keyed by the shared JsStore object and
- * state id. Multiple MessageStore instances can share one JsStore (same
- * process only — the store LOCK forbids cross-process sharing), and the
- * cheap `getAllInternal` revalidation (item count + tail identity) cannot
- * see an EDIT of an earlier item made through a sibling instance: count
- * and tail are unchanged, so the first instance would serve stale content
- * (2026-07-25 review finding on the mythos-wedge ingest fix). Every
- * mutator bumps the shared version; the cache stores the version it was
- * built at and revalidates against it — O(1), and the quadratic-ingest fix
- * stays intact. WeakMap so stores never leak.
- */
-const sharedWriteVersions = new WeakMap<object, Map<string, number>>();
-
-/**
- * Its `[cm-cache]` line goes through `log`, the bumping store's diagnostics (#239).
+ * A message slot's messages as this process holds them: one copy for all the
+ * MessageStores on a store handle. A resident's manager, its subconscious's
+ * and an observer's each open their own MessageStore on the same slot, and
+ * each used to hold the whole history parsed.
  *
- * An append moves the version by one and adds one record; every other
- * mutation moves it and adds no record. getAllInternal reads "only appends
- * since" from that: a slot grown by exactly the versions moved. That holds
- * only while the slot is written through MessageStore alone.
- */
-function bumpWriteVersion(store: object, stateId: string, log: Diagnostics): number {
-  let m = sharedWriteVersions.get(store);
-  if (!m) {
-    m = new Map();
-    sharedWriteVersions.set(store, m);
-  }
-  const next = (m.get(stateId) ?? 0) + 1;
-  m.set(stateId, next);
-  if (typeof process !== 'undefined' && process.env?.CM_CACHE_DIAG) {
-    const site = (new Error().stack ?? '').split('\n')[2]?.trim();
-    log.error(`[cm-cache] writeVersion bump ${stateId} → ${next} at ${site}`);
-  }
-  return next;
-}
-
-function currentWriteVersion(store: object, stateId: string): number {
-  return sharedWriteVersions.get(store)?.get(stateId) ?? 0;
-}
-
-/**
- * The window the counter can't see (nissa-seru, #238): a write the counter
- * doesn't count — through another handle on the branch, or a chronicle call
- * outside MessageStore — between two counted writes. Every counted write
- * records the revision it leaves (`sharedLastRevisions`); the next counted
- * write compares the revision it finds with that, and a difference is a gap:
- * `sharedGapCounts` moves, and a cache built before the move can't be
- * extended, only rebuilt. Keyed by the JsStore object, as the counter is.
- */
-const sharedLastRevisions = new WeakMap<object, Map<string, number>>();
-const sharedGapCounts = new WeakMap<object, Map<string, number>>();
-
-function currentGapCount(store: object, stateId: string): number {
-  return sharedGapCounts.get(store)?.get(stateId) ?? 0;
-}
-
-/** Before a counted write: a revision the last counted write didn't leave means an uncounted write happened since. */
-function noteRevisionBeforeCountedWrite(store: JsStore, stateId: string): void {
-  const last = sharedLastRevisions.get(store)?.get(stateId);
-  if (last !== undefined && last !== slotRevision(store, stateId)) {
-    let m = sharedGapCounts.get(store);
-    if (!m) { m = new Map(); sharedGapCounts.set(store, m); }
-    m.set(stateId, (m.get(stateId) ?? 0) + 1);
-  }
-}
-
-/** The revision the last counted write left, or undefined before any. A read
- *  that finds another revision has an uncounted write since, whoever made it. */
-function revisionLeftByLastCountedWrite(store: object, stateId: string): number | undefined {
-  return sharedLastRevisions.get(store)?.get(stateId);
-}
-
-/** At a MessageStore's construction, before its cache is built: the slot's
- *  revision, as the baseline the first counted write on this handle compares
- *  with, where no counted write has left one. Every cache on a handle and
- *  slot belongs to a MessageStore, so none exists before the baseline, and
- *  an uncounted write after it moves the revision away from the baseline for
- *  the first counted write to see (nissa-seru's fourth case on #238: a
- *  handle just opened, with no counted write yet). */
-function recordBaselineRevision(store: JsStore, stateId: string): void {
-  if (revisionLeftByLastCountedWrite(store, stateId) === undefined) recordRevisionAfterCountedWrite(store, stateId);
-}
-
-/** After a counted write: the revision it leaves, for the next one to compare with. */
-function recordRevisionAfterCountedWrite(store: JsStore, stateId: string): void {
-  let m = sharedLastRevisions.get(store);
-  if (!m) { m = new Map(); sharedLastRevisions.set(store, m); }
-  m.set(stateId, slotRevision(store, stateId));
-}
-
-/** Bumped by every mutation except append (main's token for a cache of
- *  per-message facts that survives appends). On this branch getAll's mapped
- *  view is memoised per internal record (storedViews), which an edit or
- *  removal misses by construction, so nothing reads this yet; the bumps are
- *  kept where main makes them so a reader can be added without hunting. */
-const sharedEditVersions = new WeakMap<object, Map<string, number>>();
-function bumpEditVersion(store: object, stateId: string): void {
-  let m = sharedEditVersions.get(store);
-  if (!m) {
-    m = new Map();
-    sharedEditVersions.set(store, m);
-  }
-  m.set(stateId, (m.get(stateId) ?? 0) + 1);
-}
-
-/**
- * The slot's revision: current exactly while this number is unchanged.
+ * It is the slot's value exactly while chronicle's `stateHeadOffset` is
+ * `revision`: every write to the slot moves that offset, through whatever
+ * handle, and nothing else does, and two branches at one offset hold one
+ * value. A MessageStore's own write is made here too (writeSlot), so the
+ * slot is read again only after a write that didn't come through one, or on
+ * a branch that stands elsewhere.
  *
- * With a chronicle that exposes `stateHeadOffset` (branch-bound handles,
- * 2026-10), this is the log offset of the slot's newest chain record on the
- * handle's branch — changed by every write to the slot on that branch
- * (append, edit, redact, set, the store's own snapshots) and by nothing
- * else. It is the same number for every handle on the same branch, which
- * is what the process-local write version above cannot be: that map is
- * keyed by handle object, so a write through a second handle to the same
- * branch (a hospital tool holding `root.view('main')` while the resident
- * runs on the root) left the first handle's cache serving the old value
- * when the edit preserved the item count — the count-and-tail
- * revalidation could not see it. Field indexes already key freshness on
- * this offset for the same reason.
- *
- * On an older chronicle the write version is the best available token.
+ * The arrays and the messages in them are immutable to callers, who copy
+ * before they change one: an edit puts a new object in `internals`, and only
+ * writeSlot changes `internals` itself.
  */
-function slotRevision(store: JsStore, stateId: string): number {
-  const s = store as { stateHeadOffset?: (id: string) => number | null };
-  if (typeof s.stateHeadOffset === 'function') return s.stateHeadOffset(stateId) ?? -1;
-  return currentWriteVersion(store, stateId);
+class SlotCache {
+  /** The offset `internals` was read or written at (null: a slot with no value yet), undefined before any read. */
+  revision: number | null | undefined;
+  /** The messages in chronicle's round-trip form (see append). */
+  internals: StoredMessageInternal[] = [];
+  /** Each message's place in `internals`, built when one is first looked up. */
+  ids: Map<MessageId, number> | null = null;
+  /** getAll's view of `internals`. A write drops it, so its identity tells callers whether anything changed. */
+  stored: StoredMessage[] | null = null;
 }
 
-function hasSlotRevision(store: JsStore): boolean {
-  return typeof (store as { stateHeadOffset?: unknown }).stateHeadOffset === 'function';
+/** By store handle and state id. Held weakly: a slot's copy goes with the last MessageStore on it. */
+const slotCaches = new WeakMap<JsStore, Map<string, WeakRef<SlotCache>>>();
+
+function slotCacheOf(store: JsStore, stateId: string): SlotCache {
+  let slots = slotCaches.get(store);
+  if (!slots) slotCaches.set(store, (slots = new Map()));
+  let slot = slots.get(stateId)?.deref();
+  if (!slot) slots.set(stateId, new WeakRef((slot = new SlotCache())));
+  return slot;
 }
 
-/** CM_CACHE_DIAG=1: log every materialization-cache miss with its REASON and
- *  cost, every invalidating mutation, and every write-through fallback. The
- *  full rebuild is ~20s of CPU on a large store on production hardware —
- *  a silent cache miss IS the latency incident (mythos, 2026-07-26). */
+/** CM_CACHE_DIAG=1: log every whole read of a slot and its cost. A full
+ *  rebuild is ~20s of CPU on a large store on production hardware — a
+ *  silent one IS the latency incident (mythos, 2026-07-26). */
 const CACHE_DIAG = typeof process !== 'undefined' && !!process.env?.CM_CACHE_DIAG;
-/** Through `log`, the store's diagnostics, so an isolated slot's lines name its namespace (#239). */
-function cacheDiag(msg: string, log: Diagnostics): void {
-  if (CACHE_DIAG) log.error(`[cm-cache] ${msg}`);
-}
 
 /**
  * Memo of the caller-facing view of each materialized message, keyed by the
  * identity of its internal (chronicle round-trip) object.
  *
  * `getAll()` maps every internal to a StoredMessage — a wrapper object, a
- * Date, and blob-resolved content. That mapping used to be redone for the
- * whole history after every append, and it is redone per MessageStore
- * instance. Keying on the internal object makes it once per message per
- * materialization: an append converts only the new message, and two stores
- * holding the SAME internal objects — a store and the derived stores seeded
- * from it (see deriveOnto) — share one wrapper and one resolved copy of
- * every inherited message instead of each holding their own.
+ * Date, and blob-resolved content. Keying on the internal object makes that
+ * once per message per materialization: an append converts only the new
+ * message, and a store and the derived stores that start from its messages
+ * (see deriveOnto) share one wrapper and one resolved copy of every
+ * inherited message instead of each holding their own.
  *
  * Safe because the wrapper depends only on the internal's own fields, an
  * edit replaces the internal object rather than mutating it, and both the
  * internals and the mapped messages are immutable to callers (see
- * allCache). WeakMap: entries die with the materialization that owns them.
+ * SlotCache). WeakMap: entries die with the materialization that owns them.
  */
 const storedViews = new WeakMap<object, StoredMessage>();
-
-/**
- * Internal: what a derived MessageStore starts from instead of
- * re-materializing its slot. See MessageStore.deriveOnto.
- */
-interface MessageStoreSeed {
-  namespace: string | undefined;
-  stateId: string;
-  internals: unknown[];
-  blobManager: BlobManager;
-  tokenCalibration: number;
-}
 
 /**
  * Event emitted when the message store changes.
@@ -377,7 +262,8 @@ export class MessageStore {
   /** Messages whose malformed content a read has already logged (wellFormedContent). */
   private malformedLogged = new Set<string>();
   private listeners: Set<MessageStoreListener> = new Set();
-  private idToIndex: Map<MessageId, number> = new Map();
+  /** The slot's messages, shared with every MessageStore on it. */
+  private slot: SlotCache;
   private tokenEstimator: (text: string) => number;
   private stateId: string;
   /** The slot's namespace as configured (undefined = the shared slot). */
@@ -396,46 +282,23 @@ export class MessageStore {
     options: TokenEstimatorOptions & {
       /** Namespace for multi-agent support. Creates state ID: `{namespace}/messages` */
       namespace?: string;
-      /** @internal Seed for a derived store; use {@link deriveOnto}. */
-      seed?: MessageStoreSeed;
+      /** @internal The store this one derives from; use {@link deriveOnto}. */
+      parent?: MessageStore;
     } = {}
   ) {
     this.tokenEstimator = options.estimator ?? defaultTokenEstimator;
-    const seed = options.seed;
-    // A derived store's diagnostics name the namespace it shares with its parent.
-    const namespace = seed ? seed.namespace : options.namespace;
+    const namespace = options.namespace;
     this.log = namespace ? namespaceDiagnostics(() => namespace) : console;
-    if (seed) {
-      this.namespace = seed.namespace;
-      this.stateId = seed.stateId;
-      // Blobs are content-addressed and global to the store, so the parent's
-      // resolve cache is valid here and must not be rebuilt per child.
-      this.blobManager = seed.blobManager;
-      this.tokenCalibration = seed.tokenCalibration;
-      recordBaselineRevision(store, this.stateId);
-      this.allCache = {
-        branchId: store.currentBranch().id,
-        sequence: store.currentSequence(),
-        internals: seed.internals as StoredMessageInternal[],
-        writeVersion: slotRevision(store, this.stateId),
-        writeCount: currentWriteVersion(store, this.stateId),
-        gapCount: currentGapCount(store, this.stateId),
-        exact: true,
-      };
-      // The id index is rebuilt from the seeded array on first lookup
-      // (indexBranchId starts unset), and the native history indexes are
-      // registered on first query (queryIndexOrHeal). Neither is paid for a
-      // child that never asks.
-      return;
-    }
-    this.namespace = options.namespace;
-    this.stateId = options.namespace
-      ? `${options.namespace}/messages`
-      : DEFAULT_MESSAGE_STATE_ID;
-    this.blobManager = new BlobManager(store);
-    recordBaselineRevision(store, this.stateId);
-    this.rebuildIndex();
-    this.registerHistoryIndexes();
+    this.namespace = namespace;
+    this.stateId = namespace ? `${namespace}/messages` : DEFAULT_MESSAGE_STATE_ID;
+    this.slot = slotCacheOf(store, this.stateId);
+    // Blobs are content-addressed and global to the store, so a parent's
+    // resolve cache is valid here and must not be rebuilt per child. A
+    // child's history indexes are registered on first query
+    // (queryIndexOrHeal), so one that never asks doesn't pay for them.
+    this.blobManager = options.parent?.blobManager ?? new BlobManager(store);
+    if (options.parent) this.tokenCalibration = options.parent.tokenCalibration;
+    else this.registerHistoryIndexes();
   }
 
   /**
@@ -448,36 +311,19 @@ export class MessageStore {
    * shared, and so are their caller-facing views and resolved blobs. Reads
    * are shared; writes go to `view`'s branch and are never seen here.
    *
-   * Call synchronously after creating the branch — the seed is this store's
-   * state right now, which is the branch's state only until either side
-   * writes. If the seed does not match the branch (it was not forked at
-   * this store's head), the derived store falls back to a cold load.
+   * Call synchronously after creating the branch — what it starts from is
+   * this store's state right now, which is the branch's state only until
+   * either side writes. Where the branch doesn't stand at this store's head,
+   * the derived store reads the slot itself.
    */
   deriveOnto(view: JsStore): MessageStore {
+    const child = new MessageStore(view, { estimator: this.tokenEstimator, namespace: this.namespace, parent: this });
     const internals = this.getAllInternal();
-    const length = view.getStateLen(this.stateId) ?? 0;
-    let coherent = length === internals.length;
-    if (coherent && length > 0) {
-      const last = (view as { getStateItemJson?: (id: string, index: number) => unknown })
-        .getStateItemJson?.(this.stateId, length - 1) as StoredMessageInternal | null | undefined;
-      const mine = internals[length - 1]!;
-      coherent = !!last && last.id === mine.id && last.sequence === mine.sequence;
+    if (view.stateHeadOffset(this.stateId) === this.slot.revision) {
+      child.slot.revision = this.slot.revision;
+      child.slot.internals = internals.slice();
     }
-    if (!coherent) {
-      const cold = new MessageStore(view, { estimator: this.tokenEstimator, namespace: this.namespace });
-      cold.tokenCalibration = this.tokenCalibration;
-      return cold;
-    }
-    return new MessageStore(view, {
-      estimator: this.tokenEstimator,
-      seed: {
-        namespace: this.namespace,
-        stateId: this.stateId,
-        internals: internals.slice(),
-        blobManager: this.blobManager,
-        tokenCalibration: this.tokenCalibration,
-      },
-    });
+    return child;
   }
 
   /**
@@ -492,8 +338,7 @@ export class MessageStore {
    * Best-effort: `registerStateFieldIndex` is a NEW chronicle capability
    * (2026-09) that may not exist on an older `@animalabs/chronicle` install
    * — e.g. a resident whose native module hasn't been rebuilt/updated yet.
-   * Feature-detected exactly like getStateItemJson/getStateSlice elsewhere
-   * in this file: skip silently rather than throw, since registration is
+   * Feature-detected: skip silently rather than throw, since registration is
    * purely a setup step. The query methods above throw a clear, specific
    * error if called against a store that never got indexes registered
    * (HISTORY_INDEX_UNSUPPORTED_MSG) — callers need to know they can't rely
@@ -564,97 +409,46 @@ export class MessageStore {
     }
   }
 
-
-  private indexWriteVersion = -1;
-  private indexBranchId = '';
-
-  /**
-   * Id→index lookup that survives both sibling-instance writes and Chronicle
-   * branch switches. Same-instance mutators maintain the index themselves and
-   * stamp indexWriteVersion at their bump; a version the stamp hasn't seen
-   * means a SIBLING MessageStore on this JsStore wrote. Branches can expose
-   * different append-log shapes without changing that process-local version,
-   * so native branch ID is an independent freshness key. Names can be reused
-   * after deletion, including through direct Chronicle calls with no observed
-   * intermediate switch (issue #92). Rebuild once, then
-   * resolve. O(1) on every same-instance, same-branch path (2026-07-25 review
-   * class: a stale index previously threw "Message not found" or, after
-   * shifts, would have mutated or branched from the wrong item).
-   */
+  /** Where the message sits in the slot as it stands now, whoever wrote it last and whichever branch the handle is on. */
   private lookupIndex(messageId: MessageId): number | undefined {
-    if (
-      this.indexBranchId !== this.store.currentBranch().id ||
-      this.indexWriteVersion !== slotRevision(this.store, this.stateId)
-    ) {
-      this.rebuildIndex();
-    }
-    return this.idToIndex.get(messageId);
+    const internals = this.getAllInternal();
+    this.slot.ids ??= new Map(internals.map((message, i) => [message.id, i]));
+    return this.slot.ids.get(messageId);
   }
 
-  /** Whether the materialized cache reflects every write made so far on this branch. */
-  private cacheIsCurrent(): boolean {
-    return (
-      this.allCache !== null &&
-      this.allCache.branchId === this.store.currentBranch().id &&
-      this.allCache.writeVersion === slotRevision(this.store, this.stateId)
+  /** Whether the held messages are the slot's as it stands now. */
+  private slotIsHeld(): boolean {
+    return this.slot.revision === this.store.stateHeadOffset(this.stateId);
+  }
+
+  /**
+   * Make a write to the slot, then `apply` it to the held messages, so that
+   * the next read doesn't parse the whole slot again. Messages that weren't
+   * the slot's before the write, or that `apply` can't bring up to date (it
+   * returns false), are left behind at their old revision, for the next read
+   * to replace.
+   */
+  private writeSlot<T>(write: () => T, apply: (slot: SlotCache, written: T) => boolean): T {
+    const held = this.slotIsHeld();
+    const written = write();
+    if (held && apply(this.slot, written)) {
+      this.slot.stored = null;
+      this.slot.revision = this.store.stateHeadOffset(this.stateId);
+    }
+    return written;
+  }
+
+  /** Take the messages of the slot's places `from` to before `to` out of it. */
+  private removePlaces(from: number, to: number): void {
+    this.writeSlot(
+      () => this.store.redactStateItems(this.stateId, from, to),
+      (slot) => {
+        slot.internals.splice(from, to - from);
+        slot.ids = null;
+        return true;
+      },
     );
   }
-
-  private rebuildIndex(): void {
-    this.indexBranchId = this.store.currentBranch().id;
-    this.indexWriteVersion = slotRevision(this.store, this.stateId);
-    this.idToIndex.clear();
-    const messages = this.getAllInternal();
-    for (let i = 0; i < messages.length; i++) {
-      this.idToIndex.set(messages[i].id, i);
-    }
-  }
-
-  /**
-   * Memo of the fully-materialized internal state (2026-07-18, sonn5 OOM /
-   * CPU-churn class, companion to the BlobManager resolve cache).
-   *
-   * A miss in `getAllInternal()` is a full chronicle `getStateJson` — serde
-   * serialize + JS parse of the ENTIRE message state — unless only appends
-   * happened since the cache was built, which it reads by point lookup
-   * (#251). Compile calls it ~6× per pass (postStripEstimates,
-   * getRecentWindowStart, getHeadWindowEnd, getCompressibleMessages,
-   * selectAdaptive, rebuildChunks), and compression catch-up repeats those passes
-   * continuously: on a 19.5k-message store, perf showed the agent pinning
-   * a full core in serde_json between LLM calls.
-   *
-   * Freshness tokens: (native branch ID, head sequence) — with a cheap same-slot
-   * revalidation for foreign-state writes — PLUS the process-wide
-   * per-(store, stateId) write version (sharedWriteVersions above), which
-   * makes edits/removals through SIBLING MessageStore instances visible:
-   * count+tail revalidation alone cannot see an in-place edit of an
-   * earlier item. (An instance-local counter was tried first and broke
-   * multi-instance sharing — integration.test.ts Multi-Agent Namespacing;
-   * the shared-map version is cross-instance by construction.)
-   *
-   * The cached array and its objects MUST be treated as immutable by all
-   * callers. Strategy code copies before mutating (verified 2026-07-18:
-   * window entries own their `content` pointers; collapseConsecutive
-   * spreads; image cap/strip replace blocks rather than mutating).
-   */
-  private allCache: {
-    branchId: string;
-    sequence: number;
-    internals: StoredMessageInternal[];
-    /** Freshness: slotRevision at the last point the cache was known current. */
-    writeVersion: number;
-    /** Main's in-process write counter at that point (currentWriteVersion):
-     *  how many writes through a MessageStore on this store moved since,
-     *  which is how many appends an appends-only extension expects. */
-    writeCount: number;
-    /** sharedGapCounts at that point: an uncounted write seen since makes the cache rebuild-only. */
-    gapCount: number;
-    /** Whether `internals` is exactly the slot's value at `writeVersion`.
-     *  False after an edit or removal wrote through a cache that wasn't
-     *  current (the stamp stays where it was, the array moved): such a
-     *  cache is never re-homed onto another branch. */
-    exact: boolean;
-  } | null = null;
 
   /**
    * Optional extra fields for `append`, used by callers that need to set
@@ -709,29 +503,23 @@ export class MessageStore {
     // write-down entered, and never before its body's last shard's own
     // sequence, so the new branch's record holds the whole body (see
     // ContextManager.branchAt).
-    //
-    // Whether this instance's caches reflected every write to the slot
-    // BEFORE this append, including writes made through other handles to
-    // the same branch. A local write may re-certify only state that was
-    // current going in: a stale id index or materialized cache stays
-    // stale and is rebuilt on the next lookup (Astra's reproducer,
-    // 2026-10-07 — another handle removed an earlier message, this one
-    // appended, and the stamped-but-stale index returned the wrong
-    // message under the right id).
-    const indexWasCurrent =
-      this.indexBranchId === this.store.currentBranch().id &&
-      this.indexWriteVersion === slotRevision(this.store, this.stateId);
-    const cacheWasCurrent = this.cacheIsCurrent();
-    noteRevisionBeforeCountedWrite(this.store, this.stateId);
-    const version = bumpWriteVersion(this.store, this.stateId, this.log);
-    const record = this.store.appendToStateJsonWithIdentity(
-      this.stateId,
-      partialInternal,
-      'id',
-      'sequence',
+    const record = this.writeSlot(
+      () => this.store.appendToStateJsonWithIdentity(this.stateId, partialInternal, 'id', 'sequence'),
+      // What is held MUST be the chronicle round-trip (serde) form, not a
+      // hand-built object: the round trip drops undefined fields and gives a
+      // lone surrogate back as U+FFFD, and downstream request hashing
+      // stringifies message content — a shape that differs between a warm
+      // cache and a fresh rebuild breaks hash-keyed dedup (compression
+      // in-flight registry, quarantine keys). So the record is read back.
+      (slot, { id }) => {
+        const index = slot.internals.length;
+        const written = this.store.getStateItemJson(this.stateId, index) as StoredMessageInternal | null;
+        if (written?.id !== id) return false;
+        slot.internals.push(written);
+        slot.ids?.set(id, index);
+        return true;
+      },
     );
-    recordRevisionAfterCountedWrite(this.store, this.stateId);
-    const index = this.length() - 1;
 
     const message: StoredMessage = {
       id: record.id,
@@ -744,81 +532,6 @@ export class MessageStore {
       ...(extra ?? {}),
     };
 
-    // Write-through: keep the materialized cache hot across appends.
-    // Ingest-time rebuilds (rebuildChunks in the autobiographical strategy)
-    // call getAll() on every new message; without write-through each append
-    // invalidates the cache and forces a full state-slot re-materialization
-    // — quadratic ingest (2026-07-25 mythos "wedge": ~10s/message at 13.5k
-    // messages, event loop starved for hours by ambient traffic + backfill).
-    //
-    // The cached entry MUST be the chronicle round-trip (serde) form, not a
-    // hand-built object: the round trip drops undefined fields, gives a lone
-    // surrogate back as U+FFFD and, on chronicle before 0.5.1, sorts keys,
-    // and downstream request hashing stringifies message content — a shape
-    // that differs between a warm cache and a fresh rebuild breaks hash-keyed
-    // dedup (compression in-flight registry, quarantine keys). Fetch the
-    // just-written record back through the point lookup; on chronicle
-    // versions without it, fall back to plain invalidation (old behavior).
-    const canPointLookup =
-      typeof (this.store as { getStateItemJson?: unknown }).getStateItemJson === 'function';
-    const canonical = canPointLookup ? this.getInternal(index) : null;
-    if (
-      canonical &&
-      cacheWasCurrent &&
-      this.allCache &&
-      this.allCache.branchId === this.store.currentBranch().id &&
-      this.allCache.internals.length === index
-    ) {
-      this.allCache.internals.push(canonical);
-      this.allCache.sequence = this.store.currentSequence();
-      // Stamp the post-append write version: this instance made the write,
-      // and the cache now reflects it. Without this, the next getAllInternal
-      // sees a version mismatch and full-rebuilds on EVERY append — the
-      // quadratic ingest this write-through exists to prevent.
-      this.allCache.writeVersion = slotRevision(this.store, this.stateId);
-      this.allCache.writeCount = currentWriteVersion(this.store, this.stateId);
-    } else if (!cacheWasCurrent && this.allCache && this.allCache.branchId === this.store.currentBranch().id) {
-      // The cache wasn't current before this append: a sibling wrote since
-      // it was built. Where the counted writes since then explain the slot's
-      // growth — siblings' appends, and now this one — the cache is extended
-      // by point lookup here, so a sibling's append costs no reload; where
-      // they don't (an edit or removal, or a write through another handle,
-      // which moves slotRevision but no counter), it is dropped, and the next
-      // read rebuilds it. Main deferred this to the next read, which on this
-      // branch could extend past an uncounted edit (derive.test's surgeon).
-      const added = currentWriteVersion(this.store, this.stateId) - 1 - this.allCache.writeCount; // minus this write's own bump
-      // Only counted sibling writes can explain the revision's move; none
-      // counted, or a gap a counted write saw since the cache was built
-      // (noteRevisionBeforeCountedWrite), means an uncounted writer.
-      const gapFree = this.allCache.gapCount === currentGapCount(this.store, this.stateId);
-      const appended = added > 0 && gapFree ? this.appendedSince(this.allCache.internals, added + 1) : null;
-      if (appended) {
-        for (const record of appended) this.allCache.internals.push(record);
-        this.allCache.sequence = this.store.currentSequence();
-        this.allCache.writeVersion = slotRevision(this.store, this.stateId);
-        this.allCache.writeCount = currentWriteVersion(this.store, this.stateId);
-        this.allCache.gapCount = currentGapCount(this.store, this.stateId);
-        cacheDiag(`append write-through extended (cache wasn't current before the append) stateId=${this.stateId} — ${appended.length} appended record(s), this one included, read by point lookup`, this.log);
-      } else {
-        cacheDiag(`append write-through dropped (cache wasn't current before the append) stateId=${this.stateId} — the writes since don't explain the slot; the next read rebuilds`, this.log);
-        this.allCache = null;
-      }
-    } else {
-      if (this.allCache) {
-        cacheDiag(
-          `append write-through FAILED (${!canPointLookup ? 'no point lookup' : !canonical ? 'canonical null' : `length mismatch cache=${this.allCache.internals.length} index=${index}`}) stateId=${this.stateId} — cache dropped`,
-          this.log,
-        );
-      }
-      this.allCache = null;
-    }
-
-    if (indexWasCurrent) {
-      // This instance made the write and the index reflects it.
-      this.idToIndex.set(message.id, index);
-      this.indexWriteVersion = slotRevision(this.store, this.stateId);
-    }
-    // Else: leave the index stale; lookupIndex rebuilds it from the slot.
     this.emit({ type: 'add', message });
     return message;
   }
@@ -975,39 +688,15 @@ export class MessageStore {
       content: storedContent,
     };
 
-    const cacheWasCurrent = this.cacheIsCurrent();
-    noteRevisionBeforeCountedWrite(this.store, this.stateId);
-    bumpWriteVersion(this.store, this.stateId, this.log);
-    bumpEditVersion(this.store, this.stateId);
-    this.store.editStateItem(this.stateId, index, storedJson(updated));
-    recordRevisionAfterCountedWrite(this.store, this.stateId);
-    this.indexWriteVersion = slotRevision(this.store, this.stateId);
-
-    // Write-through the materialized cache (see append — the cached entry
-    // must be the chronicle round-trip form, so re-fetch it canonically).
-    const canonicalEdit =
-      typeof (this.store as { getStateItemJson?: unknown }).getStateItemJson === 'function'
-        ? this.getInternal(index)
-        : null;
-    if (
-      canonicalEdit &&
-      this.allCache &&
-      this.allCache.branchId === this.store.currentBranch().id &&
-      this.allCache.internals[index]
-    ) {
-      this.allCache.internals[index] = canonicalEdit;
-      this.allCache.sequence = this.store.currentSequence();
-      // This instance made the write and the cache now reflects it: stamp
-      // the new write version, as append does. Otherwise the next read sees
-      // a version mismatch and re-materializes the whole slot for a
-      // one-message edit — and a store sharing its messages with others
-      // (see deriveOnto) would stop sharing them. Only when the cache was
-      // current before the write: a sibling instance's earlier edit must
-      // still force the rebuild it is owed.
-      if (cacheWasCurrent) { this.allCache.writeVersion = slotRevision(this.store, this.stateId); this.allCache.writeCount = currentWriteVersion(this.store, this.stateId); } else this.allCache.exact = false;
-    } else {
-      this.allCache = null;
-    }
+    const payload = storedJson(updated);
+    this.writeSlot(
+      () => this.store.editStateItem(this.stateId, index, payload),
+      (slot) => {
+        // The round-trip form, as in append.
+        slot.internals[index] = JSON.parse(payload.toString('utf8')) as StoredMessageInternal;
+        return true;
+      },
+    );
 
     this.emit({ type: 'edit', messageId, oldContent, newContent });
   }
@@ -1034,27 +723,7 @@ export class MessageStore {
       );
     }
 
-    const cacheWasCurrent = this.cacheIsCurrent();
-    noteRevisionBeforeCountedWrite(this.store, this.stateId);
-    bumpWriteVersion(this.store, this.stateId, this.log);
-    bumpEditVersion(this.store, this.stateId);
-    this.store.redactStateItems(this.stateId, index, index + 1);
-    recordRevisionAfterCountedWrite(this.store, this.stateId);
-    // Write-through the materialized cache (see append); fall back to
-    // invalidation if the cache wasn't current.
-    if (
-      this.allCache &&
-      this.allCache.branchId === this.store.currentBranch().id &&
-      this.allCache.internals.length === this.length() + 1
-    ) {
-      this.allCache.internals.splice(index, 1);
-      this.allCache.sequence = this.store.currentSequence();
-      // See edit(): stamp our own write so it does not cost a full rebuild.
-      if (cacheWasCurrent) { this.allCache.writeVersion = slotRevision(this.store, this.stateId); this.allCache.writeCount = currentWriteVersion(this.store, this.stateId); } else this.allCache.exact = false;
-    } else {
-      this.allCache = null;
-    }
-    this.rebuildIndex();
+    this.removePlaces(index, index + 1);
 
     this.emit({ type: 'remove', messageId });
   }
@@ -1074,13 +743,7 @@ export class MessageStore {
     if (!target?.bodyGroupId) {
       // Not sharded — defer to normal remove path (re-look up via getInternal
       // since the normal `remove` checks bodyGroupId).
-      noteRevisionBeforeCountedWrite(this.store, this.stateId);
-      bumpWriteVersion(this.store, this.stateId, this.log);
-      bumpEditVersion(this.store, this.stateId);
-      this.store.redactStateItems(this.stateId, index, index + 1);
-      recordRevisionAfterCountedWrite(this.store, this.stateId);
-      this.allCache = null; // rare path: plain invalidation
-      this.rebuildIndex();
+      this.removePlaces(index, index + 1);
       this.emit({ type: 'remove', messageId });
       return;
     }
@@ -1091,13 +754,7 @@ export class MessageStore {
     const { from, to } = bodyBoundsIn(all, index);
     const firstId = all[from].id;
     const lastId = all[to].id;
-    noteRevisionBeforeCountedWrite(this.store, this.stateId);
-    bumpWriteVersion(this.store, this.stateId, this.log);
-    bumpEditVersion(this.store, this.stateId);
-    this.store.redactStateItems(this.stateId, from, to + 1);
-    recordRevisionAfterCountedWrite(this.store, this.stateId);
-    this.allCache = null; // rare path: plain invalidation
-    this.rebuildIndex();
+    this.removePlaces(from, to + 1);
     this.emit({ type: 'removeRange', fromId: firstId, toId: lastId });
   }
 
@@ -1136,13 +793,7 @@ export class MessageStore {
       );
     }
 
-    noteRevisionBeforeCountedWrite(this.store, this.stateId);
-    bumpWriteVersion(this.store, this.stateId, this.log);
-    bumpEditVersion(this.store, this.stateId);
-    this.store.redactStateItems(this.stateId, fromIndex, toIndex + 1);
-    recordRevisionAfterCountedWrite(this.store, this.stateId);
-    this.allCache = null; // rare path: plain invalidation
-    this.rebuildIndex();
+    this.removePlaces(fromIndex, toIndex + 1);
 
     this.emit({ type: 'removeRange', fromId, toId });
   }
@@ -1164,17 +815,10 @@ export class MessageStore {
     return this.internalToStored(internal, messageId, index);
   }
 
-  /**
-   * A message's sequence, as `get(id)?.sequence` answers it. While the
-   * materialized cache is current (a compile has just listed the slot), it
-   * answers from there instead of reading the item through chronicle, which
-   * get() does even to report one field (#273).
-   */
+  /** A message's sequence, as `get(id)?.sequence` answers it, without building the message (#273). */
   sequenceOf(messageId: MessageId): number | undefined {
     const index = this.lookupIndex(messageId);
-    if (index === undefined) return undefined;
-    const internal = this.cacheIsCurrent() ? this.allCache!.internals[index] : this.getInternal(index);
-    return internal?.sequence;
+    return index === undefined ? undefined : this.getInternal(index)?.sequence;
   }
 
   /**
@@ -1203,60 +847,23 @@ export class MessageStore {
    */
   getAll(): StoredMessage[] {
     const internals = this.getAllInternal();
-    // Reuse the mapped StoredMessage[] view when the store is unchanged. A
-    // compile calls getAll() ~10-14x with no writes in between; rebuilding the
-    // view (internalToStored + resolveBlobs + new Date() per message) each time
-    // dominated large moves:0 compiles (Sol, 2026-07-31). Key on the same
-    // freshness tokens as allCache: appends bump sequence, edits/redacts bump
-    // the shared writeVersion, branch switches change branch ID — any of which
-    // misses and rebuilds. The mapped array is immutable to callers, same as
-    // getAllInternal's contract.
-    const branchId = this.store.currentBranch().id;
-    const writeVersion = slotRevision(this.store, this.stateId);
-    const c = this.allStoredCache;
-    // getAllInternal already revalidates across foreign state writes (the
-    // store-global sequence moves on every receipt or resolution write) and
-    // hands back the same array; keying on that array, not the sequence,
-    // keeps this view alive across them too. Same-instance mutators bump
-    // writeVersion (edits in place, appends by push), so both still miss.
-    if (
-      c &&
-      c.branchId === branchId &&
-      c.internals === internals &&
-      c.writeVersion === writeVersion &&
-      c.stored.length === internals.length
-    ) {
-      return c.stored;
-    }
-    // Per-message memo (see storedViews): after an append only the new
-    // message is converted, and stores sharing internals share the views.
-    const stored = internals.map((internal, i) => {
+    // The same array while the slot is unchanged: a compile calls this
+    // ~10-14x with no writes in between, and rebuilding the view each time
+    // dominated large moves:0 compiles (Sol, 2026-07-31). Per message the
+    // view is memoised (storedViews), so after an append only the new
+    // message is converted.
+    return (this.slot.stored ??= internals.map((internal, i) => {
       let view = storedViews.get(internal);
       if (!view) {
         view = this.internalToStored(internal, internal.id, i);
         storedViews.set(internal, view);
       }
       return view;
-    });
-    this.allStoredCache = { branchId, internals, writeVersion, stored };
-    return stored;
+    }));
   }
-
-  /** Cached mapped view for getAll(), invalidated by the same freshness tokens
-   *  as allCache (see getAll). */
-  private allStoredCache: {
-    branchId: string;
-    internals: StoredMessageInternal[];
-    writeVersion: number;
-    stored: StoredMessage[];
-  } | null = null;
 
   /**
    * Get a window of messages by slot index — O(window), not O(all).
-   *
-   * Backed by chronicle's `getStateSlice` (0.2.2+) with a
-   * full-materialization fallback for older chronicle copies, mirroring
-   * the feature-detect in getInternal().
    */
   getWindow(offset: number, limit: number, opts: MessageWindowOptions = {}): MessageWindow {
     const totalCount = this.length();
@@ -1430,8 +1037,8 @@ export class MessageStore {
   }
 
   /** Cached wrapper for the raw per-block estimate. Keyed on the block object:
-   *  blocks are immutable once stored (callers copy before mutating — see the
-   *  allCache immutability note), so the same block reused across a compile's
+   *  blocks are immutable once stored (callers copy before mutating — see
+   *  SlotCache), so the same block reused across a compile's
    *  3-4 estimation passes is computed once; edits/redacts produce new block
    *  objects, so the WeakMap auto-invalidates. Calibration is applied on top in
    *  estimateBlockTokens, so cached raw values survive calibration changes.
@@ -1969,7 +1576,7 @@ export class MessageStore {
    * write-through'd on edit/remove within a branch — each entry is a
    * handful of tiny scalars, not message content, so this stays cheap even
    * at hundreds of thousands of messages, nothing like the content-bearing
-   * allCache this file guards so carefully elsewhere. Acceptable for a
+   * SlotCache this file guards so carefully elsewhere. Acceptable for a
    * stats/reporting API; revisit if a caller ever needs exactness across
    * live edits.
    */
@@ -2170,181 +1777,39 @@ export class MessageStore {
     return current;
   }
 
+  /** The slot's messages as it stands now, read whole only where they aren't held (SlotCache). */
   private getAllInternal(): StoredMessageInternal[] {
-    const branchId = this.store.currentBranch().id;
-    const sequence = this.store.currentSequence();
-    const writeVersion = slotRevision(this.store, this.stateId);
-    let missReason = 'no-cache';
-    if (this.allCache) {
-      missReason =
-        this.allCache.branchId !== branchId
-          ? `branch ${this.allCache.branchId}→${branchId}`
-          : this.allCache.writeVersion !== writeVersion
-            ? `writeVersion ${this.allCache.writeVersion}→${writeVersion}`
-            : 'revalidate-fail';
+    const { slot, store, stateId } = this;
+    const revision = store.stateHeadOffset(stateId);
+    if (slot.revision !== revision) {
+      const started = Date.now();
+      const state = store.getStateJson(stateId);
+      const was = slot.revision;
+      slot.internals = Array.isArray(state) ? (state as StoredMessageInternal[]) : [];
+      slot.ids = null;
+      slot.stored = null;
+      slot.revision = revision;
+      if (CACHE_DIAG) this.log.error(`[cm-cache] getAllInternal MISS (revision ${was}→${revision}) stateId=${stateId} rebuilt ${slot.internals.length} in ${Date.now() - started}ms`);
     }
-    // A branch switch to a branch whose slot sits at the same chain head as
-    // the cache (a branch just cut at the head, as a suppress or a fork cuts
-    // one, or a return to a branch that hasn't moved) holds the same
-    // messages: chronicle's slot revision is the log offset of the slot's
-    // newest record, and a slot's value is a function of that record's
-    // chain, which chronicle's own caches share between branches the same
-    // way. Re-home the cache to the branch and stamp it exactly as a rebuild
-    // here would, instead of re-materializing the whole slot (1.3-1.9 s per
-    // switch on a 275k-message resident).
-    if (this.allCache && this.allCache.branchId !== branchId && this.allCache.writeVersion === writeVersion
-      && this.allCache.exact && hasSlotRevision(this.store)) {
-      this.allCache.branchId = branchId;
-      this.allCache.sequence = sequence;
-      this.allCache.writeCount = currentWriteVersion(this.store, this.stateId);
-      this.allCache.gapCount = currentGapCount(this.store, this.stateId);
-      cacheDiag(`getAllInternal re-homed (branch→${branchId}, same slot head) stateId=${this.stateId} kept ${this.allCache.internals.length}`, this.log);
-      return this.allCache.internals;
-    }
-    if (this.allCache && this.allCache.branchId === branchId && this.allCache.writeVersion === writeVersion) {
-      if (this.allCache.sequence === sequence) {
-        return this.allCache.internals;
-      }
-      // With a slot revision from the store, an unchanged revision IS
-      // currency: no write to this slot on this branch happened through
-      // any handle. The sequence moved because other states were written.
-      if (hasSlotRevision(this.store)) {
-        this.allCache.sequence = sequence;
-        return this.allCache.internals;
-      }
-      // The store-global sequence moved, but that may be writes to OTHER
-      // state slots (summaries, autobio resolutions, framework/state, …).
-      // All in-process mutations of THIS state flow through the mutators
-      // above, which write through or invalidate the cache explicitly — so
-      // if the messages slot still has the same item count and the same
-      // last record id, the cached array is current: re-stamp, don't
-      // re-materialize. (A full re-materialization here on every foreign
-      // append made ingest quadratic — 2026-07-25 mythos wedge.)
-      // Feature-detect getStateItemJson (chronicle >= 0.2.2): the fallback
-      // inside getInternal() is getAllInternal() itself — calling it here
-      // on an older chronicle would recurse. No point lookup → no cheap
-      // revalidation → keep the old full-rebuild behavior.
-      const canPointLookup =
-        typeof (this.store as { getStateItemJson?: unknown }).getStateItemJson === 'function';
-      const count = canPointLookup ? this.length() : -1;
-      if (count === this.allCache.internals.length) {
-        if (count === 0) {
-          this.allCache.sequence = sequence;
-          return this.allCache.internals;
-        }
-        const lastCached = this.allCache.internals[count - 1];
-        const lastLive = this.getInternal(count - 1);
-        if (
-          lastCached &&
-          lastLive &&
-          lastLive.id === lastCached.id &&
-          lastLive.sequence === lastCached.sequence
-        ) {
-          this.allCache.sequence = sequence;
-          return this.allCache.internals;
-        }
-        missReason = `revalidate-fail last-item (cached ${lastCached?.id}/${lastCached?.sequence} live ${lastLive?.id}/${lastLive?.sequence})`;
-      } else {
-        missReason = `revalidate-fail count (cached ${this.allCache.internals.length} live ${count}${canPointLookup ? '' : ', no point lookup'})`;
-      }
-    }
-    // Only appends since the cache was built, through any MessageStore on
-    // this store: the slot grew by exactly the write versions moved
-    // (bumpWriteVersion). The appended records are then read by point lookup
-    // and added, rather than the slot re-materialized for a sibling's append
-    // (#251). The cached records aren't looked up to confirm them: on
-    // chronicle 0.4.0, a point lookup of any record but the newest after a
-    // write rebuilds chronicle's per-item cache, which a read after one
-    // append then avoids. Like the count-and-tail check above, this relies
-    // on the slot being written only through MessageStore. A write outside
-    // it moves no version, so where it adds a record beside a sibling's edit
-    // or removal, the length comes out as the versions predict: the cache is
-    // extended stale, and an edit or removal through its index can reach
-    // another record.
-    // On this branch the freshness token is slotRevision (chronicle's log
-    // offset, which any writer moves), so the number of writes since the
-    // cache was built comes from main's in-process counter beside it. A
-    // revision that moved with no counted write is a write from outside this
-    // process's MessageStores, which may be anything: reload.
-    const writeCount = currentWriteVersion(this.store, this.stateId);
-    if (this.allCache && this.allCache.branchId === branchId && this.allCache.writeVersion !== writeVersion) {
-      const added = writeCount - this.allCache.writeCount;
-      // Two tells of an uncounted write: a counted write since the cache saw a
-      // gap (gapCount), or the slot's revision isn't the one the last counted
-      // write left (an uncounted write after it). Either way, rebuild.
-      const gapFree = this.allCache.gapCount === currentGapCount(this.store, this.stateId)
-        && revisionLeftByLastCountedWrite(this.store, this.stateId) === writeVersion;
-      const appended = added > 0 && gapFree ? this.appendedSince(this.allCache.internals, added) : null;
-      if (appended) {
-        for (const record of appended) this.allCache.internals.push(record);
-        this.allCache.writeVersion = writeVersion;
-        this.allCache.writeCount = writeCount;
-        this.allCache.gapCount = currentGapCount(this.store, this.stateId);
-        this.allCache.sequence = sequence;
-        return this.allCache.internals;
-      }
-      missReason = `${missReason}, not appends only (cached ${this.allCache.internals.length} + ${added} writes, live ${this.length()})`;
-    }
-    const _t = CACHE_DIAG ? Date.now() : 0;
-    const state = this.store.getStateJson(this.stateId);
-    const internals =
-      !state || !Array.isArray(state) ? [] : (state as StoredMessageInternal[]);
-    this.allCache = { branchId, sequence, internals, writeVersion, writeCount, gapCount: currentGapCount(this.store, this.stateId), exact: true };
-    cacheDiag(`getAllInternal MISS (${missReason}) stateId=${this.stateId} rebuilt ${internals.length} in ${Date.now() - _t}ms`, this.log);
-    return internals;
-  }
-
-  /**
-   * The `added` records appended to the slot after `cached`, an earlier
-   * materialization of it, by point lookup; null where they can't be read
-   * that way: a slot whose length isn't `cached`'s plus `added`, a record
-   * that won't read, or a chronicle without point lookup, where getInternal
-   * falls back to getAllInternal itself.
-   */
-  private appendedSince(cached: readonly StoredMessageInternal[], added: number): StoredMessageInternal[] | null {
-    if (typeof (this.store as { getStateItemJson?: unknown }).getStateItemJson !== 'function') return null;
-    const count = this.length();
-    if (count !== cached.length + added) return null;
-    const appended: StoredMessageInternal[] = [];
-    for (let i = cached.length; i < count; i++) {
-      const record = this.getInternal(i);
-      if (!record) return null;
-      appended.push(record);
-    }
-    return appended;
+    return slot.internals;
   }
 
   private getSliceInternal(offset: number, limit: number): StoredMessageInternal[] {
-    // Windowed read — O(window) JSON conversion instead of materializing
-    // the entire state slot. getStateSlice landed in chronicle 0.2.2 and
-    // returns the window as a JSON-array Buffer; feature-detect so boxes
-    // on <= 0.2.1 fall back to full materialization (same pattern as
-    // getInternal below).
-    const s = this.store as { getStateSlice?: (id: string, offset: number, limit: number) => Buffer | null };
-    if (typeof s.getStateSlice === 'function') {
-      const buf = s.getStateSlice(this.stateId, offset, limit);
-      if (!buf) return [];
-      return JSON.parse(buf.toString('utf-8')) as StoredMessageInternal[];
-    }
-    return this.getAllInternal().slice(offset, offset + limit);
+    if (this.slotIsHeld()) return this.slot.internals.slice(offset, offset + limit);
+    const slice = this.store.getStateSlice(this.stateId, offset, limit);
+    return slice ? (JSON.parse(slice.toString('utf-8')) as StoredMessageInternal[]) : [];
   }
 
+  /**
+   * One message by its place. Where the messages aren't held it is a point
+   * lookup, never a read of the whole slot (observed on Lena, 2026-07-02,
+   * /debug/context at 51-108s). Where they are, chronicle isn't asked: a
+   * lookup anywhere but at the end makes it build and keep a copy of the
+   * slot of its own, one allocation per message.
+   */
   private getInternal(index: number): StoredMessageInternal | null {
-    // Point lookup through chronicle's per-item cache — O(item size).
-    // Never fetch the full state for a single index: with a 4.6k-message
-    // session, each full `getStateJson` materialization cost ~15ms, and
-    // per-entry get() loops turned renders into minutes (observed on
-    // Lena, 2026-07-02, /debug/context at 51–108s).
-    //
-    // Feature-detect: getStateItemJson landed in chronicle 0.2.2; boxes
-    // still on <= 0.2.1 (npm copies) fall back to the full-materialization
-    // path so a routine `git pull` of this package can never crash them.
-    if (typeof (this.store as { getStateItemJson?: unknown }).getStateItemJson === 'function') {
-      const item = this.store.getStateItemJson(this.stateId, index);
-      return (item as StoredMessageInternal | null) ?? null;
-    }
-    const all = this.getAllInternal();
-    return all[index] ?? null;
+    if (this.slotIsHeld()) return this.slot.internals[index] ?? null;
+    return this.store.getStateItemJson(this.stateId, index) as StoredMessageInternal | null;
   }
 
   private internalToStored(

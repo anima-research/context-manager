@@ -291,20 +291,4 @@ describe('MessageStore.sequenceOf against the slot itself (#273)', () => {
     const appended = writer.append('user', textBlock('f')).id;
     agrees("after a sibling's edit and append", [ids[1]!, ids[3]!, ids[4]!, appended]);
   });
-
-  it("reads the item while the listing isn't cached, as on a chronicle without point lookup", (t) => {
-    const { js, slotSequence } = openSlot(t);
-    // Without point lookup an append can't write the listing through, so it
-    // drops the cache, and the next lookup reads the item.
-    const legacy = new Proxy(js, {
-      get(target, prop, receiver) {
-        if (prop === 'getStateItemJson') return undefined;
-        const v = Reflect.get(target, prop, receiver);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    }) as JsStore;
-    const messages = new MessageStore(legacy);
-    const ids = ['a', 'b'].map((x) => messages.append('user', textBlock(x)).id);
-    for (const id of ids) assert.equal(messages.sequenceOf(id), slotSequence(id), id);
-  });
 });
