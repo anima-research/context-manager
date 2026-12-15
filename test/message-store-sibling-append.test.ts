@@ -163,6 +163,18 @@ function pointLookupsDuring(run: () => void): number[] {
 }
 
 describe('MessageStores on one slot share its messages', () => {
+  it('a store derived onto a view that already has one open replaces its messages and its index', (t) => {
+    const { root, reader, first } = siblings(t);
+    const view = (root as JsStore & { view(branch: string): JsStore }).view(root.currentBranch().name);
+    const early = new MessageStore(view);
+    assert.equal(text(early.get(first.id)), 'A'); // indexed before the removal below
+    reader.remove(first.id);
+    const derived = reader.deriveOnto(view);
+    assert.equal(derived.get(first.id), null);
+    assert.deepEqual(texts(derived), ['B']);
+    assert.deepEqual(texts(early), ['B']);
+  });
+
   it('a second one reads and holds nothing of its own', (t) => {
     const { root, reader } = siblings(t);
     const held = reader.getAll();

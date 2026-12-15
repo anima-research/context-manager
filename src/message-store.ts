@@ -137,34 +137,32 @@ interface NativeIndexEqOpts {
 }
 
 /**
- * A message slot's messages as this process holds them: one copy for all the
- * MessageStores on a store handle. A resident's manager, its subconscious's
- * and an observer's each open their own MessageStore on the same slot, and
- * each used to hold the whole history parsed.
+ * A slot's parsed messages: one copy for every MessageStore on the store
+ * handle. It is current exactly while chronicle's `stateHeadOffset` for the
+ * slot is `revision`, since every write to the slot moves that offset, and
+ * only a write to the slot does.
  *
- * It is the slot's value exactly while chronicle's `stateHeadOffset` is
- * `revision`: every write to the slot moves that offset, through whatever
- * handle, and nothing else does, and two branches at one offset hold one
- * value. A MessageStore's own write is made here too (writeSlot), so the
- * slot is read again only after a write that didn't come through one, or on
- * a branch that stands elsewhere.
- *
- * The arrays and the messages in them are immutable to callers, who copy
- * before they change one: an edit puts a new object in `internals`, and only
- * writeSlot changes `internals` itself.
+ * Callers never change the arrays or the messages; MessageStore changes
+ * them only in writeSlot, where an edit puts a new object in `internals`.
  */
 class SlotCache {
-  /** The offset `internals` was read or written at (null: a slot with no value yet), undefined before any read. */
+  /** Undefined until the slot is first read, null where it has no value. */
   revision: number | null | undefined;
-  /** The messages in chronicle's round-trip form (see append). */
   internals: StoredMessageInternal[] = [];
-  /** Each message's place in `internals`, built when one is first looked up. */
+  /** Each message's place in `internals`, built at the first lookup. */
   ids: Map<MessageId, number> | null = null;
-  /** getAll's view of `internals`. A write drops it, so its identity tells callers whether anything changed. */
+  /** getAll's array, a new one after each write: callers key memos on its identity. */
   stored: StoredMessage[] | null = null;
+
+  hold(internals: StoredMessageInternal[], revision: number | null): void {
+    this.internals = internals;
+    this.ids = null;
+    this.stored = null;
+    this.revision = revision;
+  }
 }
 
-/** By store handle and state id. Held weakly: a slot's copy goes with the last MessageStore on it. */
+/** By store handle and state id. Weak, so a slot's copy goes with the last MessageStore on it. */
 const slotCaches = new WeakMap<JsStore, Map<string, WeakRef<SlotCache>>>();
 
 function slotCacheOf(store: JsStore, stateId: string): SlotCache {
@@ -319,10 +317,8 @@ export class MessageStore {
   deriveOnto(view: JsStore): MessageStore {
     const child = new MessageStore(view, { estimator: this.tokenEstimator, namespace: this.namespace, parent: this });
     const internals = this.getAllInternal();
-    if (view.stateHeadOffset(this.stateId) === this.slot.revision) {
-      child.slot.revision = this.slot.revision;
-      child.slot.internals = internals.slice();
-    }
+    const revision = view.stateHeadOffset(this.stateId);
+    if (revision === this.slot.revision) child.slot.hold(internals.slice(), revision);
     return child;
   }
 
@@ -409,24 +405,20 @@ export class MessageStore {
     }
   }
 
-  /** Where the message sits in the slot as it stands now, whoever wrote it last and whichever branch the handle is on. */
   private lookupIndex(messageId: MessageId): number | undefined {
     const internals = this.getAllInternal();
     this.slot.ids ??= new Map(internals.map((message, i) => [message.id, i]));
     return this.slot.ids.get(messageId);
   }
 
-  /** Whether the held messages are the slot's as it stands now. */
   private slotIsHeld(): boolean {
     return this.slot.revision === this.store.stateHeadOffset(this.stateId);
   }
 
   /**
-   * Make a write to the slot, then `apply` it to the held messages, so that
-   * the next read doesn't parse the whole slot again. Messages that weren't
-   * the slot's before the write, or that `apply` can't bring up to date (it
-   * returns false), are left behind at their old revision, for the next read
-   * to replace.
+   * Writes to the slot, then has `apply` make the same change to the held
+   * messages. If they weren't current before, or `apply` returns false, they
+   * keep their old revision and the next read replaces them.
    */
   private writeSlot<T>(write: () => T, apply: (slot: SlotCache, written: T) => boolean): T {
     const held = this.slotIsHeld();
@@ -438,7 +430,6 @@ export class MessageStore {
     return written;
   }
 
-  /** Take the messages of the slot's places `from` to before `to` out of it. */
   private removePlaces(from: number, to: number): void {
     this.writeSlot(
       () => this.store.redactStateItems(this.stateId, from, to),
@@ -505,12 +496,9 @@ export class MessageStore {
     // ContextManager.branchAt).
     const record = this.writeSlot(
       () => this.store.appendToStateJsonWithIdentity(this.stateId, partialInternal, 'id', 'sequence'),
-      // What is held MUST be the chronicle round-trip (serde) form, not a
-      // hand-built object: the round trip drops undefined fields and gives a
-      // lone surrogate back as U+FFFD, and downstream request hashing
-      // stringifies message content — a shape that differs between a warm
-      // cache and a fresh rebuild breaks hash-keyed dedup (compression
-      // in-flight registry, quarantine keys). So the record is read back.
+      // Read back, since what is held must be what a fresh read gives: the
+      // store drops undefined fields and turns a lone surrogate into U+FFFD,
+      // and dedup keys downstream hash the content as JSON.
       (slot, { id }) => {
         const index = slot.internals.length;
         const written = this.store.getStateItemJson(this.stateId, index) as StoredMessageInternal | null;
@@ -847,11 +835,7 @@ export class MessageStore {
    */
   getAll(): StoredMessage[] {
     const internals = this.getAllInternal();
-    // The same array while the slot is unchanged: a compile calls this
-    // ~10-14x with no writes in between, and rebuilding the view each time
-    // dominated large moves:0 compiles (Sol, 2026-07-31). Per message the
-    // view is memoised (storedViews), so after an append only the new
-    // message is converted.
+    // A compile calls this 10 to 14 times with no write in between.
     return (this.slot.stored ??= internals.map((internal, i) => {
       let view = storedViews.get(internal);
       if (!view) {
@@ -1777,19 +1761,14 @@ export class MessageStore {
     return current;
   }
 
-  /** The slot's messages as it stands now, read whole only where they aren't held (SlotCache). */
   private getAllInternal(): StoredMessageInternal[] {
     const { slot, store, stateId } = this;
     const revision = store.stateHeadOffset(stateId);
     if (slot.revision !== revision) {
       const started = Date.now();
-      const state = store.getStateJson(stateId);
-      const was = slot.revision;
-      slot.internals = Array.isArray(state) ? (state as StoredMessageInternal[]) : [];
-      slot.ids = null;
-      slot.stored = null;
-      slot.revision = revision;
-      if (CACHE_DIAG) this.log.error(`[cm-cache] getAllInternal MISS (revision ${was}→${revision}) stateId=${stateId} rebuilt ${slot.internals.length} in ${Date.now() - started}ms`);
+      const state = store.getStateJson(stateId) as StoredMessageInternal[] | null;
+      if (CACHE_DIAG) this.log.error(`[cm-cache] getAllInternal MISS (revision ${slot.revision}→${revision}) stateId=${stateId} rebuilt ${state?.length ?? 0} in ${Date.now() - started}ms`);
+      slot.hold(state ?? [], revision);
     }
     return slot.internals;
   }
@@ -1801,11 +1780,8 @@ export class MessageStore {
   }
 
   /**
-   * One message by its place. Where the messages aren't held it is a point
-   * lookup, never a read of the whole slot (observed on Lena, 2026-07-02,
-   * /debug/context at 51-108s). Where they are, chronicle isn't asked: a
-   * lookup anywhere but at the end makes it build and keep a copy of the
-   * slot of its own, one allocation per message.
+   * Never a whole read. Nor a point lookup while the messages are held: any
+   * but the last one makes chronicle build and keep its own per-item copy.
    */
   private getInternal(index: number): StoredMessageInternal | null {
     if (this.slotIsHeld()) return this.slot.internals[index] ?? null;
