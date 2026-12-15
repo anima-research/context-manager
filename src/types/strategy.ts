@@ -1702,7 +1702,7 @@ export interface LoadRepairReport {
 
 /** One held span; retained records can outlive raw debt after cleanup failures. */
 export interface CompressionQuarantineSpan {
-  /** The span's identity: the hash of its chunk's message ids. */
+  /** The span's identity: the hash of its chunk's message ids, as first refused. */
   chunkSourceHash: string;
   /** Its first and last message ids; null when no current chunk has this span. */
   firstMessageId: string | null;
@@ -1716,7 +1716,7 @@ export interface CompressionQuarantineSpan {
    * When its earliest record was made (ms since the epoch): how long it has
    * been refused, where `closedAgeMs` measures time since chunk closure. The
    * alarm line shows it as "refusing since". A re-cut chunk's records start
-   * over.
+   * over, except where a KnowledgeStrategy chunk only grew.
    */
   quarantinedAt: number;
   /** Its quarantine records, one per request shape it exhausted. */

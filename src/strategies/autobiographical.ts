@@ -5703,11 +5703,42 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Enabling/repointing a fallback (source-only, tool-prose or fallback-model
     // rung) is a genuine request-family change.
     // Canonical tool-prose options also survive Chronicle key-order changes.
-    const sameRegime = [...projection.values()].filter((active) =>
-      compressionQuarantineCountsTowardShapeCap(active.record, record.chunkSourceHash, record.normalizedConfig));
+    // A chunk recut over a refused one (quarantineHolds) is another shape of
+    // it, under the same cap. The hash of its source-only request always
+    // differs, so the model is compared instead.
+    const holds = this.quarantineHolds(record.sourceIds ?? []);
+    const sameRegime = [...projection.values()].filter(({ record: held }) => held.chunkSourceHash === record.chunkSourceHash
+      ? compressionQuarantineCountsTowardShapeCap(held, record.chunkSourceHash, record.normalizedConfig)
+      : holds(held) && held.model === record.model && compressionQuarantineCountsTowardShapeCap(held, held.chunkSourceHash,
+        { ...record.normalizedConfig, sourceOnlyFallbackRequestHash: held.normalizedConfig?.sourceOnlyFallbackRequestHash }));
     return projection.get(record.key)
       ?? sameRegime.find((active) => active.record.familyKey === record.familyKey)
       ?? (sameRegime.length >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP ? sameRegime[0] : undefined);
+  }
+
+  /**
+   * Whether a quarantine record holds the chunk of the messages `ids`: the
+   * record's messages are the chunk's or, where every rebuild cuts the chunks
+   * afresh, are all in it, as when a refused chunk grew. A record whose ids
+   * don't match its hash is damaged, and goes by the hash alone.
+   */
+  private quarantineHolds(ids: readonly MessageId[]): (record: { chunkSourceHash: string; sourceIds?: readonly MessageId[] }) => boolean {
+    const hash = sha256Json(ids);
+    const own = this.chunkPersistenceEnabled ? undefined : new Set(ids);
+    return ({ chunkSourceHash, sourceIds }) => chunkSourceHash === hash ||
+      (own !== undefined && isIdList(sourceIds) && sourceIds.every((id) => own.has(id)) && sha256Json(sourceIds) === chunkSourceHash);
+  }
+
+  /** Finds the chunk, the last of `chunks`, a quarantine record holds (quarantineHolds). */
+  private quarantinedChunkIn(chunks: readonly Chunk[]): (record: CompressionRefusalQuarantineRecord) => Chunk | undefined {
+    const holders = chunks.map((chunk) => [chunk, this.quarantineHolds(chunk.messages.map((m) => m.id))] as const).reverse();
+    return (record) => holders.find(([, holds]) => holds(record))?.[0];
+  }
+
+  /** `quarantined`: quarantinedChunkSources. */
+  private chunkQuarantined(chunk: Chunk, quarantined: ReadonlyMap<string, readonly MessageId[] | undefined>): boolean {
+    const holds = this.quarantineHolds(chunk.messages.map((m) => m.id));
+    return [...quarantined].some(([chunkSourceHash, sourceIds]) => holds({ chunkSourceHash, sourceIds }));
   }
 
   private appendCompressionQuarantineEvent(
@@ -5928,20 +5959,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (projection.size === 0) return { status: { count: 0, keys: [], spans: [] } };
       // A span can hold one record per request shape it exhausted
       // (CHUNK_QUARANTINE_SHAPE_CAP), so records overstate how many spans are
-      // stuck. Each span is named by the current chunk whose message ids its
-      // records hash, and dated by those messages' timestamps, not by its
+      // stuck. Each span is named by the current chunk its records hold
+      // (quarantineHolds), and dated by those messages' timestamps, not by its
       // records: a chunk re-cut into new records still shows how long its
       // messages have stayed raw.
-      const chunksByHash = new Map(
-        this.chunks.map((chunk) => [sha256Json(chunk.messages.map((message) => message.id)), chunk] as const),
-      );
-      const spans = new Map<string, CompressionQuarantineSpan>();
-      const newest = new Map<string, number>();
+      const chunkOf = this.quarantinedChunkIn(this.chunks);
+      const spans = new Map<Chunk | string, CompressionQuarantineSpan>();
+      const newest = new Map<Chunk | string, number>();
       for (const active of projection.values()) {
         const hash = active.record.chunkSourceHash;
-        let span = spans.get(hash);
+        const chunk = chunkOf(active.record);
+        const held = chunk ?? hash;
+        let span = spans.get(held);
         if (!span) {
-          const chunk = chunksByHash.get(hash);
           const closedAt = chunk ? chunkClosedAtMs(chunk.messages) : undefined;
           span = {
             chunkSourceHash: hash,
@@ -5953,7 +5983,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             answeredAttempts: 0,
             latestOutcome: null,
           };
-          spans.set(hash, span);
+          spans.set(held, span);
         }
         span.records += 1;
         // Count what a provider answered: not a recall variant planned over
@@ -5964,8 +5994,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           (entry) => entry.outcome !== 'admission_rejected' && !isFailureDecision(entry),
         ).length;
         span.quarantinedAt = Math.min(span.quarantinedAt, active.record.created);
-        if (active.record.created >= (newest.get(hash) ?? -Infinity)) {
-          newest.set(hash, active.record.created);
+        if (active.record.created >= (newest.get(held) ?? -Infinity)) {
+          newest.set(held, active.record.created);
           const last = active.outcomes[active.outcomes.length - 1];
           span.latestOutcome = !last ? null : last.errorType ? `${last.outcome}:${last.errorType}` : last.outcome;
         }
@@ -6407,17 +6437,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * A successful compression (or adoption of an existing exact L1) pays off
    * any quarantine debt recorded against the same chunk under earlier
    * request shapes — e.g. a chunk quarantined on text-only requests that
-   * later compresses once recall pairs carry reasoning. Matching is by
-   * chunkSourceHash (the chunk's message-id list), so only records for THIS
-   * span are cleared. Failures are logged, never thrown: clearing is
-   * hygiene, not a correctness dependency.
+   * later compresses once recall pairs carry reasoning. Only records that
+   * hold THIS chunk (quarantineHolds) are cleared. Failures are logged, never
+   * thrown: clearing is hygiene, not a correctness dependency.
    */
   private async clearQuarantineForCompressedChunk(chunk: Chunk, source: CompressionOperationBranch): Promise<void> {
     if (!this.store) return;
     // The span is covered: no family of it needs ladder progress any more.
-    const chunkHash = sha256Json(chunk.messages.map((message) => message.id));
+    const holds = this.quarantineHolds(chunk.messages.map((m) => m.id));
     try {
-      this.forgetCompressionFamilyProgress((entry) => entry.chunkSourceHash === chunkHash, undefined, source);
+      this.forgetCompressionFamilyProgress(holds, undefined, source);
     } catch (error) {
       this.diag.warn(`[autobiographical] could not drop compression progress for a compressed chunk (maintenance failed: ${quarantineFailureCategory(error)})`);
     }
@@ -6426,7 +6455,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const projection = this.readCompressionQuarantineProjection();
       if (!this.isCompressionBranchCurrent(source)) return;
       for (const [key, active] of projection) {
-        if (active.record.chunkSourceHash !== chunkHash) continue;
+        if (!holds(active.record)) continue;
         const cleared = await this.clearObservedCompressionQuarantine(key, active.generationId, source);
         // As in the paid-off sweep: a strategy detached, loaded again on
         // another branch, or whose branch moved while a clear waited stops
@@ -7524,7 +7553,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!chunk || chunk.compressed) continue;
         if (this.toolsDeferredChunks.has(this.chunkKey(chunk)) || deferredForTools(chunk)) continue;
         if (this.chunkHasHeldMessage(chunk, blocked)) break;
-        if (quarantined.has(sha256Json(chunk.messages.map((m) => m.id)))) continue;
+        if (this.chunkQuarantined(chunk, quarantined)) continue;
         total += Math.max(0, this.chunkRelief(chunk, expected));
       }
     }
@@ -11287,11 +11316,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): Array<RunHole & { beside: Pick<StrandedSummary['beside'][number], 'kind' | 'id'> }> {
     const holes: Array<RunHole & { beside: Pick<StrandedSummary['beside'][number], 'kind' | 'id'> }> = [];
     if (quarantined.size > 0) {
-      const byHash = new Map(this.chunks.filter((chunk) => !chunk.compressed)
-        .map((chunk) => [sha256Json(chunk.messages.map((message) => message.id)), chunk] as const));
+      const chunkOf = this.quarantinedChunkIn(this.chunks.filter((chunk) => !chunk.compressed));
       for (const [key, active] of quarantined) {
-        const hash = (active as { record?: { chunkSourceHash?: unknown } }).record?.chunkSourceHash;
-        const chunk = typeof hash === 'string' ? byHash.get(hash) : undefined;
+        const chunk = chunkOf(active.record);
         let first = Infinity;
         let last = -Infinity;
         for (const { id } of chunk?.messages ?? []) {
@@ -17166,7 +17193,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // model or a readable quarantine the walk stops here whatever it says:
       // going on could count work behind a chunk tick throws at.
       if (!modelled || quarantined === undefined) return false;
-      if (!countsL1 || deferredForTools(chunk) || quarantined.has(sha256Json(chunk.messages.map((m) => m.id))) || foldsNothing(chunk)) continue;
+      if (!countsL1 || deferredForTools(chunk) || this.chunkQuarantined(chunk, quarantined) || foldsNothing(chunk)) continue;
       return true;
     }
     return mergeCounts;
