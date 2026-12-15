@@ -2,7 +2,7 @@ import type { ChunkId } from './folding-strategy.js';
 import type { ExactCutEnumerationStats } from './kv-unified.js';
 import {
   comparePolicyCandidates, frontierSignature, normalizeContinuityMultiplier, normalizePolicy, policyScore,
-  type ExactPolicyCandidate, type ExactPolicySolveOptions, type ExactPolicySolveResult, type UnscoredCandidate, withBestScoreUnder } from './kv-unified-policy.js';
+  type ExactPolicyCandidate, type ExactPolicySolveOptions, type ExactPolicySolveResult, type UnscoredCandidate, withBestScoreUnder, withLevels } from './kv-unified-policy.js';
 
 export interface MetricInterval { readonly lower: number; readonly upper: number }
 export interface BoundedPolicyCandidate {
@@ -98,13 +98,13 @@ export function scoreBoundedCandidates(source: readonly BoundedPolicyCandidate[]
   const score = (index: number): ExactPolicyCandidate => {
     if (scored[index]) return scored[index]!;
     const c = refine(index);
-    return scored[index] = {
+    return scored[index] = withLevels({
       get frontier() { return c.frontier; }, get layout() { return c.layout; },
       renderedTokens: c.renderedTokens, fidelityLoss: c.fidelityLoss, continuityLoss: c.continuityLoss,
       cacheChurn: c.cacheChurn, budgetPenalty: c.budgetPenalty,
       cacheExcess: Math.max(0, c.cacheChurn - cacheFloor), continuityExcess: Math.max(0, c.continuityLoss - continuityFloor),
       score: policyScore(c.fidelityLoss, c.budgetPenalty, c.cacheChurn, c.continuityLoss, cacheFloor, continuityFloor, policy, multiplier),
-    };
+    }, c);
   };
   let best: ExactPolicyCandidate | undefined;
   let carried: ExactPolicyCandidate | undefined;

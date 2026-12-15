@@ -1,8 +1,8 @@
 import type { ChunkId } from './folding-strategy.js';
 import type { PickerInputs } from './picker.js';
-import { CanonicalSummaryForest, type CanonicalLeaf } from './kv-unified.js';
+import { CanonicalSummaryForest, orderedChunks, type CanonicalLeaf } from './kv-unified.js';
 import {
-  budgetPenalty, continuityLeafBase, fidelityLeafBase, normalizePolicy,
+  budgetPenalty, leafLossBases, normalizePolicy,
   type ExactPolicySolveOptions, type UnscoredCandidate,
   type PresentedLeaf,
 } from './kv-unified-policy.js';
@@ -16,7 +16,8 @@ export interface FrontierTrace {
 }
 
 export interface FrontierTraceSource {
-  forEachAssignment(visit: (ids: readonly ChunkId[], level: number) => void): void;
+  /** `at`: the leaf positions of `ids`, from a source that holds them. */
+  forEachAssignment(visit: (ids: readonly ChunkId[], level: number, at?: ArrayLike<number>) => void): void;
 }
 
 export type FrontierTraceReference = FrontierTrace | FrontierTraceSource | null;
@@ -39,8 +40,8 @@ interface EvaluatorStructure {
    *  taken from a lineage parent can translate its summary codes. */
   readonly summaryIds: readonly string[];
   chunkCount: number;
-  leaves: (CanonicalLeaf | undefined)[];
-  previous: (PresentedLeaf | undefined)[];
+  leaves: readonly CanonicalLeaf[];
+  previous: readonly (PresentedLeaf | undefined)[];
   matches: Uint8Array;
   representations: Uint32Array;
   /** 0 when the slot carries no continuity loss, else max(1, |level - previous.level|). */
@@ -52,37 +53,42 @@ interface EvaluatorStructure {
 
 const structures = new WeakMap<object, EvaluatorStructure>();
 
-const presentedByScope = new WeakMap<object, {
-  presentation: ReadonlyMap<string, PresentedLeaf>; ownership: object;
-  leaves: readonly CanonicalLeaf[]; previous: (PresentedLeaf | undefined)[];
-}>();
+/** What one solve reads per leaf position, and its evaluator: worked out once
+ * for the certificate, the search and the scoring. Not to be mutated. */
+export interface LeafTerms {
+  readonly inputs: PickerInputs;
+  readonly forest: CanonicalSummaryForest;
+  /** Whether the forest was built from exactly these inputs' chunks. */
+  readonly fromForest: boolean;
+  readonly chunks: readonly PickerInputs['chunks'][number][];
+  readonly ids: readonly ChunkId[];
+  /** The accepted presentation's entry. */
+  readonly previous: readonly (PresentedLeaf | undefined)[];
+  /** `fidelityLeafBase` and `continuityLeafBase`. */
+  readonly fidelity: Float64Array;
+  readonly continuity: Float64Array;
+  readonly evaluator: TerminalPolicyEvaluator;
+}
 
-/** The accepted presentation's entry per leaf position of `forest`, looked
- * up once per solve (`scope` is the solve's options object) and shared by
- * the certificate and the evaluators of that solve. A later solve reads the
- * map again, so a caller that mutates its map between solves is seen. The
- * array is not to be mutated. */
-export function presentedLeavesByIndex(
-  presentation: ReadonlyMap<string, PresentedLeaf>,
-  forest: CanonicalSummaryForest,
-  scope: object,
-): readonly (PresentedLeaf | undefined)[] {
-  const leaves = forest.orderedLeaves();
-  const known = presentedByScope.get(scope);
-  if (known && known.presentation === presentation && known.ownership === forest.ownership && known.leaves.length === leaves.length) {
-    // Positions below the full build's count carry the same ids in every
-    // forest of this ownership; only appended ones are compared.
-    let same = true;
-    for (let i = forest.baseLeafCount; same && i < leaves.length; i++) {
-      const a = known.leaves[i], b = leaves[i];
-      same = a === b || a.id === b.id;
-    }
-    if (same) return known.previous;
-  }
-  const previous: (PresentedLeaf | undefined)[] = new Array(leaves.length);
-  for (let i = 0; i < leaves.length; i++) previous[i] = presentation.get(leaves[i].id);
-  presentedByScope.set(scope, { presentation, ownership: forest.ownership, leaves, previous });
-  return previous;
+const termsBySolve = new WeakMap<object, LeafTerms>();
+
+/** Keyed by the options object, which each solve has its own of: the next
+ * solve reads the chunks and the presentation map again. */
+export function leafTerms(inputs: PickerInputs, forest: CanonicalSummaryForest, options: ExactPolicySolveOptions): LeafTerms {
+  const known = termsBySolve.get(options);
+  if (known && known.inputs === inputs && known.forest === forest) return known;
+  const fromForest = forest.builtFrom(inputs);
+  const chunks = fromForest ? forest.orderedChunks() : orderedChunks(inputs.chunks);
+  const accepted = options.presentation;
+  const previous = chunks.map((chunk) => accepted?.leaves.get(chunk.id));
+  let evaluator: TerminalPolicyEvaluator | undefined;
+  const terms: LeafTerms = {
+    inputs, forest, fromForest, chunks, ids: chunks.map((chunk) => chunk.id), previous,
+    ...leafLossBases(chunks, previous, accepted?.currentSeq ?? 0, normalizePolicy(options.policy)),
+    get evaluator() { return evaluator ??= new TerminalPolicyEvaluator(inputs, forest, options); },
+  };
+  termsBySolve.set(options, terms);
+  return terms;
 }
 
 interface CompiledAction {
@@ -95,7 +101,7 @@ interface CompiledAction {
 }
 
 export function visitFrontierTrace(trace: FrontierTraceReference,
-  visit: (ids: readonly ChunkId[], level: number) => void): void {
+  visit: (ids: readonly ChunkId[], level: number, at?: ArrayLike<number>) => void): void {
   if (trace && 'forEachAssignment' in trace) trace.forEachAssignment(visit);
   else for (let cursor = trace; cursor; cursor = cursor.parent) visit(cursor.ids, cursor.level);
 }
@@ -116,9 +122,11 @@ export class TerminalPolicyEvaluator {
     otherLevels?: Map<number, CompiledAction>;
   }>();
   private readonly stride: number;
+  /** Per leaf: what each level costs, and each step of `distance`. */
   private readonly fidelity: Float64Array;
   private readonly continuity: Float64Array;
   private readonly matches: Uint8Array;
+  private readonly distance: Float64Array;
   private readonly levels: Uint8Array | Uint32Array;
   private readonly representations: Uint32Array;
   private readonly unitTokens: Float64Array;
@@ -146,11 +154,12 @@ export class TerminalPolicyEvaluator {
     this.maxTokens = options.maxTokens;
     // A forest built from these inputs holds their chunks in this same order
     // (sequence, then id), parallel to its leaves and their `index`.
-    const fromForest = forest.builtFrom(inputs);
+    const { fromForest, chunks, ids, previous: accepted, fidelity, continuity } = leafTerms(inputs, forest, options);
     const leaves = forest.orderedLeaves();
-    this.chunks = fromForest ? forest.orderedChunks()
-      : [...inputs.chunks].sort((a, b) => a.sequence - b.sequence || a.id.localeCompare(b.id));
-    this.ids = this.chunks.map((chunk) => chunk.id);
+    this.chunks = chunks;
+    this.ids = ids;
+    this.fidelity = fidelity;
+    this.continuity = continuity;
     if (fromForest) {
       this.leafIndex = (id) => forest.leaf(id)?.index;
     } else {
@@ -160,10 +169,9 @@ export class TerminalPolicyEvaluator {
     const summaries = forest.allSummaries();
     this.stride = 1 + summaries.reduce((max, summary) => Math.max(max, summary.level), 0);
     this.levels = this.stride <= 256 ? new Uint8Array(this.chunks.length) : new Uint32Array(this.chunks.length);
-    this.fidelity = new Float64Array(this.chunks.length * this.stride);
-    this.continuity = new Float64Array(this.fidelity.length);
-    this.matches = new Uint8Array(this.fidelity.length);
-    this.representations = new Uint32Array(this.fidelity.length);
+    const slots = this.chunks.length * this.stride;
+    this.matches = new Uint8Array(slots);
+    this.representations = new Uint32Array(slots);
     const summaryCode = new Map(summaries.map((summary, i) => [summary.id, this.chunks.length + i + 1]));
     this.headCode = this.chunks.length + summaries.length + 1;
     this.tailCode = this.headCode + 1;
@@ -254,7 +262,7 @@ export class TerminalPolicyEvaluator {
         for (let at = 0, end = leafCount * this.stride; at < end; at++) if (codes[at] > leafCount) codes[at] += shift;
       }
     }
-    const distance = new Float64Array(this.fidelity.length);
+    const distance = this.distance = new Float64Array(slots);
     if (structure) distance.set(structure.distance.subarray(0, Math.min(structure.distance.length, distance.length)));
     const known = structure?.leaves ?? [];
     const knownPrevious = structure?.previous ?? [];
@@ -276,47 +284,22 @@ export class TerminalPolicyEvaluator {
     this.markerUnits = new Set(options.cache?.markers.map((marker) => marker.unitIndex));
     this.cacheRelevant = options.cache !== undefined && options.currentImmutablePrefixHash !== undefined &&
       options.cache.immutablePrefixHash === options.currentImmutablePrefixHash;
-    const newest = this.chunks.at(-1)?.sequence ?? 0;
-    const currentSeq = presentation?.currentSeq ?? 0;
-    const nextLeaves: (CanonicalLeaf | undefined)[] = new Array(n);
-    const nextPrevious: (PresentedLeaf | undefined)[] = new Array(n);
-    const previousAt = presentation && fromForest ? presentedLeavesByIndex(presentation.leaves, forest, options) : null;
-    let age = 0;
-    for (let i = n - 1; i >= 0; i--) {
+    for (let i = 0; i < n; i++) {
       const chunk = this.chunks[i];
-      const midpoint = age + chunk.rawTokens / 2;
-      age += chunk.rawTokens;
       const leaf = fromForest ? leaves[i] : forest.leaf(chunk.id)!;
-      const previous = previousAt ? previousAt[i] : presentation?.leaves.get(chunk.id);
+      const previous = accepted[i];
       this.unitTokens[i + 1] = chunk.rawTokens;
       this.unitKeys[i + 1] = chunk.id;
       this.unitKinds[i + 1] = 'raw';
       this.unitExtension[i + 1] = presentation && !previous ? 1 : 0;
-      nextLeaves[i] = leaf;
-      nextPrevious[i] = previous;
-      // The level-independent factors once per leaf; the per-level loss is
-      // the same product as the policy functions, in the same order.
-      const fidelityBase = leaf.externallyAccounted ? 0 : fidelityLeafBase(chunk, newest, this.policy);
-      const continuityBase = previous ? continuityLeafBase(chunk, previous, currentSeq, midpoint, this.policy) : 0;
-      if (known[i] === leaf && knownPrevious[i] === previous) {
-        for (const level of leaf.allowedLevels) {
-          const at = i * this.stride + level;
-          this.fidelity[at] = leaf.externallyAccounted ? 0 : fidelityBase * level;
-          const d = distance[at];
-          this.continuity[at] = d === 0 ? 0 : continuityBase * d;
-        }
-        continue;
-      }
+      if (known[i] === leaf && knownPrevious[i] === previous) continue;
       for (const level of leaf.allowedLevels) {
         const at = i * this.stride + level;
         const slot = leaf.availableLevels.indexOf(level);
         const summary = slot > 0 ? leaf.summaryIds[slot - 1] : undefined;
         const hash = leaf.repHashes[slot];
-        this.fidelity[at] = leaf.externallyAccounted ? 0 : fidelityBase * level;
-        const d = !previous || (hash === previous.repHash && level === previous.level) ? 0
+        distance[at] = !previous || (hash === previous.repHash && level === previous.level) ? 0
           : Math.max(1, Math.abs(level - previous.level));
-        distance[at] = d;
-        this.continuity[at] = d === 0 ? 0 : continuityBase * d;
         this.matches[at] = !previous || (previous.level === level && previous.repHash === hash) ? 1 : 0;
         this.representations[at] = leaf.externallyAccounted ? 0 :
           (chunk.pinned || level === 0 ? i + 1 : summaryCode.get(summary!)!);
@@ -325,7 +308,7 @@ export class TerminalPolicyEvaluator {
     if (fromForest) {
       structures.set(forest.ownership, {
         stride: this.stride, summaryCount: summaries.length, summaryIds: summaries.map((summary) => summary.id), chunkCount: n,
-        leaves: nextLeaves, previous: nextPrevious,
+        leaves, previous: accepted,
         matches: this.matches, representations: this.representations, distance,
         previousUnits: layout ? { layout, units: this.previousUnits, unknown: this.previousUnits.includes(0) } : undefined,
       });
@@ -335,7 +318,7 @@ export class TerminalPolicyEvaluator {
   get orderedLeafIds(): readonly string[] { return this.ids; }
   get exactEvaluations(): number { return this.evaluations; }
 
-  private compileAction(ids: readonly string[], level: number): CompiledAction {
+  private compileAction(ids: readonly string[], level: number, positions?: ArrayLike<number>): CompiledAction {
     const entry = this.actions.get(ids);
     // Packed action arrays normally have one level. Keep that result directly;
     // diagnostic traces that reuse an array at other levels retain exact keys.
@@ -344,10 +327,11 @@ export class TerminalPolicyEvaluator {
     if (cached) return cached;
     let fidelity = 0, continuity = 0, matches = true;
     const units = new Map<number, number>();
+    let k = 0;
     for (const id of ids) {
-      const index = this.leafIndex(id)!;
+      const index = positions ? positions[k++] : this.leafIndex(id)!;
       const at = index * this.stride + level;
-      fidelity += this.fidelity[at]; continuity += this.continuity[at];
+      fidelity += this.fidelity[index] * level; continuity += this.continuity[index] * this.distance[at];
       matches &&= this.matches[at] === 1;
       const code = this.representations[at];
       if (code) units.set(code, Math.min(units.get(code) ?? Infinity, index));
@@ -370,8 +354,8 @@ export class TerminalPolicyEvaluator {
     const refine = () => exact ??= this.candidate(trace, renderedTokens);
     let fidelity = 0, continuity = 0, matches = true, leaves = 0, unitCount = 0;
     const generation = ++this.generation;
-    visitFrontierTrace(trace, (ids, level) => {
-      const action = this.compileAction(ids, level);
+    visitFrontierTrace(trace, (ids, level, at) => {
+      const action = this.compileAction(ids, level, at);
       fidelity += action.fidelity; continuity += action.continuity;
       matches &&= action.matches; leaves += action.leaves;
       if (!this.cacheRelevant) return;
@@ -438,10 +422,10 @@ export class TerminalPolicyEvaluator {
     this.levels.fill(0);
     // Valid cut traces assign each leaf exactly once, so traversal direction
     // is immaterial. Reuse numeric indices for shared summary/raw-run actions.
-    visitFrontierTrace(trace, (ids, level) => {
+    visitFrontierTrace(trace, (ids, level, at) => {
       let ranges = this.ranges.get(ids);
       if (!ranges) {
-        const indices = ids.map((id) => this.leafIndex(id)!).sort((a, b) => a - b);
+        const indices = (at ? Array.from(at) : ids.map((id) => this.leafIndex(id)!)).sort((a, b) => a - b);
         const spans: number[] = [];
         for (const index of indices) {
           if (spans.length > 0 && spans[spans.length - 1] === index) spans[spans.length - 1]++;
@@ -485,9 +469,9 @@ export class TerminalPolicyEvaluator {
     // These directions deliberately match the existing oracle's FP sums.
     for (let i = 0, j = this.chunks.length - 1; i < this.chunks.length; i++, j--) {
       const at = i * this.stride + this.levels[i];
-      fidelityLoss += this.fidelity[at];
+      fidelityLoss += this.fidelity[i] * this.levels[i];
       matchesPresentation &&= this.matches[at] === 1;
-      continuityLoss += this.continuity[j * this.stride + this.levels[j]];
+      continuityLoss += this.continuity[j] * this.distance[j * this.stride + this.levels[j]];
       if (warm) {
         const code = this.representations[at];
         if (code !== 0 && this.emitted[code] !== generation) {

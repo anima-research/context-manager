@@ -8,18 +8,15 @@ import {
   type CanonicalSummary,
   type MinimumTokenResult,
 } from './kv-unified.js';
-import { TerminalPolicyEvaluator, presentedLeavesByIndex, type FrontierTraceSource } from './kv-unified-terminal.js';
+import { leafTerms, type FrontierTraceSource } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
 import {
   ExactKvUnifiedPolicySolver,
   bandedAge,
-  continuityLeafBase,
-  fidelityLeafBase,
   frontierSignature,
   normalizePolicy,
   withBestScoreUnder,
   type KvUnifiedWelfarePolicy,
-  type PresentedLeaf,
 } from './kv-unified-policy.js';
 import type { ApproximationEnvelope, ParetoPolicySolveResult, ParetoSolveOptions } from './kv-unified-pareto.js';
 
@@ -73,7 +70,7 @@ interface PendingEmission {
 }
 
 type TraceNode =
-  | { readonly parent: TraceNode | null; readonly ids: readonly ChunkId[]; readonly level: number }
+  | { readonly parent: TraceNode | null; readonly ids: readonly ChunkId[]; readonly at: ArrayLike<number>; readonly level: number }
   | { readonly parent: TraceNode | null; readonly delta: TraceNode | null };
 
 interface Label {
@@ -258,49 +255,35 @@ export class SubtreeMemoSolver {
   ) {
     this.policy = normalizePolicy(options.policy);
     this.leaves = forest.orderedLeaves();
-    this.leafIds = this.leaves.map((leaf) => leaf.id);
-    const chunks = new Map(inputs.chunks.map((chunk) => [chunk.id, chunk]));
-    const newest = inputs.chunks.reduce((value, chunk) => Math.max(value, chunk.sequence), 0);
+    const { ids, previous, fidelity, continuity } = leafTerms(inputs, forest, options);
+    this.leafIds = ids;
+    this.fidelityBase = fidelity;
+    this.continuityBase = continuity;
     const n = this.leaves.length;
-    this.fidelityBase = new Float64Array(n);
-    this.continuityBase = new Float64Array(n);
     this.previousLevel = new Int32Array(n).fill(-1);
     this.previousMatches = new Uint8Array(n);
     this.external = new Uint8Array(n);
     this.hashA = new Uint32Array(n + 1);
     this.hashB = new Uint32Array(n + 1);
     const presentation = options.presentation;
-    const previous = presentation
-      ? presentedLeavesByIndex(presentation.leaves, forest, options) as readonly (PresentedLeaf | undefined)[]
-      : null;
     const currentSeq = presentation?.currentSeq ?? 0;
-    let age = 0;
     const view = new DataView(new ArrayBuffer(8));
     const bits = (value: number): [number, number] => {
       view.setFloat64(0, value);
       return [view.getUint32(0), view.getUint32(4)];
     };
-    for (let i = n - 1; i >= 0; i--) {
-      const leaf = this.leaves[i];
-      const midpoint = age + leaf.rawTokens / 2;
-      age += leaf.rawTokens;
-      const chunk = chunks.get(leaf.id)!;
-      this.fidelityBase[i] = fidelityLeafBase(chunk, newest, this.policy);
-      const entry = previous?.[i];
-      if (entry) {
-        this.continuityBase[i] = continuityLeafBase(chunk, entry, currentSeq, midpoint, this.policy);
-        this.previousLevel[i] = entry.level;
-        const at = leaf.availableLevels.indexOf(entry.level);
-        this.previousMatches[i] = at >= 0 && leaf.repHashes[at] === entry.repHash ? 1 : 0;
-      }
-      this.external[i] = leaf.externallyAccounted ? 1 : 0;
-    }
     // Two lanes of a position-mixed hash over everything a subtree's deltas
     // read from a leaf; a span's hash is the xor of its leaves', read in
     // O(1) from the prefix arrays. Identical values at different positions
     // mix differently, so a change never cancels against another.
     for (let i = 0; i < n; i++) {
-      const leaf = this.leaves[i];
+      const leaf = this.leaves[i], entry = previous[i];
+      if (entry) {
+        this.previousLevel[i] = entry.level;
+        const at = leaf.availableLevels.indexOf(entry.level);
+        this.previousMatches[i] = at >= 0 && leaf.repHashes[at] === entry.repHash ? 1 : 0;
+      }
+      this.external[i] = leaf.externallyAccounted ? 1 : 0;
       const [f0, f1] = bits(this.fidelityBase[i]);
       const [c0, c1] = bits(this.continuityBase[i]);
       const [r0, r1] = bits(leaf.rawTokens);
@@ -319,7 +302,7 @@ export class SubtreeMemoSolver {
     }
     if (this.diag && process.env.KVU_SUBTREE_DIAG_LEAF) {
       for (const i of process.env.KVU_SUBTREE_DIAG_LEAF.split(',').map(Number)) {
-        const leaf = this.leaves[i]; const entry = previous?.[i];
+        const leaf = this.leaves[i]; const entry = previous[i];
         let midpoint = 0; for (let j = n - 1; j > i; j--) midpoint += this.leaves[j].rawTokens; midpoint += leaf.rawTokens / 2;
         console.error(`[kvu-subtree] leaf ${i} ${leaf.id} raw=${leaf.rawTokens} fid=${this.fidelityBase[i]} cont=${this.continuityBase[i]} prev=${entry ? `${entry.level}/${entry.lastChangedSeq}` : '-'} currentSeq=${currentSeq} midpoint=${midpoint.toFixed(0)} banded=${bandedAge(midpoint, this.policy.ageBandSteps).toFixed(0)}`);
       }
@@ -388,8 +371,9 @@ export class SubtreeMemoSolver {
       cache: this.cacheRelevant ? { intact: true, matchedUnits: 0, cachedTokens: 0, cachedUnits: 0 } : BROKEN,
       pending: NO_PENDING, trace: null, approximation: ZERO_APPROXIMATION,
     }];
-    const externalIds = this.leaves.filter((leaf) => leaf.externallyAccounted).map((leaf) => leaf.id);
-    if (externalIds.length > 0) labels = [{ ...labels[0], trace: { parent: null, ids: externalIds, level: 0 } }];
+    const externals: number[] = [];
+    this.external.forEach((external, i) => { if (external) externals.push(i); });
+    if (externals.length > 0) labels = [{ ...labels[0], trace: this.assign(null, externals, 0) }];
     if (this.inputs.headTokens > 0) labels = [this.emit(labels[0], 'head', 'head', this.inputs.headTokens, false)];
 
     const roots = forest.roots;
@@ -415,7 +399,7 @@ export class SubtreeMemoSolver {
     }
     options.onProgress?.({ phase: 'propagated', elapsedMs: performance.now() - this.started, states: this.states, labels: labels.length });
 
-    const evaluator = new TerminalPolicyEvaluator(this.inputs, forest, options);
+    const { evaluator } = leafTerms(this.inputs, forest, options);
     const terminal: { trace: FrontierTraceSource; tokens: number }[] = [];
     for (const label of labels) {
       const finished = this.emitTail(label);
@@ -425,15 +409,16 @@ export class SubtreeMemoSolver {
     const roundoff = 32 * Number.EPSILON * this.leaves.length * Math.max(1, options.maxTokens);
     if (!terminal.some((candidate) => {
       if (Math.abs(candidate.tokens - feasibility.floorTokens) > roundoff) return false;
-      return sameFrontier(evaluator.candidate(candidate.trace, candidate.tokens).frontier, feasibility.frontier);
+      const { levels } = evaluator.candidate(candidate.trace, candidate.tokens);
+      return feasibility.levels.every((level, i) => levels![i] === level);
     })) {
-      const byLevel = new Map<number, ChunkId[]>();
-      for (const [id, level] of feasibility.frontier) {
-        const ids = byLevel.get(level);
-        if (ids) ids.push(id); else byLevel.set(level, [id]);
-      }
+      const byLevel = new Map<number, number[]>();
+      feasibility.levels.forEach((level, i) => {
+        const at = byLevel.get(level);
+        if (at) at.push(i); else byLevel.set(level, [i]);
+      });
       let trace: TraceNode | null = null;
-      for (const [level, ids] of byLevel) trace = { parent: trace, ids, level };
+      for (const [level, at] of byLevel) trace = this.assign(trace, at, level);
       terminal.push({ trace: traceSource(trace), tokens: feasibility.floorTokens });
     }
     options.onProgress?.({ phase: 'evaluated', elapsedMs: performance.now() - this.started, states: this.states, labels: terminal.length });
@@ -721,7 +706,10 @@ export class SubtreeMemoSolver {
         ...start,
         continuity: start.continuity + continuity,
         fidelity: start.fidelity + fidelity,
-        trace: { parent: start.trace, ids: participants.map((i) => this.leafIds[i]), level: summary.level },
+        // The summary's own lists when every leaf takes part, as most do.
+        trace: participants.length === indices.length
+          ? { parent: start.trace, ids: summary.leafIds, at: indices, level: summary.level }
+          : this.assign(start.trace, participants, summary.level),
       };
       selected = [this.emit(assigned, 'recall', summary.id, summary.recallTokens, extension, firstEmission)];
       if (holes.length > 0) selected = this.processChildren(selected, summary, new Set(holes), flushLimit);
@@ -765,6 +753,10 @@ export class SubtreeMemoSolver {
 
   // ---- actions ----
 
+  private assign(parent: TraceNode | null, at: readonly number[], level: number): TraceNode {
+    return { parent, ids: at.map((i) => this.leafIds[i]), at, level };
+  }
+
   private continuity(i: number, level: number): number {
     const previous = this.previousLevel[i];
     if (previous < 0) return 0;
@@ -787,7 +779,7 @@ export class SubtreeMemoSolver {
     let next: Label = {
       ...label,
       continuity: label.continuity + continuity,
-      trace: { parent: label.trace, ids: run.map((i) => this.leafIds[i]), level: 0 },
+      trace: this.assign(label.trace, run, 0),
     };
     if (next.cache.intact) {
       for (const i of run) {
@@ -1010,7 +1002,7 @@ function compose(label: Label, delta: Delta): Label {
   };
 }
 
-function visitTrace(trace: TraceNode | null, visit: (ids: readonly ChunkId[], level: number) => void): void {
+function visitTrace(trace: TraceNode | null, visit: (ids: readonly ChunkId[], level: number, at: ArrayLike<number>) => void): void {
   const stack: (TraceNode | null)[] = [trace];
   while (stack.length > 0) {
     const node = stack.pop();
@@ -1018,7 +1010,7 @@ function visitTrace(trace: TraceNode | null, visit: (ids: readonly ChunkId[], le
     if ('delta' in node) {
       stack.push(node.parent, node.delta);
     } else {
-      visit(node.ids, node.level);
+      visit(node.ids, node.level, node.at);
       stack.push(node.parent);
     }
   }
@@ -1032,12 +1024,6 @@ function reconstructFrontier(trace: TraceNode | null): Map<ChunkId, number> {
   const frontier = new Map<ChunkId, number>();
   visitTrace(trace, (ids, level) => { for (const id of ids) frontier.set(id, level); });
   return frontier;
-}
-
-function sameFrontier(a: ReadonlyMap<ChunkId, number>, b: ReadonlyMap<ChunkId, number>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [id, level] of a) if (b.get(id) !== level) return false;
-  return true;
 }
 
 function dominates(a: Label, b: Label, cacheRelevant: boolean): boolean {

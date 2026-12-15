@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CanonicalSummaryForest } from '../../src/adaptive/kv-unified.js';
 import { ExactKvUnifiedPolicySolver, type AcceptedPresentationReference } from '../../src/adaptive/kv-unified-policy.js';
-import { TerminalPolicyEvaluator, presentedLeavesByIndex, type FrontierTrace } from '../../src/adaptive/kv-unified-terminal.js';
+import { TerminalPolicyEvaluator, leafTerms, type FrontierTrace } from '../../src/adaptive/kv-unified-terminal.js';
 import { ParetoKvUnifiedPolicySolver } from '../../src/adaptive/kv-unified-pareto.js';
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
@@ -387,7 +387,7 @@ test("a gap-bearing summary's estimated cache churn orders it by its earliest le
   assert.equal(estimate.cacheChurn, exact.cacheChurn);
 });
 
-test('the presentation is read again for another map under the same scope', () => {
+test('each solve reads its own presentation map', () => {
   const chronicle = new MockChronicle({ recallPairTokens: 10 });
   chronicle.addChunk({ id: 'x', rawTokens: 100 });
   const inputs: PickerInputs = {
@@ -395,11 +395,11 @@ test('the presentation is read again for another map under the same scope', () =
     headTokens: 0, tailTokens: 0, headChunkIds: new Set(), tailChunkIds: new Set(),
   };
   const forest = new CanonicalSummaryForest(inputs);
-  const scope = {};
   const first = new Map([['x', { level: 0, repHash: 'raw:x', lastChangedSeq: 1 }]]);
   const second = new Map([['x', { level: 1, repHash: 'summary:other', lastChangedSeq: 2 }]]);
-  assert.equal(presentedLeavesByIndex(first, forest, scope)[0], first.get('x'));
-  assert.equal(presentedLeavesByIndex(second, forest, scope)[0], second.get('x'));
+  const read = (leaves: typeof first) => leafTerms(inputs, forest, { maxTokens: 1, presentation: { currentSeq: 3, leaves } }).previous[0];
+  assert.equal(read(first), first.get('x'));
+  assert.equal(read(second), second.get('x'));
 });
 
 test('the presentation is read again for a sibling forest whose appended leaf has another id', () => {
@@ -414,15 +414,16 @@ test('the presentation is read again for a sibling forest whose appended leaf ha
       { id, sequence: 1, rawTokens: 50, currentResolution: 0, lockedByAgent: false, pinned: false, l1Id: undefined }],
     summaries: new Map(), recallPairTokens: new Map(), headChunkIds: new Set(), tailChunkIds: new Set(),
   });
-  const withY = CanonicalSummaryForest.derive(first, grow('y'));
-  const withW = CanonicalSummaryForest.derive(first, grow('w'));
+  const [y, w] = [grow('y'), grow('w')];
+  const withY = CanonicalSummaryForest.derive(first, y);
+  const withW = CanonicalSummaryForest.derive(first, w);
   assert.ok(withY && withW);
   assert.equal(withY.ownership, withW.ownership);
   const presentation = new Map([
     ['y', { level: 0, repHash: 'raw:y', lastChangedSeq: 1 }],
     ['w', { level: 0, repHash: 'raw:w', lastChangedSeq: 2 }],
   ]);
-  const scope = {};
-  assert.equal(presentedLeavesByIndex(presentation, withY, scope)[1], presentation.get('y'));
-  assert.equal(presentedLeavesByIndex(presentation, withW, scope)[1], presentation.get('w'));
+  const options = { maxTokens: 1, presentation: { currentSeq: 3, leaves: presentation } };
+  assert.equal(leafTerms(y, withY, options).previous[1], presentation.get('y'));
+  assert.equal(leafTerms(w, withW, options).previous[1], presentation.get('w'));
 });

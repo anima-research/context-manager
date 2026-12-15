@@ -2,7 +2,7 @@ import type { ChunkId } from './folding-strategy.js';
 import type { PickerInputs } from './picker.js';
 import { tailUnits } from './render-offsets.js';
 import { certifyCarriedLayout, type HysteresisCertificate } from './kv-unified-certificate.js';
-import { TerminalPolicyEvaluator } from './kv-unified-terminal.js';
+import { TerminalPolicyEvaluator, leafTerms } from './kv-unified-terminal.js';
 import { PackedDagSolver } from './kv-unified-packed.js';
 import { SubtreeMemoSolver, type SubtreeSolveStats } from './kv-unified-subtree.js';
 import {
@@ -700,17 +700,15 @@ export class ParetoKvUnifiedPolicySolver {
     const cacheSlope = policy.rewriteLambda > 0
       ? policy.rewriteLambda / policy.cacheScale
       : (2 * policy.cacheLambda * maxCache) / (policy.cacheScale ** 2);
-    const maxContinuity = this.leaves.reduce(
-      (total, leaf) => {
-        const previousLevel = options.presentation?.leaves.get(leaf.id)?.level ?? 0;
-        const maxDistance = Math.max(
-          1,
-          ...leaf.availableLevels.map((level) => Math.abs(level - previousLevel)),
-        );
-        return total + leaf.rawTokens * maxDistance;
-      },
-      0,
-    );
+    const { previous } = leafTerms(this.inputs, this.forest, options);
+    let maxContinuity = 0;
+    for (let i = 0; i < this.leaves.length; i++) {
+      const { availableLevels, rawTokens } = this.leaves[i];
+      const previousLevel = previous[i]?.level ?? 0;
+      let maxDistance = 1;
+      for (const level of availableLevels) maxDistance = Math.max(maxDistance, Math.abs(level - previousLevel));
+      maxContinuity += rawTokens * maxDistance;
+    }
     const continuitySlope =
       (2 * policy.continuityLambda * maxContinuity) / (policy.continuityScale ** 2);
     const rho =

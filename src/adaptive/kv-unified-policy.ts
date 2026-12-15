@@ -132,7 +132,13 @@ export const MAX_AGE_BAND_STEPS = 64;
  * per doubling: 2^(floor(log2(age) · steps) / steps). Ages below 1 and a
  * `steps` of 0 are returned as given. */
 export function bandedAge(age: number, steps: number): number {
-  if (!(steps > 0) || !(age >= 1) || !Number.isFinite(age)) return age;
+  return ageBand(age, steps).from;
+}
+
+/** The band `bandedAge` reads `age` in: the ages [from, to) all read as
+ * `from`. An age that is returned as given shares its band with no other. */
+function ageBand(age: number, steps: number): { from: number; to: number } {
+  if (!(steps > 0) || !(age >= 1) || !Number.isFinite(age)) return { from: age, to: age };
   // The octave the age falls in, then its band within the octave from the
   // table of fractional edges (every solve calls this three times per
   // leaf, so no pow per call). Floating-point: log2 of an age beside a
@@ -146,7 +152,7 @@ export function bandedAge(age: number, steps: number): number {
   const ratio = age / octave;
   let k = edges.length - 1;
   while (k > 0 && edges[k] > ratio) k--;
-  return octave * edges[k];
+  return { from: octave * edges[k], to: k + 1 < edges.length ? octave * edges[k + 1] : octave * 2 };
 }
 
 const bandEdgeTables = new Map<number, Float64Array>();
@@ -368,9 +374,7 @@ export class ExactKvUnifiedPolicySolver {
         fidelityLoss: candidate.fidelityLoss, budgetPenalty: candidate.budgetPenalty,
         cacheExcess, continuityExcess, score,
       };
-      Object.defineProperty(result, 'levels', { get: () => candidate.levels, enumerable: false });
-      Object.defineProperty(result, 'leafIds', { get: () => candidate.leafIds, enumerable: false });
-      matching.set(result, candidate.matchesPresentation);
+      matching.set(withLevels(result, candidate), candidate.matchesPresentation);
       return result as ExactPolicyCandidate;
     });
     const leafIds = this.orderedChunks.map((chunk) => chunk.id);
@@ -565,6 +569,14 @@ export function normalizePolicy(
   return policy;
 }
 
+/** An age weight and the ages [from, to) it holds over. */
+interface AgeWeight { readonly from: number; readonly to: number; readonly weight: number }
+
+function fidelityWeight(age: number, policy: KvUnifiedWelfarePolicy): AgeWeight {
+  const { from, to } = ageBand(age, policy.ageBandSteps);
+  return { from, to, weight: from ** (-policy.alpha) };
+}
+
 /** The level-independent factor of `fidelityLeafLoss`: the loss at level L is
  * exactly `fidelityLeafBase(...) * L` (same operations, same order). */
 export function fidelityLeafBase(
@@ -572,9 +584,9 @@ export function fidelityLeafBase(
   newestSequence: number,
   policy: KvUnifiedWelfarePolicy,
 ): number {
-  const age = bandedAge(Math.max(1, newestSequence - chunk.sequence + 1), policy.ageBandSteps);
+  const { weight } = fidelityWeight(Math.max(1, newestSequence - chunk.sequence + 1), policy);
   const salience = clamp(chunk.salience ?? 1, 0.2, 1);
-  return salience * age ** (-policy.alpha) * chunk.rawTokens;
+  return salience * weight * chunk.rawTokens;
 }
 
 export function fidelityLeafLoss(
@@ -584,6 +596,37 @@ export function fidelityLeafLoss(
   policy: KvUnifiedWelfarePolicy,
 ): number {
   return fidelityLeafBase(chunk, newestSequence, policy) * level;
+}
+
+function recencyWeight(midpointAgeTokens: number, policy: KvUnifiedWelfarePolicy): AgeWeight {
+  const halfLife = positive(policy.continuityRecencyHalfLifeTokens);
+  // With banding on, recency is the floor from eight half-lives out (the
+  // exact age, so the cutoff sits where it is documented rather than at the
+  // first band edge past it): the decayed share is about 2^-8 of the range
+  // there (the band just below the cutoff is read at its lower edge, so the
+  // step is about 1.5x that), and every band edge past it would re-price
+  // the old history for less.
+  const cutoff = policy.ageBandSteps > 0 ? 8 * halfLife : Infinity;
+  if (midpointAgeTokens >= cutoff) return { from: cutoff, to: Infinity, weight: policy.continuityRecencyFloor };
+  const { from, to } = ageBand(midpointAgeTokens, policy.ageBandSteps);
+  const weight = policy.continuityRecencyFloor + (1 - policy.continuityRecencyFloor) * 2 ** (-from / halfLife);
+  return { from, to: Math.min(to, cutoff), weight };
+}
+
+function stabilityWeight(exactTau: number, policy: KvUnifiedWelfarePolicy): AgeWeight {
+  // With banding on, stability is 1 for the first half of a half-life after
+  // a move and read at whole doublings of tau from there: a move resets tau
+  // for every leaf it touched at once, and finer bands would re-price that
+  // whole region on each of its next turns.
+  const stableHalfLife = positive(policy.continuityStableHalfLife);
+  const flat = policy.ageBandSteps > 0 ? stableHalfLife / 2 : 0;
+  const { from, to } = exactTau < flat ? { from: 0, to: flat } : ageBand(exactTau, policy.ageBandSteps > 0 ? 1 : 0);
+  const weight =
+    policy.continuityStableFloor +
+    (1 - policy.continuityStableFloor) *
+      2 ** (-from / stableHalfLife);
+  // A band that starts inside the flat half holds only from its end.
+  return { from: exactTau < flat ? 0 : Math.max(from, flat), to, weight };
 }
 
 /** The level-independent factor of `continuityLeafLoss` for a leaf with an
@@ -596,32 +639,42 @@ export function continuityLeafBase(
   midpointAgeTokens: number,
   policy: KvUnifiedWelfarePolicy,
 ): number {
-  const halfLife = positive(policy.continuityRecencyHalfLifeTokens);
-  const recencyAge = bandedAge(midpointAgeTokens, policy.ageBandSteps);
-  // With banding on, recency is the floor from eight half-lives out (the
-  // exact age, so the cutoff sits where it is documented rather than at the
-  // first band edge past it): the decayed share is about 2^-8 of the range
-  // there (the band just below the cutoff is read at its lower edge, so the
-  // step is about 1.5x that), and every band edge past it would re-price
-  // the old history for less.
-  const recency = policy.ageBandSteps > 0 && midpointAgeTokens >= 8 * halfLife
-    ? policy.continuityRecencyFloor
-    : policy.continuityRecencyFloor + (1 - policy.continuityRecencyFloor) * 2 ** (-recencyAge / halfLife);
-  // With banding on, stability is 1 for the first half of a half-life after
-  // a move and read at whole doublings of tau from there: a move resets tau
-  // for every leaf it touched at once, and finer bands would re-price that
-  // whole region on each of its next turns.
-  const stableHalfLife = positive(policy.continuityStableHalfLife);
-  const exactTau = Math.max(0, currentSeq - previous.lastChangedSeq);
-  const tau = policy.ageBandSteps > 0
-    ? (exactTau < stableHalfLife / 2 ? 0 : bandedAge(exactTau, 1))
-    : exactTau;
-  const stability =
-    policy.continuityStableFloor +
-    (1 - policy.continuityStableFloor) *
-      2 ** (-tau / stableHalfLife);
+  const recency = recencyWeight(midpointAgeTokens, policy).weight;
+  const stability = stabilityWeight(Math.max(0, currentSeq - previous.lastChangedSeq), policy).weight;
   const salience = clamp(chunk.salience ?? 1, 0.2, 1);
   return salience * chunk.rawTokens * recency * stability;
+}
+
+/** `fidelityLeafBase` and `continuityLeafBase` of every chunk in sequence
+ * order, bit for bit (0 continuity without an accepted entry). Neighbours
+ * mostly share a band, so each weight is worked out once per run of them. */
+export function leafLossBases(
+  chunks: readonly PickerInputs['chunks'][number][],
+  previous: readonly (PresentedLeaf | undefined)[],
+  currentSeq: number,
+  policy: KvUnifiedWelfarePolicy,
+): { fidelity: Float64Array; continuity: Float64Array } {
+  const fidelity = new Float64Array(chunks.length);
+  const continuity = new Float64Array(chunks.length);
+  const newest = chunks.at(-1)?.sequence ?? 0;
+  const holds = (run: AgeWeight, age: number): boolean => age >= run.from && age < run.to;
+  let decay: AgeWeight = { from: NaN, to: NaN, weight: NaN }, recency = decay, stability = decay;
+  let tokensAfter = 0;
+  for (let i = chunks.length - 1; i >= 0; i--) {
+    const chunk = chunks[i], entry = previous[i];
+    const salience = clamp(chunk.salience ?? 1, 0.2, 1);
+    const age = Math.max(1, newest - chunk.sequence + 1);
+    if (!holds(decay, age)) decay = fidelityWeight(age, policy);
+    fidelity[i] = salience * decay.weight * chunk.rawTokens;
+    const midpoint = tokensAfter + chunk.rawTokens / 2;
+    tokensAfter += chunk.rawTokens;
+    if (!entry) continue;
+    const tau = Math.max(0, currentSeq - entry.lastChangedSeq);
+    if (!holds(recency, midpoint)) recency = recencyWeight(midpoint, policy);
+    if (!holds(stability, tau)) stability = stabilityWeight(tau, policy);
+    continuity[i] = salience * chunk.rawTokens * recency.weight * stability.weight;
+  }
+  return { fidelity, continuity };
 }
 
 export function continuityLeafLoss(
@@ -677,6 +730,14 @@ export function comparePolicyCandidates(a: ExactPolicyCandidate, b: ExactPolicyC
   leafIds: readonly ChunkId[]): number {
   return a.score - b.score || a.renderedTokens - b.renderedTokens ||
     frontierSignature(a.frontier, leafIds).localeCompare(frontierSignature(b.frontier, leafIds));
+}
+
+/** Give a scored candidate its source's level vector, read when asked for and
+ * non-enumerable (results are compared structurally). */
+export function withLevels<T extends object>(result: T, source: UnscoredCandidate): T {
+  Object.defineProperty(result, 'levels', { get: () => source.levels, enumerable: false });
+  Object.defineProperty(result, 'leafIds', { get: () => source.leafIds, enumerable: false });
+  return result;
 }
 
 /** Attach the shared-frame scorer as a non-enumerable property: results are

@@ -130,6 +130,9 @@ export type MinimumTokenResult =
   | {
       readonly feasible: true;
       readonly floorTokens: number;
+      /** The cut as the level per leaf position. */
+      readonly levels: Uint32Array;
+      /** The same cut by leaf id, built when read. */
       readonly frontier: ReadonlyMap<ChunkId, number>;
     }
   | {
@@ -1815,12 +1818,13 @@ export class CanonicalSummaryForest {
       }
       variableTokens += cost;
     }
-    const frontier = new Map<ChunkId, number>();
-    const reconstructLeaf = (id: ChunkId): void => { frontier.set(id, 0); };
+    const levels = new Uint32Array(leaves.length);
+    const visited: number[] = [];
+    const assign = (at: number, level: number): void => { levels[at] = level; visited.push(at); };
     const reconstructChildren = (summary: CanonicalSummary, activeIds: readonly ChunkId[]): void => {
       if (activeIds.length === summary.leafIds.length) {
         for (const child of this.orderedChildren(summary)) {
-          if (child.kind === 'leaf') reconstructLeaf(child.id);
+          if (child.kind === 'leaf') assign(child.index, 0);
           else {
             const childSummary = this.summaryMap.get(child.id)!;
             if (childSummary.leafIds.length > 0) reconstructSummary(child.id, childSummary.leafIds);
@@ -1831,7 +1835,7 @@ export class CanonicalSummaryForest {
       const active = new Set(activeIds);
       for (const child of this.orderedChildren(summary)) {
         if (child.kind === 'leaf') {
-          if (active.has(child.id)) reconstructLeaf(child.id);
+          if (active.has(child.id)) assign(child.index, 0);
         } else {
           const childSummary = this.summaryMap.get(child.id)!;
           const childActive = childSummary.leafIds.filter((id) => active.has(id));
@@ -1843,10 +1847,11 @@ export class CanonicalSummaryForest {
       const summary = this.summaryMap.get(id)!;
       if ((isFull(id, activeIds) ? selectedFull : selectedPartial).get(keyOf(id, activeIds))) {
         const participants = participantsOf(summary, activeIds);
-        const ids = participants.ids();
-        for (const leafId of ids) frontier.set(leafId, summary.level);
+        const whole = participants.count === summary.leafIds.length;
+        const at = whole ? this.leafIndicesOf(summary) : participants.ids().map((leafId) => this.leafOf(leafId)!.index);
+        for (const index of at) assign(index, summary.level);
         if (participants.count !== activeIds.length) {
-          const participantSet = new Set(ids);
+          const participantSet = new Set(participants.ids());
           reconstructChildren(summary, activeIds.filter((leafId) => !participantSet.has(leafId)));
         }
       } else {
@@ -1854,19 +1859,21 @@ export class CanonicalSummaryForest {
       }
     };
     for (const root of this.roots) {
-      if (root.kind === 'leaf') reconstructLeaf(root.id);
+      if (root.kind === 'leaf') assign(this.leafOf(root.id)!.index, 0);
       else reconstructSummary(root.id, this.summaryMap.get(root.id)!.leafIds);
     }
     const floorTokens = this.fixedTokens + variableTokens;
+    let frontier: ReadonlyMap<ChunkId, number> | undefined;
+    const frontierOf = () => frontier ??= new Map(visited.map((at) => [leaves[at].id, levels[at]]));
     if (floorTokens > maxTokens) {
       return {
         feasible: false,
         floorTokens,
-        frontier,
+        get frontier() { return frontierOf(); },
         certificate: this.certificate('over-budget', floorTokens, maxTokens),
       };
     }
-    return { feasible: true, floorTokens, frontier };
+    return { feasible: true, floorTokens, levels, get frontier() { return frontierOf(); } };
   }
 
   private static constraintsFor(

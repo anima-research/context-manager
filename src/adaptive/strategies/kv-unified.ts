@@ -767,7 +767,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     // sources at that level (a pinned or locked leaf under it is a hole the
     // cut renders through the children).
     const leafIds = inputs.chunks.map((chunk) => chunk.id);
-    const frontier = (joint.bestUnder
+    const cut = joint.bestUnder
       ? joint.bestUnder(cacheFloor, continuityFloor)
       : joint.candidates.reduce((winner, c) => {
           const value = policyScore(c.fidelityLoss, c.budgetPenalty, c.cacheChurn, c.continuityLoss, cacheFloor, continuityFloor, policy, multiplier);
@@ -778,10 +778,13 @@ export class KvUnifiedStrategy implements FoldingSolver {
           const after = tokens > 0 || (tokens === 0 &&
             frontierSignature(c.frontier, leafIds).localeCompare(frontierSignature(winner.candidate.frontier, leafIds)) >= 0);
           return after ? winner : { score: value, candidate: c };
-        }, { score: Infinity, candidate: joint.selected }).candidate
-    ).frontier;
-    const used = new Set(candidates.filter((candidate) => candidate.forestSourceIds.some((sourceId) =>
-      whatIf.base.summary(sourceId)?.leafIds.some((leafId) => frontier.get(leafId) === candidate.level))));
+        }, { score: Infinity, candidate: joint.selected }).candidate;
+    // Both forests hold the same chunks, so a leaf has one position in both.
+    const levels = cut.levels ?? whatIf.base.orderedLeaves().map((leaf) => cut.frontier.get(leaf.id));
+    const used = new Set(candidates.filter((candidate) => candidate.forestSourceIds.some((sourceId) => {
+      const source = whatIf.base.summary(sourceId);
+      return source && whatIf.base.leafIndicesOf(source).some((at) => levels[at] === candidate.level);
+    })));
     const approximate = Boolean(
       joint.propagation &&
       (!joint.propagation.approximationBounded || joint.propagation.approximationScoreErrorBound > 0),
