@@ -243,24 +243,16 @@ function bumpEditVersion(store: object, stateId: string): void {
   m.set(stateId, (m.get(stateId) ?? 0) + 1);
 }
 
-/** The engine's string length limit (V8 0x1fffffe8 code units, JSC 2^31 - 1);
- *  a UTF-8 byte count never undercounts it. */
-const MAX_PARSED_STATE_BYTES = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined' ? 2 ** 31 - 1 : 0x1fffffe8;
-
 /**
  * A whole slot's value, as getStateJson returns it, parsed from its raw bytes
- * (getState). getStateJson's native Value tree and per-field napi conversion
- * was about 30% slower and held 0.8 GB more on a 276k-message slot. Falls back
- * to getStateJson without getState, past the string limit, or on invalid JSON.
+ * by JSON.parse, which is faster than getStateJson's field-by-field conversion.
+ * Whatever that can't read, such as a slot past the engine's string limit,
+ * getStateJson reads.
  */
 export function readWholeStateJson(store: JsStore, stateId: string): unknown {
-  const raw = (store as { getState?: (id: string) => Buffer | null }).getState;
-  if (typeof raw !== 'function') return store.getStateJson(stateId);
-  const bytes = raw.call(store, stateId);
-  if (bytes === null || bytes === undefined) return null;
-  if (bytes.length === 0 || bytes.length > MAX_PARSED_STATE_BYTES) return store.getStateJson(stateId);
   try {
-    return JSON.parse(bytes.toString('utf8'));
+    const bytes = store.getState(stateId);
+    return bytes && JSON.parse(bytes.toString('utf8'));
   } catch {
     return store.getStateJson(stateId);
   }
