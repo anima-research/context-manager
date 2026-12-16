@@ -117,6 +117,9 @@ if (phase === 'make-folded') {
     out(row);
     process.exit(0);
   }
+  let wholeReads = 0;
+  const whole = store.getStateJson;
+  store.getStateJson = function (id) { if (id === SUMMARIES) wholeReads++; return whole.call(this, id); };
   const before = log();
   const t = now();
   cm.retractRows([rows[100]]);
@@ -126,9 +129,11 @@ if (phase === 'make-folded') {
   const tenPeakMB = peak();
   const logMB = mb(log() - before);
   const settled = memory();
+  for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
+  const turned = memory();
   cm.close();
   rmSync(copy, { recursive: true, force: true });
-  out({ openPeakMB, onePeakMB, tenPeakMB, afterGc: settled, oneRemovalMs: round(oneMs), logMBForTen: logMB });
+  out({ openPeakMB, onePeakMB, tenPeakMB, wholeReads, afterGc: settled, afterTurnsAndGc: turned, oneRemovalMs: round(oneMs), logMBForTen: logMB });
 } else if (phase === 'make-history') {
   const cm = await ContextManager.open({ path: storePath, strategy: new PassthroughStrategy() });
   for (let i = 0; i < Number(arg); i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + `word${i % 97} `.repeat(220))]);

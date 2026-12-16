@@ -16,32 +16,28 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.12.0'
-      - name: Build main and both PRs
+      - name: Build main, 531 alone, 532, and 532 with each candidate read
         run: |
-          for b in main:72f5d9f letgo:331f08375f76aa91dd37c8665d016c5bb53108be; do
+          H=331f08375f76aa91dd37c8665d016c5bb53108be
+          for b in main:72f5d9f only531:8b6896d7116afa90d93154d322633d7324846151 pr532:$H plain:$H held:$H; do
             git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
-            (cd "/tmp/b/${b%%:*}" && npm ci --silent)
           done
-      - name: The neighbour test fails without the length check
-        run: |
-          git worktree add --detach /tmp/b/unchecked 331f08375f76aa91dd37c8665d016c5bb53108be
-          cd /tmp/b/unchecked
           python3 - <<'PY'
-          p = 'src/strategies/autobiographical.ts'; s = open(p).read()
-          a = ' && this.store!.getStateLen(stateId) === mirror.length'
-          assert s.count(a) == 1
-          open(p, 'w').write(s.replace(a, ''))
+          a = 'const stored = this.readPersistedSummariesShared();'
+          for name, b in (('plain', 'const stored = this.store?.getStateJson(this.summariesStateId);'), ('held', 'const stored = this.readStoredSummaries();')):
+              p = f'/tmp/b/{name}/src/strategies/autobiographical.ts'; s = open(p).read()
+              assert s.count(a) == 3, s.count(a)
+              open(p, 'w').write(s.replace(a, b))
           PY
-          npm ci --silent
-          if node dist/test/unfold-half-write.test.js > /tmp/unchecked.log 2>&1; then echo 'MUTATION: passed, so the test is no good'; exit 1; fi
-          grep -E '^ *not ok' /tmp/unchecked.log | sed 's/^/MUTATION: /'
+          for b in main only531 pr532 plain held; do (cd "/tmp/b/$b" && npm ci --silent); done
       - name: Measure
         run: |
           set -euo pipefail
           n() { node --expose-gc --max-old-space-size=8000 tmp-numbers/numbers.mjs "$@" | tee -a /tmp/results.jsonl; }
           n make-folded /tmp/b/main /tmp/folded 3000
-          for i in 1 2 3; do for b in main letgo; do n letgo /tmp/b/$b /tmp/folded 150; n letgo /tmp/b/$b /tmp/folded 1500 onecall; done; done
+          for b in main only531 pr532 plain held; do n letgo /tmp/b/$b /tmp/folded 150; done
           n inflate /tmp/b/main /tmp/folded 286
-          for i in 1 2; do for b in main letgo; do n peak /tmp/b/$b /tmp/folded; done; done
+          for i in 1 2; do for b in main only531 pr532 plain held; do n peak /tmp/b/$b /tmp/folded; done; done
+          for b in only531 pr532 plain held; do n peak /tmp/b/$b /tmp/folded compress; done
       - if: always()
         run: cat /tmp/results.jsonl >> "$GITHUB_STEP_SUMMARY" || true
