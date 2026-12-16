@@ -54,7 +54,7 @@ class Probe extends AutobiographicalStrategy {
     this.setSummaries(unmerged);
     return this.contiguousMergeCandidates(unmerged, threshold);
   }
-  index(): Map<string, number> {
+  index(): ReadonlyMap<string, number> {
     return this.mergePositionIndex();
   }
   demand(level: number, first: string, last: string): void {
