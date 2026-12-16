@@ -228,7 +228,7 @@ describe('KnowledgeStrategy', () => {
       manager.addMessage('User', [{ type: 'text', text: 'That makes sense. And Y?' }]);
       manager.addMessage('Claude', [{ type: 'text', text: 'Y connects to X through...' }]);
 
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 30; i++) {
         manager.addMessage('User', [{ type: 'text', text: `Padding ${i} ${'x'.repeat(20)}` }]);
       }
 
@@ -314,6 +314,7 @@ describe('KnowledgeStrategy', () => {
       manager.addMessage('Claude', [{ type: 'text', text: 'Saved. Now a draft.' }]);
       manager.addMessage('User', [{ type: 'text', text: 'Go ahead' }]);
       call('tu2', 'note_save_draft');
+      call('tu3', 'find_papers'); // research, so the draft's chunk closes
       for (let i = 0; i < 8; i++) {
         manager.addMessage('User', [{ type: 'text', text: `Padding ${i} ${'x'.repeat(20)}` }]);
       }
@@ -382,6 +383,10 @@ describe('KnowledgeStrategy', () => {
       manager.addMessage('Claude', [{ type: 'text', text: 'Based on the research, I conclude...' }]);
       manager.addMessage('User', [{ type: 'text', text: 'Makes sense' }]);
       manager.addMessage('Claude', [{ type: 'text', text: 'Furthermore...' }]);
+
+      // Research again, which closes the synthesis chunk
+      manager.addMessage('Claude', [{ type: 'tool_use', id: 'tu3', name: 'mcpl:search', input: {} }]);
+      manager.addMessage('User', [{ type: 'tool_result', toolUseId: 'tu3', content: 'Result 3' }]);
 
       // Pad to push out of recent
       for (let i = 0; i < 6; i++) {
@@ -664,7 +669,7 @@ describe('KnowledgeStrategy', () => {
       manager.close();
     });
 
-    it('a last run of one message in the compressible span becomes a chunk', async () => {
+    it('the last run in the compressible span is no chunk while it can grow, and is sent raw', async () => {
       cleanup();
       const strategy = new KnowledgeStrategy({ targetChunkTokens: 200, recentWindowTokens: 50, ...names });
       const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy });
@@ -675,12 +680,46 @@ describe('KnowledgeStrategy', () => {
       manager.addMessage('User', [{ type: 'text', text: 'ok' }]);
       manager.addMessage('Claude', [{ type: 'text', text: 'ok' }]);
 
-      await manager.compile();
+      const { messages } = await manager.compile();
       const chunks = getStrategyState(strategy).chunks;
-      assert.deepStrictEqual(chunks[0]?.messages.length, 2, 'premise: the call and its result close a chunk at the phase change');
-      const holding = chunks.filter((c) => c.messages.some((m: any) => m.id === last));
-      assert.deepStrictEqual(holding.map((c) => c.messages.length), [1]);
+      assert.deepStrictEqual(chunks.map((c) => c.messages.length), [2], 'the call and its result close a chunk at the phase change');
+      assert.ok(!chunks[0]!.messages.some((m: any) => m.id === last));
+      assert.ok(messages.some((m) => m.content.some((b) => b.type === 'text' && b.text.includes('What the search shows'))), 'the last run is sent');
       manager.close();
+    });
+
+    it('tool calls summarized as they arrive go into full chunks, each call with its result', async () => {
+      cleanup();
+      const membrane = {
+        complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: 'Summary' }] }),
+      };
+      const strategy = new KnowledgeStrategy({
+        targetChunkTokens: 100, headWindowTokens: 0, recentWindowTokens: 50, mergeThreshold: 99,
+        autoTickOnNewMessage: false, compressionModel: 'test-model', ...names,
+      });
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane: membrane as any });
+      manager.setToolDefinitions([{ name: 'find_papers', description: 'search', inputSchema: { type: 'object' } }] as never);
+      try {
+        const ids: string[] = [];
+        const add = async (participant: string, block: ContentBlock) => {
+          ids.push(manager.addMessage(participant, [block]));
+          for (let i = 0; i < 50 && !manager.isReady(); i++) await manager.tick();
+          assert.ok(manager.isReady(), 'premise: compression finished before the next message');
+        };
+        for (let i = 0; i < 20; i++) {
+          await add('Claude', { type: 'tool_use', id: `tu${i}`, name: 'find_papers', input: {} });
+          await add('User', { type: 'tool_result', toolUseId: `tu${i}`, content: `Result ${i} ${'x'.repeat(150)}` });
+        }
+        const spans = manager.getSummariesInRange({ level: 1 }).map((s) => s.sourceIds);
+        assert.ok(spans.length >= 3, `premise: several summaries (${spans.length})`);
+        const covered = spans.flat();
+        assert.deepStrictEqual(covered, ids.slice(0, covered.length), 'the summaries cover the oldest messages in order, with no gap and none twice');
+        for (const span of spans) {
+          assert.ok(span.length % 2 === 0 && span.length >= 6, `a summary covers several whole calls (${span.length} messages)`);
+        }
+      } finally {
+        manager.close();
+      }
     });
 
     it('persists no chunk records, including on reopening a store with summaries', async () => {
@@ -967,7 +1006,7 @@ describe('KnowledgeStrategy defaults and options', () => {
           path: TEST_STORE_PATH, strategy: new KnowledgeStrategy(mergeConfig), membrane,
         });
         try {
-          addDialogue(first, seed);
+          addDialogue(first, seed + 1); // the last closes the pair before it
           await first.compile();
           await settle(first);
           assert.equal(first.getSummariesInRange({ level: 1 }).length, 1, 'premise: one L1 before reopening');
@@ -979,7 +1018,7 @@ describe('KnowledgeStrategy defaults and options', () => {
       const strategy = new MergeProbe(mergeConfig);
       const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane });
       try {
-        const appended = addDialogue(manager, 8);
+        const appended = addDialogue(manager, 9);
         await manager.compile();
         const offered = new Set<string>();
         await settle(manager, () => {
@@ -1060,6 +1099,7 @@ describe('KnowledgeStrategy defaults and options', () => {
         first.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: 'Dialogue ' + 'word '.repeat(60) }]));
       const call = first.addMessage('Claude', [{ type: 'tool_use', id: 'search', name: 'mcpl:search', input: {} }]);
       const result = first.addMessage('User', [{ type: 'tool_result', toolUseId: 'search', content: 'Result ' + 'word '.repeat(60) }]);
+      first.addMessage('Claude', [{ type: 'text', text: 'Found it.' }]); // closes the research chunk
       await first.compile();
       await settle(first);
       const l1s = first.getSummariesInRange({ level: 1 });

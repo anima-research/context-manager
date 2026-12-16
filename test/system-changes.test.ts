@@ -35,7 +35,7 @@ import {
 } from '../src/index.js';
 import { jsonTokenEstimator } from '../src/message-store.js';
 import { wellFormedContent } from '../src/well-formed-content.js';
-import type { CompileResult, ContextStrategy, StoredMessage, TokenBudget } from '../src/types/index.js';
+import type { CompileResult, ContextStrategy, StoredMessage, SummaryEntry, TokenBudget } from '../src/types/index.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'cm-system-changes-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -664,7 +664,7 @@ describe('the autobiographical strategy and a system change', () => {
     });
     const cm = await open(strategy, membrane);
     const ids: string[] = [];
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 34; i++) {
       ids.push(i === 22 ? cm.addMessage('Harness', [change()]) : cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`M-${i} ${'word '.repeat(30)}`)]));
     }
     const chunks = (): Array<{ messages: Array<{ id: string }>; compressed: boolean }> =>
@@ -674,11 +674,27 @@ describe('the autobiographical strategy and a system change', () => {
     const compressed = chunks().filter((c) => c.compressed).map(span);
     assert.ok(compressed.some((s) => s.endsWith(ids[21]!)) && compressed.some((s) => s.startsWith(ids[23]!)), 'setup: the chunks either side of the change are compressed');
     cm.removeMessage(ids[22]!);
-    for (let i = 30; i < 45; i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`M-${i} ${'word '.repeat(30)}`)]);
+    for (let i = 34; i < 49; i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`M-${i} ${'word '.repeat(30)}`)]);
     await settle(cm, requests);
     for (const s of compressed) assert.ok(chunks().map(span).includes(s), 'each compressed chunk keeps its span');
     assert.ok(chunks().slice(0, -1).every((c) => c.compressed), `every chunk but the newest is compressed: ${chunks().map((c) => (c.compressed ? 'C' : 'u')).join('')}`);
   });
+
+  /** Dialogue, then a call that ends a summary, as stores written before the last run was left out of the chunks hold. Returns the call's id. */
+  async function summaryEndingAtCall(cm: ContextManager, strategy: KnowledgeStrategy, requests: unknown[]): Promise<string> {
+    const ids: string[] = [];
+    for (let i = 0; i < 9; i++) ids.push(cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`M-${i} ${'word '.repeat(30)}`)]));
+    ids.push(cm.addMessage('Claude', [text('calling'), { type: 'tool_use', id: 't1', name: 'read', input: {} } as ContentBlock]));
+    await settle(cm, requests);
+    const covered = new Set(cm.getSummariesInRange({ level: 1 }).flatMap((s) => s.sourceIds));
+    const rest = ids.filter((id) => !covered.has(id));
+    assert.ok(covered.size > 0 && rest.length > 1, 'setup: the last run, which ends at the call, is in no summary yet');
+    (strategy as unknown as { pushSummary(s: SummaryEntry): void }).pushSummary({
+      id: 'L1-90', level: 1, content: 'an early summary', tokens: 10, sourceLevel: 0, sourceIds: rest,
+      sourceRange: { first: rest[0]!, last: rest.at(-1)! }, created: 1,
+    });
+    return rest.at(-1)!;
+  }
 
   it('KnowledgeStrategy: a summary ending at an unanswered call doesn\'t part the call from the result that comes after it', async () => {
     const { requests, membrane } = recordingMembrane();
@@ -687,12 +703,9 @@ describe('the autobiographical strategy and a system change', () => {
       minChunkCharsForLLM: 0, summaryParticipant: 'Claude', mergeThreshold: 1000,
     });
     const cm = await open(strategy, membrane);
-    for (let i = 0; i < 9; i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`M-${i} ${'word '.repeat(30)}`)]);
-    const use = cm.addMessage('Claude', [text('calling'), { type: 'tool_use', id: 't1', name: 'read', input: {} } as ContentBlock]);
-    await settle(cm, requests);
+    const use = await summaryEndingAtCall(cm, strategy, requests);
     const chunks = (): Array<{ messages: Array<{ id: string }>; compressed: boolean }> =>
       (strategy as unknown as { chunks: Array<{ messages: Array<{ id: string }>; compressed: boolean }> }).chunks;
-    assert.ok(chunks().some((c) => c.compressed && c.messages.at(-1)!.id === use), 'setup: a summary ends at the call');
     const result = cm.addMessage('User', [{ type: 'tool_result', toolUseId: 't1', content: 'read it' } as ContentBlock]);
     await cm.compile(BIG);
     assert.ok(!chunks().some((c) => c.messages.at(-1)!.id === use), 'no chunk ends at the call now that its result follows it');
@@ -714,12 +727,9 @@ describe('the autobiographical strategy and a system change', () => {
       minChunkCharsForLLM: 0, summaryParticipant: 'Claude', mergeThreshold: 1000,
     });
     const cm = await open(strategy, membrane);
-    for (let i = 0; i < 9; i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`M-${i} ${'word '.repeat(30)}`)]);
-    const use = cm.addMessage('Claude', [text('calling'), { type: 'tool_use', id: 't1', name: 'read', input: {} } as ContentBlock]);
-    await settle(cm, requests);
+    const use = await summaryEndingAtCall(cm, strategy, requests);
     const chunks = (): Array<{ messages: Array<{ id: string }>; compressed: boolean }> =>
       (strategy as unknown as { chunks: Array<{ messages: Array<{ id: string }>; compressed: boolean }> }).chunks;
-    assert.ok(chunks().some((c) => c.compressed && c.messages.at(-1)!.id === use), 'setup: a summary ends at the call');
     // No result comes; the conversation goes on.
     const after = cm.addMessage('User', [text(`never mind ${'word '.repeat(30)}`)]);
     await cm.compile(BIG);

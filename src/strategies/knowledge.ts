@@ -207,20 +207,10 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       currentPhase = phase;
     }
 
-    // Final remaining chunk (minimum 1 message to avoid silent drops)
-    if (currentChunk.length >= 1 && currentPhase) {
-      const chunk = this.createChunk(
-        this.chunks.length,
-        chunkFilteredStart,
-        messagesToChunk.length,
-        currentChunk,
-        currentTokens,
-        existingCompressed
-      );
-      chunk.phaseType = currentPhase;
-      this.chunks.push(chunk);
-      if (!chunk.compressed) this.compressionQueue.push(chunk.index);
-    }
+    // The last run can still grow, so it is no chunk yet: summarized as it
+    // grows, it would take a summary for every few messages, and could part a
+    // call from its result. A run a summary already covers some of stays one.
+    if (currentChunk.some((m) => coveredBy.has(m.id))) closeAt(messagesToChunk.length);
   }
 
   // ============================================================================
