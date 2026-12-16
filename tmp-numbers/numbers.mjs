@@ -134,6 +134,103 @@ if (phase === 'make-folded') {
   cm.close();
   rmSync(copy, { recursive: true, force: true });
   out({ openPeakMB, onePeakMB, tenPeakMB, wholeReads, afterGc: settled, afterTurnsAndGc: turned, oneRemovalMs: round(oneMs), logMBForTen: logMB });
+} else if (phase === 'merges') {
+  // What a landed merge writes, five times: the new summary, then a mark on each of its six sources, in one job.
+  const { execFileSync } = await import('node:child_process');
+  const copy = `${storePath}-${process.pid}`;
+  cpSync(storePath, copy, { recursive: true });
+  const strategy = new AutobiographicalStrategy({ ...FOLDING, mergeThreshold: 6 });
+  // Every whole read while opening and in the first two compiles, by state and by the code that asked.
+  const seen = {};
+  const plainRead = JsStore.prototype.getStateJson;
+  JsStore.prototype.getStateJson = function (id) {
+    const names = [...new Error().stack.matchAll(/at (?:async )?(?:[\w$]+\.)?([\w$]+) \([^)]*dist\/src/g)].map((x) => x[1]);
+    const key = `${id.split(/[/:]/).pop()} < ${names.find((x) => !/^read\w*Summar/.test(x)) ?? 'other'}`;
+    seen[key] = (seen[key] ?? 0) + 1;
+    return plainRead.call(this, id);
+  };
+  const cm = await ContextManager.open({ path: copy, namespace: 'agent', strategy, membrane });
+  const store = cm.getStore();
+  let wholeReads = 0;
+  const read = store.getStateJson;
+  store.getStateJson = function (id) { if (id === SUMMARIES) wholeReads++; return read.call(this, id); };
+  const turns = async () => { for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done)); };
+  const look = () => {
+    const m = process.memoryUsage();
+    const row = { rss: round(m.rss / 1e6, 0), heap: round(m.heapUsed / 1e6, 0) };
+    if (process.platform !== 'darwin') return row;
+    for (const line of execFileSync('sudo', ['vmmap', '-summary', String(process.pid)], { encoding: 'utf8', maxBuffer: 1 << 26 }).split('\n')) {
+      const whole = /^(Physical footprint(?: \(peak\))?):\s+(\S+)/.exec(line);
+      if (whole) row[whole[1]] = whole[2];
+      // Virtual, resident, dirty, swapped.
+      const region = /^(MALLOC_\w+(?: \(\w+\))?|WebKit Malloc|JS VM Gigacage)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)/.exec(line);
+      if (region && /[MG]$/.test(region[2])) row[region[1]] = region.slice(2).join(' ');
+    }
+    return row;
+  };
+  await turns();
+  out({ at: 'open', platform: process.platform, reads: { ...seen }, ...look() });
+  for (let i = 1; i <= 2; i++) {
+    for (const key of Object.keys(seen)) delete seen[key];
+    const t = now();
+    await cm.compile();
+    out({ at: `compile ${i}`, ms: round(now() - t, 0), reads: { ...seen }, ...look() });
+  }
+  JsStore.prototype.getStateJson = plainRead;
+  if (arg === 'whole') {
+    // Real merges of six, made due by new messages right after an open. Which code reads the whole list, and what each tick leaves.
+    const by = {};
+    store.getStateJson = function (id) {
+      if (id === SUMMARIES) {
+        const names = [...new Error().stack.matchAll(/at (?:async )?(?:[\w$]+\.)?([\w$]+) \([^)]*autobiographical/g)].map((x) => x[1]);
+        const name = names.find((x) => !/^read\w*Summar/.test(x)) ?? 'other';
+        by[name] = (by[name] ?? 0) + 1;
+      }
+      return read.call(this, id);
+    };
+    const above = () => strategy.summaries.filter((x) => x.level > 1).length;
+    for (let i = 0; i < 36; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`NEW${i} ` + 'word '.repeat(60))])]);
+    let merges = above();
+    for (let ticks = 1; ticks < 200 && !cm.isReady(); ticks++) {
+      const t = now();
+      await cm.tick();
+      const landed = above() - merges;
+      merges += landed;
+      out({ tick: ticks, ms: round(now() - t, 0), landed, reads: { ...by }, ...(landed ? look() : { rss: round(process.memoryUsage().rss / 1e6, 0) }) });
+      for (const key of Object.keys(by)) delete by[key];
+    }
+    await new Promise((done) => setTimeout(done, 3000));
+    out({ at: 'after 3 s', ready: cm.isReady(), ...look() });
+    if (typeof Bun === 'undefined') globalThis.gc(); else Bun.gc(true);
+    await new Promise((done) => setTimeout(done, 1000));
+    out({ at: 'collected', ...look() });
+    cm.close();
+    rmSync(copy, { recursive: true, force: true });
+    process.exit(0);
+  }
+  for (let m = 0; m < 5; m++) {
+    const sources = strategy.summaries.slice(m * 6, m * 6 + 6);
+    const entry = { ...strategy.summaries[0], id: `L2-${90000 + m}`, level: 2, sourceLevel: 1, sourceIds: sources.map((x) => x.id) };
+    delete entry.mergedInto; delete entry.parentId;
+    const readsBefore = wholeReads, t = now();
+    strategy.pushSummary(entry);
+    if (build.endsWith('once')) { const stored = store.getStateJson(SUMMARIES); for (const source of sources) strategy.setMergedInto(source, entry.id, stored); }
+    else for (const source of sources) strategy.setMergedInto(source, entry.id);
+    const ms = round(now() - t, 0);
+    const inJob = look();
+    await turns();
+    const turned = round(process.memoryUsage().rss / 1e6, 0);
+    await new Promise((done) => setTimeout(done, 3000));
+    out({ merge: m + 1, ms, wholeReads: wholeReads - readsBefore, inJob, rssAfterTurns: turned, after3s: look() });
+  }
+  if (typeof Bun === 'undefined') globalThis.gc(); else Bun.gc(true);
+  await turns();
+  await new Promise((done) => setTimeout(done, 1000));
+  const collected = look();
+  const marked = store.getStateJson(SUMMARIES).filter((x) => /^L2-9000\d$/.test(x.mergedInto ?? '')).length;
+  out({ at: 'collected', marked, ...collected });
+  cm.close();
+  rmSync(copy, { recursive: true, force: true });
 } else if (phase === 'make-history') {
   const cm = await ContextManager.open({ path: storePath, strategy: new PassthroughStrategy() });
   for (let i = 0; i < Number(arg); i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + `word${i % 97} `.repeat(220))]);
