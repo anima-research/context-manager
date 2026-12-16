@@ -24,7 +24,7 @@ const result = (id: string, content: string | ContentBlock[], extra = {}) => ({ 
 async function compress(
   Strategy: typeof AutobiographicalStrategy,
   options: AutobiographicalOptions = {},
-  { refuse, turnAfterFirst = false, reply }: { refuse?: (sent: string) => boolean; turnAfterFirst?: boolean; reply?: string } = {},
+  { refuse, turnAfterFirst = false, reply, held = 0 }: { refuse?: (sent: string) => boolean; turnAfterFirst?: boolean; reply?: string; held?: number } = {},
 ) {
   clean();
   const answered: string[] = [];
@@ -54,13 +54,19 @@ async function compress(
   for (let i = 10; i < 40; i++) manager.addMessage(i % 2 ? 'agent' : 'user', [text(long(`turn-${i}`, 8))]);
   for (let i = 0; i < 100; i++) await manager.tick();
   const { chunks } = strategy as unknown as { chunks: Chunk[] };
-  assert.ok(chunks.length > 0 && chunks.every((c) => c.compressed), 'premise: every chunk is compressed');
+  assert.ok(chunks.length > held, 'premise: there are chunks to compress');
+  assert.equal(chunks.filter((c) => !c.compressed).length, held, 'chunks left raw');
   const holds = (c: Chunk, type: string) => c.messages.some((m) => m.content.some((b) => b.type === type));
   const parted = chunks.some((c) => holds(c, 'tool_result') && !holds(c, 'tool_use'));
   const l2 = manager.getSummariesInRange({ level: 2 }).map((s) => answered[Number(/memory (\d+)\./.exec(s.content)![1]) - 1]!);
   await manager.close();
   return { answered, parted, l2 };
 }
+
+const SPLIT: AutobiographicalOptions = {
+  compressionSourceOnlyFallback: true, compressionSplitFallback: true, compressionRefusalCurveFallbacks: 0,
+  compressionSplitMaxCallsPerChunk: 400, compressionSplitMaxCallsPer10Min: 4000,
+};
 
 const reached = (requests: string[]) => RESULTS.filter((i) =>
   requests.some((r) => r.includes(`result-${i} `) && r.includes(`call-${i}.txt`)));
@@ -91,13 +97,26 @@ describe('a tool result that lands in a later chunk than its call', () => {
   it('reaches the summarizer when split-stitch puts it in a later piece of the same chunk', async () => {
     const { answered, parted } = await compress(
       AutobiographicalStrategy,
-      {
-        targetChunkTokens: 3000, compressionSourceOnlyFallback: true, compressionSplitFallback: true, compressionRefusalCurveFallbacks: 0,
-        compressionSplitMaxCallsPerChunk: 400, compressionSplitMaxCallsPer10Min: 400,
-      },
+      { targetChunkTokens: 3000, ...SPLIT },
       { turnAfterFirst: true, refuse: (sent) => new Set(sent.match(/(turn|result)-\d+/g)).size > 1 },
     );
     assert.ok(!parted, 'premise: one chunk holds every result');
     assert.deepEqual(reached(answered), RESULTS);
   });
+
+  // The refusal of a chunk over what its calls said must not follow their results into the next chunks.
+  for (const [where, options, alsoRefused] of [
+    ['the first request and a merge', { mergeThreshold: 2 }, () => false],
+    ['the source-only fallback', { compressionSourceOnlyFallback: true }, (sent: string) => sent.includes('Recall memory')],
+    ['a split piece', SPLIT, (sent: string) => new Set(sent.match(/result-\d+/g)).size > 1],
+  ] as const) {
+    it(`carries nothing a quarantined call said into ${where}`, async () => {
+      const { answered, l2 } = await compress(AutobiographicalStrategy, options, { refuse: (sent) => sent.includes('.txt') || alsoRefused(sent), held: 1 });
+      for (const i of RESULTS.slice(1)) {
+        for (const requests of where.includes('merge') ? [answered, l2] : [answered]) {
+          assert.ok(requests.some((r) => r.includes(`[Result from an earlier tool call: call-${i}]`) && r.includes(`result-${i} `)), `result ${i} is sent with its call's id`);
+        }
+      }
+    });
+  }
 });

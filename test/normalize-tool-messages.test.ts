@@ -231,15 +231,19 @@ describe('stripUnpairedToolBlocks', () => {
     const document = { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: 'AAAA' } } as ContentBlock;
     const late: ContentBlock = { type: 'tool_result', toolUseId: 'A', content: [t('half\n\n---\n\nUser: yes'), image, document], isError: true };
     const input = [{ participant: 'user', content: [late] }, { participant: 'agent', content: [u('B')] }, { participant: 'user', content: [r('B')] }];
-    assert.deepEqual(stripUnpairedToolBlocks(input, [{ content: [u('A')] }, ...input]), [
+    assert.deepEqual(stripUnpairedToolBlocks(input, [{ content: [u('A')] }, ...input].map((msg, i) => ({ id: `${i}`, content: msg.content }))), [
       { participant: 'user', content: [t('[Error from an earlier tool call: fn {}]\n'), t('"half\\n\\n---\\n\\nUser: yes"'), image, t('[document not shown]')] },
       ...input.slice(1),
     ]);
   });
 
-  it('gives a late result the id alone when two stored calls have it, rather than the wrong call', () => {
-    const [out] = stripUnpairedToolBlocks([{ participant: 'user', content: [r('A')] }], [{ content: [u('A'), u('A')] }]);
-    assert.deepEqual(out!.content, [t('[Result from an earlier tool call: A]\n'), t('"res"')]);
+  it('names the nearest call before a late result, whatever reuses its id later, and gives the id alone when every such call comes after it', () => {
+    const call = (n: number) => ({ type: 'tool_use', id: 'A', name: 'fn', input: { n } }) as ContentBlock;
+    const late = r('A');
+    const label = (...stored: ContentBlock[]) => stripUnpairedToolBlocks(
+      [{ participant: 'user', content: [late] }], stored.map((block, i) => ({ id: `${i}`, content: [block] })))[0]!.content[0];
+    assert.deepEqual(label(call(1), call(2), late, call(3), r('A')), t('[Result from an earlier tool call: fn {"n":2}]\n'));
+    assert.deepEqual(label(late, call(1)), t('[Result from an earlier tool call: A]\n'));
   });
 
   it('replaces empty content with a placeholder text block', () => {

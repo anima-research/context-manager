@@ -12730,7 +12730,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // (rebuildChunks tries to avoid this, but covers only the most common
       // case). The API rejects any tool_use that isn't immediately followed
       // by its tool_result, and any tool_result that doesn't follow a use.
-      const cleaned = stripUnpairedToolBlocks(collapsed, allMessages);
+      const cleaned = stripUnpairedToolBlocks(collapsed, allMessages, quarantinedIds);
 
       return { llmMessages, sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped };
     };
@@ -12919,6 +12919,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const sourceOnlyCleaned = stripUnpairedToolBlocks(
         this.collapseConsecutiveMessages(splitMixedToolMessages(sourceOnlyFallbackMessages)),
         allMessages,
+        quarantinedIds,
       );
       const sourceOnlyFallbackWireMessages = sourceOnlyCleaned
         .map(m => ({ participant: m.participant, content: stripEmptyTextBlocks(m.content) }))
@@ -14411,7 +14412,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               ...subset.map((m) => ({ participant: m.participant, content: compressionInputContent(m.content) })),
               { participant: 'Context Manager', content: [{ type: 'text', text: this.applyIdentityReminder(this.getCompressionInstruction(chunk, target), this.chunkIsWitnessed(chunk)) }] as ContentBlock[] },
             ];
-            const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)), allMessages);
+            const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)), allMessages, quarantinedIds);
             // runAttempt prepares this request before dispatch and trace hashing.
             return {
               ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),
@@ -16199,7 +16200,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // target, or the raw middle, follows the last ladder answer.
     const split = splitMixedToolMessages(this.separateRecallAnswers(llmMessages));
     const collapsed = this.collapseConsecutiveMessages(split);
-    const cleaned = stripUnpairedToolBlocks(collapsed, allMessages);
+    const cleaned = stripUnpairedToolBlocks(collapsed, allMessages, quarantinedIds);
 
     // Final wire-shape messages. Sanitize: strip empty text blocks and drop
     // any message left with no content (empty text reaches the API as a 400
