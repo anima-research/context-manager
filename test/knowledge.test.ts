@@ -742,8 +742,8 @@ describe('KnowledgeStrategy', () => {
 
       // Each should mention its domain
       assert.ok(researchInstr.includes('research'), 'Research instruction should mention research');
-      assert.ok(synthesisInstr.includes('reasoning') || synthesisInstr.includes('conclusions'),
-        'Synthesis instruction should mention reasoning/conclusions');
+      assert.ok(synthesisInstr.includes('what did you find out, what was decided'),
+        'Synthesis instruction should ask for findings and decisions');
       assert.ok(lessonInstr.includes('lesson') || lessonInstr.includes('knowledge'),
         'Lesson instruction should mention lessons/knowledge');
       assert.ok(subagentInstr.includes('subagent'),
@@ -1148,7 +1148,7 @@ describe('KnowledgeStrategy defaults and options', () => {
       await manager.compile();
       await settle(manager);
       assert.ok(membrane.requests.length > 0, 'premise: compression requests were sent');
-      assert.ok(membrane.requests[0].includes('Capture the reasoning and conclusions'),
+      assert.ok(membrane.requests[0].includes('Write the memory of this part of your work'),
         "the store's first chunk, which holds the results, gets the dialogue instruction");
       assert.ok(!membrane.requests.some((r) => r.includes('Summarize the research performed')),
         'and no request gets the research instruction: nothing in the store is a research call');

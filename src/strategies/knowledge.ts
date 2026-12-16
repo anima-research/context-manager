@@ -240,9 +240,11 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
 
       case 'synthesis':
         return (
-          `Capture the reasoning and conclusions from this discussion. What connections were drawn? ` +
-          `What hypotheses were formed or rejected? What decisions were made about what to ` +
-          `investigate next? Preserve the logic chain. ${leadSuffix} Aim for about ${targetTokens} tokens.`
+          `Write the memory of this part of your work, in the first person. What did you do ` +
+          `(files changed, messages sent, commands run), what did you find out, what was decided, ` +
+          `with the reason if one was given, what was ruled out, and what was left to do? ` +
+          `Preserve concrete details: names, file paths, exact values, open questions. ` +
+          `Output only the memory. ${leadSuffix} Aim for about ${targetTokens} tokens.`
         );
 
       case 'lesson':
