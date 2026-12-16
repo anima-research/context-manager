@@ -4328,33 +4328,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * instance didn't hold, which kv-unified's canonical forest refuses on
    * every compile.
    */
-  /**
-   * The persisted summary list, for callers that only read it, shared while the slot's head stays
-   * where it was: one compression read the whole list several times
-   * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
-   * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
-   * Callers must not mutate what it returns.
-   */
-  private _persistedSummariesMemo: { branch: string; head: number; value: unknown } | null = null;
-  private readPersistedSummariesShared(): unknown {
-    const store = this.store;
-    if (!store) return undefined;
-    const heads = store as { stateHeadOffset?: (id: string) => number | null };
-    if (typeof heads.stateHeadOffset !== 'function') {
-      return store.getStateJson(this.summariesStateId);
-    }
-    const branch = store.currentBranch().id;
-    const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
-    if (this._persistedSummariesMemo?.branch === branch && this._persistedSummariesMemo.head === head) {
-      return this._persistedSummariesMemo.value;
-    }
-    this._persistedSummariesMemo = null; // before the read, so the old copy can go
-    const value = store.getStateJson(this.summariesStateId);
-    this._persistedSummariesMemo = { branch, head, value };
-    setImmediate(() => { this._persistedSummariesMemo = null; });
-    return value;
-  }
-
   private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
@@ -7063,7 +7036,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // The position comes from the stored list, or from memory only while that is the same list
     // (heldList): a place in a list that differs is a neighbour's row. Every stored copy is updated.
     const store = this.store;
-    const stored = this.heldList(this.summariesStateId, this.summaries) ? this.summaries : store.getStateJson(this.summariesStateId);
+    const stored = this.readStoredSummaries();
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -8401,9 +8374,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** The stored summaries, to read only: this instance's own list while it is the store's.
-   *  A check that decides a merge reads the store's copy (readPersistedSummariesShared). */
+   *  A check that decides a merge reads the store itself (parentedMergeSources). */
   private readStoredSummaries(): unknown {
-    return this.heldList(this.summariesStateId, this.summaries) ? this.summaries : this.readPersistedSummariesShared();
+    return this.heldList(this.summariesStateId, this.summaries) ? this.summaries : this.store?.getStateJson(this.summariesStateId);
   }
 
   /**
@@ -9466,7 +9439,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
     const held = parented.size;
-    const stored = this.readPersistedSummariesShared();
+    const stored = this.store?.getStateJson(this.summariesStateId);
     let dropped = false;
     if (Array.isArray(stored)) {
       const ids = new Set(sources.map((source) => source.id));
