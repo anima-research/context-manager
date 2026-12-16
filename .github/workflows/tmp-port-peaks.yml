@@ -1,0 +1,65 @@
+name: Temporary port peaks
+on:
+  push:
+    branches: [tmp/port-peaks]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { order: [installed port shared, port shared installed, shared installed port] }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - name: Build
+        run: |
+          for b in installed:v0.25.1 port:0c63b83e60a3fffccd8b7f35d3db278e9c37044c shared:1246c9d; do
+            git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
+            (cd "/tmp/b/${b%%:*}" && npm ci --silent && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0)
+            node -p "'${b%%:*} chronicle ' + require('/tmp/b/${b%%:*}/node_modules/@animalabs/chronicle/package.json').version"
+          done
+          npm install -g bun@1.4.4 --silent
+          node tmp-numbers/numbers.mjs make-folded /tmp/b/installed /tmp/folded 3000
+          node --max-old-space-size=8000 tmp-numbers/numbers.mjs inflate /tmp/b/installed /tmp/folded 286
+      - name: Measure
+        run: |
+          for b in ${{ matrix.order }}; do node --expose-gc --max-old-space-size=8000 tmp-numbers/numbers.mjs peak /tmp/b/$b /tmp/folded || echo "ENDED EARLY peak $b $?"; done
+          # As much memory as the host has, so that bun collects as it does there.
+          export BUN_JSC_forceRAMSize=68719476736
+          for b in ${{ matrix.order }}; do
+            bun tmp-numbers/numbers.mjs held /tmp/b/$b /tmp/folded sync || echo "ENDED EARLY held $b $?"
+            bun tmp-numbers/numbers.mjs ticks /tmp/b/$b /tmp/folded "${{ strategy.job-index }}" 120 || echo "ENDED EARLY ticks $b $?"
+          done
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { order: [installed port, port installed, installed port again] }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - name: Build
+        run: |
+          for b in installed:v0.25.1 port:0c63b83e60a3fffccd8b7f35d3db278e9c37044c; do
+            git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
+            (cd "/tmp/b/${b%%:*}" && npm ci --silent && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0)
+            node -p "'${b%%:*} chronicle ' + require('/tmp/b/${b%%:*}/node_modules/@animalabs/chronicle/package.json').version"
+          done
+          npm install -g bun@1.4.4 --silent
+          node tmp-numbers/numbers.mjs make-folded /tmp/b/installed /tmp/folded 3000
+          node --max-old-space-size=6000 tmp-numbers/numbers.mjs inflate /tmp/b/installed /tmp/folded 150
+      - name: Measure
+        run: |
+          export BUN_JSC_forceRAMSize=68719476736
+          for b in ${{ matrix.order }}; do
+            test "$b" = again && continue
+            for what in five removals whole; do bun tmp-numbers/numbers.mjs merges /tmp/b/$b /tmp/folded $what || echo "ENDED EARLY $what $b $?"; done
+          done

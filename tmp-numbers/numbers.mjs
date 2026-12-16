@@ -177,6 +177,20 @@ if (phase === 'make-folded') {
     out({ at: `compile ${i}`, ms: round(now() - t, 0), reads: { ...seen }, ...look() });
   }
   JsStore.prototype.getStateJson = plainRead;
+  if (arg === 'removals') {
+    const rows = cm.getPresentedMessages().map((m) => m.id), made = strategy.summaries.length, readsBefore = wholeReads, t = now();
+    for (let i = 0; i < 10; i++) cm.retractRows([rows[100 + i * 40]]);
+    const ms = round(now() - t, 0), dropped = made - strategy.summaries.length, inJob = look();
+    await turns();
+    await new Promise((done) => setTimeout(done, 3000));
+    out({ at: 'ten removals', ms, dropped, wholeReads: wholeReads - readsBefore, inJob, after3s: look() });
+    if (typeof Bun === 'undefined') globalThis.gc(); else Bun.gc(true);
+    await new Promise((done) => setTimeout(done, 1000));
+    out({ at: 'collected', ...look() });
+    cm.close();
+    rmSync(copy, { recursive: true, force: true });
+    process.exit(0);
+  }
   if (arg === 'whole') {
     // Real merges of six, made due by new messages right after an open. Which code reads the whole list, and what each tick leaves.
     const by = {};
@@ -245,10 +259,10 @@ if (phase === 'make-folded') {
   const mem = (key) => Math.round(Number(new RegExp(`${key}:\\s+(\\d+) kB`).exec(readFileSync('/proc/self/status', 'utf8'))[1]) / 1e3);
   const turns = async () => { for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done)); };
   const above = () => strategy.summaries.filter((x) => x.level > 1).length;
-  for (let i = 0; i < 24; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`NEW${i} ` + 'word '.repeat(60))])]);
+  for (let i = 0; i < Number(mode ?? 24); i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`NEW${i} ` + 'word '.repeat(60))])]);
   await turns();
   const top = { compression: 0, merge: 0 }, ticks = { compression: 0, merge: 0 }, reads = { compression: 0, merge: 0 };
-  for (let n = 1; n < 100 && !cm.isReady(); n++) {
+  for (let n = 1; n < 400 && !cm.isReady(); n++) {
     const merged = above(), made = strategy.summaries.length, readsBefore = wholeReads;
     writeFileSync('/proc/self/clear_refs', '5'); // VmHWM starts again from what is held now
     const before = mem('VmRSS'), t = now();
