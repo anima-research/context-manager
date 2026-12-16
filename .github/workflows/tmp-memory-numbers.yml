@@ -7,7 +7,7 @@ permissions:
 jobs:
   numbers:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -16,28 +16,26 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.12.0'
-      - name: Build main, 531 alone, 532, and 532 with each candidate read
+      - name: Build plain 0.25.1, main, 531 alone and 532
         run: |
-          H=331f08375f76aa91dd37c8665d016c5bb53108be
-          for b in main:72f5d9f only531:8b6896d7116afa90d93154d322633d7324846151 pr532:$H plain:$H held:$H; do
+          for b in installed:v0.25.1 main:72f5d9f only531:2fec7e502ca10e9349023504b186fd5d0ae49aa5 pr532:28ca24191a13151d81dc617c920d08907d72f440; do
             git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
+            (cd "/tmp/b/${b%%:*}" && npm ci --silent)
           done
-          python3 - <<'PY'
-          a = 'const stored = this.readPersistedSummariesShared();'
-          for name, b in (('plain', 'const stored = this.store?.getStateJson(this.summariesStateId);'), ('held', 'const stored = this.readStoredSummaries();')):
-              p = f'/tmp/b/{name}/src/strategies/autobiographical.ts'; s = open(p).read()
-              assert s.count(a) == 3, s.count(a)
-              open(p, 'w').write(s.replace(a, b))
-          PY
-          for b in main only531 pr532 plain held; do (cd "/tmp/b/$b" && npm ci --silent); done
+          (cd /tmp/b/installed && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0)
+          for b in installed main only531 pr532; do node -p "'$b chronicle ' + require('/tmp/b/$b/node_modules/@animalabs/chronicle/package.json').version"; done
+          npm install -g bun@1.4.4 --silent
       - name: Measure
         run: |
           set -euo pipefail
           n() { node --expose-gc --max-old-space-size=8000 tmp-numbers/numbers.mjs "$@" | tee -a /tmp/results.jsonl; }
-          n make-folded /tmp/b/main /tmp/folded 3000
-          for b in main only531 pr532 plain held; do n letgo /tmp/b/$b /tmp/folded 150; done
-          n inflate /tmp/b/main /tmp/folded 286
-          for i in 1 2; do for b in main only531 pr532 plain held; do n peak /tmp/b/$b /tmp/folded; done; done
-          for b in only531 pr532 plain held; do n peak /tmp/b/$b /tmp/folded compress; done
+          n make-folded /tmp/b/installed /tmp/folded 3000
+          for i in 1 2 3; do for b in installed main pr532; do n letgo /tmp/b/$b /tmp/folded 150; n letgo /tmp/b/$b /tmp/folded 1500 onecall; done; done
+          n inflate /tmp/b/installed /tmp/folded 286
+          for i in 1 2; do for b in installed main only531 pr532; do
+            n peak /tmp/b/$b /tmp/folded
+            bun tmp-numbers/numbers.mjs held /tmp/b/$b /tmp/folded sync | tee -a /tmp/results.jsonl
+          done; done
+          for i in 1 2; do for b in installed main pr532; do n peak /tmp/b/$b /tmp/folded compress; done; done
       - if: always()
         run: cat /tmp/results.jsonl >> "$GITHUB_STEP_SUMMARY" || true
