@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { certifyCarriedLayout } from '../../src/adaptive/kv-unified-certificate.js';
 import { CanonicalSummaryForest } from '../../src/adaptive/kv-unified.js';
-import { ExactKvUnifiedPolicySolver, type AcceptedPresentationReference } from '../../src/adaptive/kv-unified-policy.js';
+import { ExactKvUnifiedPolicySolver, budgetPenalty, fidelityLeafLoss, normalizePolicy, type AcceptedPresentationReference } from '../../src/adaptive/kv-unified-policy.js';
 import { ParetoKvUnifiedPolicySolver, type ParetoPolicySolveResult, type ParetoSolveOptions } from '../../src/adaptive/kv-unified-pareto.js';
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
@@ -39,8 +39,11 @@ test('certificate bounds every exhaustive cut and agrees with oracle hysteresis 
   const random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32);
   let certified = 0;
   let declined = 0;
+  let stoppedEarly = 0;
   for (let run = 0; run < 100; run++) {
     const inputs = fixture(run % 2 === 0);
+    let passes = 0; // each bound pass reads the tail tokens
+    Object.defineProperty(inputs, 'tailTokens', { get: () => { passes++; return 0; } });
     for (const chunk of inputs.chunks) {
       chunk.rawTokens = 20 + Math.floor(random() * 150);
       chunk.salience = random();
@@ -64,8 +67,19 @@ test('certificate bounds every exhaustive cut and agrees with oracle hysteresis 
       };
       const oracle = new ExactKvUnifiedPolicySolver(inputs, forest).solve(options);
       assert.ok(oracle.feasible);
+      passes = 0;
       const result = certifyCarriedLayout(inputs, forest, options);
-      if (!result) { declined++; continue; }
+      if (!result) {
+        declined++;
+        if (passes >= 32) continue;
+        stoppedEarly++;
+        // No bound can exceed the F + B of any cut, the wall aside.
+        const policy = normalizePolicy(options.policy);
+        const cost = ({ frontier, renderedTokens }: typeof cut): number => budgetPenalty(renderedTokens, options.maxTokens, policy) +
+          inputs.chunks.reduce((sum, chunk) => sum + fidelityLeafLoss(chunk, frontier.get(chunk.id)!, inputs.chunks.at(-1)!.sequence, policy), 0);
+        assert.ok(cost(cut) - Math.min(...cuts.map(cost)) > options.adoptEpsilon, `run ${run}: stopped after ${passes} reads, though no cut gains more than epsilon`);
+        continue;
+      }
       certified++;
       const minimum = Math.min(...oracle.candidates.map((c) => c.fidelityLoss + c.budgetPenalty));
       assert.ok(result.certificate.lowerBound <= minimum + 1e-9,
@@ -84,6 +98,7 @@ test('certificate bounds every exhaustive cut and agrees with oracle hysteresis 
   }
   assert.ok(certified > 100, `only ${certified} certificates`);
   assert.ok(declined > 0, 'exercise unsuccessful proofs as well');
+  assert.ok(stoppedEarly > 0, 'a proof that cannot succeed ran all its passes');
 });
 
 test('opt-in certificate bypasses labels and preserves positive continuity pricing', () => {

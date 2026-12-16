@@ -728,6 +728,10 @@ export function certifyCarriedLayout(
         },
       };
     }
+    // B is convex, so no later bound can exceed the F + B of the cut this pass
+    // found: when that gains more than epsilon, no pass can certify.
+    const found = linearCost - slope * linearTokens + budgetPenalty(linearTokens, options.maxTokens, policy);
+    if (scored.selected.score - (found + 2 * roundoff + rewriteFloor) > epsilon) return null;
     if (linearTokens > tangentAt) left = tangentAt;
     else right = tangentAt;
     const next = (left + right) / 2;
