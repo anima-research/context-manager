@@ -1,0 +1,28 @@
+name: Temporary held lists on 0.25.1
+on:
+  push:
+    branches: [tmp/held-lists-0.25.1]
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { patch: [with, without] } }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - if: matrix.patch == 'without'
+        run: git checkout v0.25.1 -- src
+      - run: npm ci && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0
+      - run: node -p "'chronicle ' + require('./node_modules/@animalabs/chronicle/package.json').version" && npx tsc --noEmit && npm run build
+      - if: matrix.patch == 'with'
+        run: bash scripts/test-each-file.sh
+      - name: The new test, which must fail without the patch
+        run: |
+          if node dist/test/held-lists-not-reread.test.js > /tmp/t.log 2>&1; then r=passed; else r=failed; fi
+          grep -E '^ *(not )?ok|error:' /tmp/t.log | head -12
+          echo "NEW TEST ${{ matrix.patch }} the patch: $r"
+          test "$r" = "${{ matrix.patch == 'with' && 'passed' || 'failed' }}"
