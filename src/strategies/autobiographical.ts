@@ -4777,29 +4777,26 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * The persisted summary list, for callers that only read it, shared while the slot's head stays
    * where it was: one compression read the whole list several times
    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
-   * Held by a WeakRef, so the copy costs no memory the collector wants.
+   * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
    * Callers must not mutate what it returns.
    */
-  private _persistedSummariesMemo: { branch: string; head: number; value: WeakRef<object> | null; raw: unknown } | null = null;
+  private _persistedSummariesMemo: { branch: string; head: number; value: unknown } | null = null;
   private readPersistedSummariesShared(): unknown {
     const store = this.store;
     if (!store) return undefined;
     const heads = store as { stateHeadOffset?: (id: string) => number | null };
-    if (typeof heads.stateHeadOffset !== 'function' || typeof WeakRef !== 'function') {
+    if (typeof heads.stateHeadOffset !== 'function') {
       return store.getStateJson(this.summariesStateId);
     }
     const branch = store.currentBranch().id;
     const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
-    const memo = this._persistedSummariesMemo;
-    if (memo && memo.branch === branch && memo.head === head) {
-      if (memo.value === null) return memo.raw;
-      const held = memo.value.deref();
-      if (held !== undefined) return held;
+    if (this._persistedSummariesMemo?.branch === branch && this._persistedSummariesMemo.head === head) {
+      return this._persistedSummariesMemo.value;
     }
+    this._persistedSummariesMemo = null; // before the read, so the old copy can go
     const value = store.getStateJson(this.summariesStateId);
-    this._persistedSummariesMemo = value !== null && typeof value === 'object'
-      ? { branch, head, value: new WeakRef(value), raw: undefined }
-      : { branch, head, value: null, raw: value };
+    this._persistedSummariesMemo = { branch, head, value };
+    setImmediate(() => { this._persistedSummariesMemo = null; });
     return value;
   }
 
@@ -7840,7 +7837,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
     if (!this.store) return undefined;
     if (view?.lineage !== undefined) return view.lineage;
-    const stored = this.store.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -8848,7 +8845,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.refreshMergeQuarantine();
     if (this.mergeQuarantine.size === 0) return;
     // The local archive can predate a sibling's new summaries or parents.
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     if (this.store && !Array.isArray(stored) && this.summaries.length > 0) return;
     const summaries = Array.isArray(stored) ? stored as SummaryEntry[] : this.summaries;
     const byId = new Map(summaries.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]));
@@ -9421,7 +9418,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** The stored summaries, to read only: this instance's own list while it is the store's.
-   *  A check that decides a merge reads the store itself. */
+   *  A check that decides a merge reads the store's copy (readPersistedSummariesShared). */
   private readStoredSummaries(): unknown {
     return this.heldList(this.summariesStateId, this.summaries) ? this.summaries : this.readPersistedSummariesShared();
   }
@@ -10529,7 +10526,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
     const held = parented.size;
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     let dropped = false;
     if (Array.isArray(stored)) {
       const ids = new Set(sources.map((source) => source.id));
