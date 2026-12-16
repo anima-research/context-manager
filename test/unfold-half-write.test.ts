@@ -20,7 +20,9 @@
 
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { rmSync, existsSync } from 'node:fs';
+import { cpSync, existsSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, PassthroughStrategy } from '../src/index.js';
 import type { CompileResult, MessageId, SummaryEntry } from '../src/index.js';
@@ -587,4 +589,102 @@ describe('a half-written unfold', () => {
       open.close();
     }
   });
+
+  /** A closed store of `count` presented rows, folded as far as they go, and the rows' ids. */
+  async function foldedStore(count: number): Promise<{ path: string; ids: MessageId[] }> {
+    const path = freshPath();
+    const cm = await ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+    cm.presentRows([]);
+    const ids: MessageId[] = [];
+    for (let i = 0; i < count; i++) {
+      ids.push(cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + 'word '.repeat(60))]));
+      cm.presentRows([ids[i]!]);
+    }
+    await drain(cm);
+    cm.close();
+    return { path, ids };
+  }
+
+  it('a retraction adds to the log what it changes, not the whole list of summaries', async () => {
+    const { path, ids } = await foldedStore(300);
+    const strategy = new AutobiographicalStrategy(FOLDING);
+    const cm = await ContextManager.open({ path, namespace: 'agent', strategy, membrane: mockMembrane() });
+    assert.ok(internals(strategy).summaries.some((s) => s.level === 1 && s.sourceIds.includes(ids[4]!)), 'premise: the row is folded');
+    const listed = JSON.stringify(internals(strategy).summaries).length;
+    const logSize = () => { cm.getStore().sync(); return statSync(join(path, 'records.log')).size; };
+    const before = logSize();
+    await linesDuring(async () => { cm.retractRows([ids[4]!]); });
+    const grew = logSize() - before;
+    assert.ok(grew < listed / 4, `the log grew by ${grew} bytes, for summaries of ${listed}`);
+    cm.close();
+  });
+
+  const LISTS = ['summaries', 'chunks', 'mergeQueue'].map((name) => `agent/autobio:${name}`);
+
+  /** What opening the store leaves in its summaries and chunk records. */
+  async function openedLists(path: string) {
+    let cm!: ContextManager;
+    await linesDuring(async () => {
+      cm = await ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+    });
+    const [summaries, records] = LISTS.map((id) => cm.getStore().getStateJson(id)) as [SummaryEntry[], Internals['chunkRecords']];
+    cm.close();
+    return {
+      summaries: summaries.map((s) => ({ id: s.id, parent: s.parentId ?? s.mergedInto ?? null, sourceIds: s.sourceIds })),
+      records: records.map((r) => ({ id: r.id, sourceIds: r.sourceIds, summaryId: r.summaryId ?? null })),
+    };
+  }
+
+  for (const demotes of [false, true]) {
+    it(`${demotes ? "an open's demote" : 'a retraction'} stopped after any one of its writes is finished by the next open`, async () => {
+      const { path, ids } = await foldedStore(60);
+      const row = ids[4]!;
+      if (demotes) {
+        // As above: the next folding open finds the L1 over the row's old place non-contiguous.
+        const plain = await ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() });
+        plain.retractRows([row], { undone: true });
+        plain.presentRows([row]);
+        plain.close();
+      }
+      const stoppedAfter = async (writes: number) => {
+        const copy = freshPath();
+        cpSync(path, copy, { recursive: true });
+        const store = JsStore.openOrCreate({ path: copy });
+        const open = () => ContextManager.open({ store, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+        let made = 0;
+        let stopped = false;
+        await linesDuring(async () => {
+          let cm = demotes ? undefined : await open();
+          const undo = throughEach(store, (id, write) => {
+            const counts = LISTS.includes(id);
+            stopped ||= counts && made === writes;
+            if (stopped) return undefined;
+            if (counts) made++;
+            return write();
+          });
+          if (cm) cm.retractRows([row]);
+          else cm = await open();
+          cm.close();
+          undo();
+        });
+        store.close();
+        const lists = await openedLists(copy);
+        assert.deepEqual(await openedLists(copy), lists, `stopped after ${writes}: the open after has nothing left to repair`);
+        return { made, lists };
+      };
+
+      const whole = await stoppedAfter(Infinity);
+      assert.ok(whole.made >= 4, `premise: the let-go is several writes: ${whole.made}`);
+      const { summaries, records } = whole.lists;
+      assert.ok([...summaries, ...records].every((entry) => !entry.sourceIds.includes(row)), 'nothing covers the row');
+      for (const { id, summaryId, sourceIds } of records) {
+        if (summaryId) assert.deepEqual(summaries.find((s) => s.id === summaryId)?.sourceIds, sourceIds, `${id} and its summary cover the same rows`);
+      }
+      for (let writes = 0; writes < whole.made; writes++) {
+        const { made, lists } = await stoppedAfter(writes);
+        assert.equal(made, writes, 'premise: it stopped there');
+        assert.deepEqual(lists, whole.lists, `stopped after write ${writes} of ${whole.made}`);
+      }
+    });
+  }
 });

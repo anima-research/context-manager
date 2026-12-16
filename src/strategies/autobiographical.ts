@@ -9462,7 +9462,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * added. The store can fold a row this instance let go of in memory
    * only, where its write threw and couldn't be read back (writeUnfolded),
    * or one another instance took out whose own writes failed; the let-go
-   * then writes the whole states without it, as the next open would
+   * then writes the states without it, as the next open would
    * (releaseRowsThatLeft).
    */
   private takeUpStoreBeforeLetGo(leaving: Set<MessageId>, ctx: StrategyContext): MessageId[] {
@@ -9683,14 +9683,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * changed, as the open changes one, never a summary in place.
    *
    * The summaries are written first, then the records, then the queue,
-   * each apart from the others: the store writes no two states at once.
-   * Each is set in memory once written. A write that throws may have
-   * landed first, so its state is read back, and memory keeps what it held
-   * where the store still holds that; where it doesn't, or can't be read to
-   * tell, memory takes what the write put, so this instance writes nothing
-   * back that it let go of (writeUnfolded). The writes after it aren't made.
-   * Should the records' write not follow, the open makes a record whose L1 it
-   * lacks compressible again (releaseUnsummarizedRecords) and, once a host
+   * each set in memory once written (writeUnfolded). Where a write throws,
+   * the ones after it aren't made. Should the
+   * records' write not follow, the open makes a record whose L1 it lacks
+   * compressible again (releaseUnsummarizedRecords) and, once a host
    * presents, trims one whose rows the window holds apart to its
    * longest run (demoteSplitSummaries); should the queue's not follow, the
    * load drops a queued merge naming a summary it doesn't keep. The other
@@ -9713,11 +9709,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
     }
 
-    // Each place for place with the list held: null where an entry goes, a
-    // copy where one changes (writeUnfolded).
     const refolded: string[] = [];
     const emptied: string[] = [];
-    const recordPlaces = this.chunkRecords.map((record) => {
+    const recordPlaces = this.chunkRecords.map((record): ChunkRecord | null => {
       const kept = sourcesOf(record);
       if (kept === undefined && !(record.summaryId && dropped.has(record.summaryId))) return record;
       const sourceIds = kept ?? record.sourceIds;
@@ -9731,7 +9725,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     });
 
     const orphaned: string[] = [];
-    const summaryPlaces = this.summaries.map((summary) => {
+    const summaryPlaces = this.summaries.map((summary): SummaryEntry | null => {
       if (dropped.has(summary.id)) return null;
       const pointers = (['parentId', 'mergedInto'] as const).filter((field) => {
         const pointer = summary[field] as unknown;
@@ -9743,79 +9737,66 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       orphaned.push(summary.id);
       return copy;
     });
-    const mergeQueue = dropped.size === 0 ? this.mergeQueue : this.mergeQueue.filter((merge) => !merge.sourceIds.some((id) => dropped.has(id)));
+    const queuePlaces = this.mergeQueue.map((merge) => (merge.sourceIds.some((id) => dropped.has(id)) ? null : merge));
 
     if (dropped.size > 0) {
-      const summaries = summaryPlaces.filter((summary) => summary !== null);
-      this.writeUnfolded(this.summariesStateId, this.summaries, summaries, () => { this.summaries = summaries; }, summaryPlaces);
+      this.writeUnfolded(this.summariesStateId, this.summaries, summaryPlaces, (kept) => { this.summaries = kept; });
     }
     if (refolded.length > 0 || emptied.length > 0) {
-      const records = recordPlaces.filter((record) => record !== null);
-      this.writeUnfolded(this.chunksStateId, this.chunkRecords, records, () => { this.chunkRecords = records; }, recordPlaces);
+      this.writeUnfolded(this.chunksStateId, this.chunkRecords, recordPlaces, (kept) => { this.chunkRecords = kept; });
     }
-    if (mergeQueue.length !== this.mergeQueue.length) {
-      this.writeUnfolded(this.mergeQueueStateId, this.mergeQueue, mergeQueue, () => { this.mergeQueue = mergeQueue; });
+    if (queuePlaces.includes(null)) {
+      this.writeUnfolded(this.mergeQueueStateId, this.mergeQueue, queuePlaces, (kept) => { this.mergeQueue = kept; });
     }
     return { dropped: [...dropped], orphaned, refolded, emptied };
   }
 
   /**
-   * One of unfold's writes: `value` to the state `stateId`, whose value was
-   * `was`, then `take`, which sets it in memory.
+   * One of unfold's writes. `places` is the list `held` place for place: null
+   * where an entry goes, a copy where one changes. `take` sets the rest in
+   * memory.
    *
-   * For a list, `places` is `was` place for place, null where an entry goes
-   * and a copy where one changes. Where the store still holds the list as
-   * this instance does (stillHeldAsStored), its places are the store's, and
-   * each such entry is a write of its own size: the changed ones first, then
-   * the ones that go, last first, so a summary goes before those it was made
-   * from. The whole list, hundreds of MB on a long-lived agent, is written
-   * only where the store's may differ. A process that stops between two of
-   * the writes leaves what the next open finishes: it lets go of what still
-   * covers a row out of the window (releaseRowsThatLeft), and settles the
-   * pointers (settleStoredSummaries).
+   * Where the store holds the list too (heldList), only those entries are
+   * written: the changed ones first, then the ones that go, last first, so a
+   * summary goes before those it was made from. The next open finishes what a
+   * stop between two of them leaves (settleStoredSummaries,
+   * releaseUnsummarizedRecords, releaseRowsThatLeft, demoteSplitSummaries).
    *
-   * A write can land in the store and then throw, so where one throws the
-   * state is read back: memory keeps what it held where the store still
-   * holds that, and takes `value` where it doesn't, or where the read throws
-   * too, the side of the let-go: it then holds nothing the unfold dropped,
-   * so no later write of that state from memory puts it back. What the
-   * store may still hold, the next let-go repairs (onRetracted finds the
-   * store apart from memory, takes it up and lets go of each row out of the
-   * window it still folds), or the next open, as after a stop between the
-   * writes. The read is compared as the store keeps a value, a lone
-   * surrogate half in a string as U+FFFD (storedCanonicalJson). The write's
-   * own error is thrown on, so the writes after it aren't made.
+   * A write can land and then throw. Memory keeps `held` only where the store
+   * still reads as it, so no later write puts back an entry that was let go.
    */
-  private writeUnfolded(stateId: string, was: readonly object[], value: readonly object[], take: () => void, places?: ReadonlyArray<object | null>): void {
-    const store = this.store;
+  private writeUnfolded<T extends object>(
+    stateId: string,
+    held: readonly T[],
+    places: ReadonlyArray<T | null>,
+    take: (kept: T[]) => void,
+  ): void {
+    const kept = places.filter((entry): entry is T => entry !== null);
+    const byEntry = this.heldList(stateId, held);
     try {
-      const byEntry = places && this.stillHeldAsStored(stateId) && store?.getStateLen(stateId) === was.length;
       this.writeHeldState(stateId, () => {
         if (!byEntry) {
-          store?.setStateJson(stateId, value);
+          this.store?.setStateJson(stateId, kept);
           return;
         }
         places.forEach((entry, i) => {
-          if (entry !== null && entry !== was[i]) store!.editStateItem(stateId, i, storedJson(entry));
+          if (entry !== null && entry !== held[i]) this.store!.editStateItem(stateId, i, storedJson(entry));
         });
         for (let i = places.length - 1; i >= 0; i--) {
-          if (places[i] !== null) continue;
-          const end = i + 1;
-          while (i > 0 && places[i - 1] === null) i--;
-          store!.redactStateItems(stateId, i, end);
+          if (places[i] === null) this.store!.redactStateItems(stateId, i, i + 1);
         }
       });
     } catch (error) {
       let changed = true;
       try {
-        changed = canonicalJson(store?.getStateJson(stateId) ?? null) !== storedCanonicalJson(was);
+        changed = canonicalJson(this.store?.getStateJson(stateId) ?? null) !== storedCanonicalJson(held);
       } catch {
         // The store can't say: the let-go's side.
       }
-      if (changed) take();
+      if (changed) take(kept);
       throw error;
     }
-    take();
+    take(kept);
   }
 
   private windowGrew(operation: string, ctx: StrategyContext): void {
