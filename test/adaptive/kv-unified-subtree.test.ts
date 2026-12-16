@@ -669,6 +669,11 @@ test('a tie between cuts is ordered as their full signatures order it, without b
     }
   }
   for (const [kind, count] of Object.entries(seen)) assert.ok(count > 100, `premise: ${kind} ${count}`);
+  // A shared part is skipped whole: only the leaf that differs is looked up, once per side.
+  const shared: TraceNode = { parent: null, ids: Array.from({ length: 10_000 }, (_, i) => `${i + 1}`), level: 1 };
+  let read = 0;
+  assert.ok(compareTraces({ parent: shared, ids: ['0'], level: 1 }, { parent: shared, ids: ['0'], level: 2 }, (id) => (read++, Number(id))) < 0);
+  assert.equal(read, 2);
 });
 
 test('of equal cuts the search keeps the one whose earliest messages are raw', () => {
