@@ -177,6 +177,18 @@ export class BlobManager {
   }
 
   /**
+   * Lets go of all it holds of the blobs it read. A block read from the store
+   * keeps this manager alive, so without this one kept past the close would keep
+   * every image cached here. A later read asks the store again.
+   */
+  release(): void {
+    this.resolveCache.clear();
+    this.resolveCacheBytes = 0;
+    this.base64Lengths.clear();
+    this.sniffedImageTypes.clear();
+  }
+
+  /**
    * Extract blobs from content blocks and return references.
    * Replaces inline base64 data with blob references.
    */
@@ -235,25 +247,27 @@ export class BlobManager {
   /**
    * The media type a resolved blob reads back under (blockFromBlob's): an
    * image's from its bytes' signature where they have one, else the
-   * reference's. Memoized per hash, since it is a pure function of the
-   * blob's bytes, so asking it again reads no blob.
+   * reference's. Only what the signature says is memoized per hash: two
+   * references to the same bytes can declare different types.
    */
   private resolvedMediaType(ref: BlobReference): string {
     if (ref.originalType !== 'image') return ref.mediaType;
-    let type = this.resolvedImageTypes.get(ref.hash);
-    if (type === undefined) {
-      type = canonicalImageMediaTypeFromBase64(this.blobData(ref.hash), ref.mediaType);
-      this.resolvedImageTypes.set(ref.hash, type);
+    let sniffed = this.sniffedImageTypes.get(ref.hash);
+    if (sniffed === undefined) {
+      sniffed = imageMediaTypeOfBase64(this.blobData(ref.hash));
+      this.sniffedImageTypes.set(ref.hash, sniffed);
     }
-    return type;
+    return sniffed ?? ref.mediaType;
   }
-  private resolvedImageTypes = new Map<string, string>();
+  private sniffedImageTypes = new Map<string, string | null>();
 
   /**
    * The length a blob's base64 data has, memoized per hash: from a read of
    * its data where one was made, else from its bytes' length (base64 with
    * padding, as `Buffer.toString('base64')` writes it, is 4 characters per
-   * 3 bytes, rounded up), read once and not encoded or kept.
+   * 3 bytes, rounded up). A chronicle with `getBlobLen` says it without
+   * reading the blob. An older one reads the blob once and may keep its bytes
+   * in its own blob cache; none is encoded.
    */
   private base64Length(hash: string): number {
     let length = this.base64Lengths.get(hash);
@@ -262,9 +276,10 @@ export class BlobManager {
       if (cached !== undefined) {
         length = cached.length;
       } else {
-        const buffer = this.store.getBlob(hash);
-        if (!buffer) throw new Error(`Blob not found: ${hash}`);
-        length = 4 * Math.ceil(buffer.length / 3);
+        const store: JsStore & { getBlobLen?(hash: string): number | null } = this.store;
+        const bytes = store.getBlobLen?.(hash) ?? store.getBlob(hash)?.length;
+        if (bytes === undefined) throw new Error(`Blob not found: ${hash}`);
+        length = 4 * Math.ceil(bytes / 3);
       }
       this.base64Lengths.set(hash, length);
     }
@@ -279,7 +294,7 @@ export class BlobManager {
    * store's life) therefore holds no media of its own: an image's base64 is
    * held by the resolve cache, within its byte cap, and by whatever a reader
    * keeps of what it read, so an agent whose history holds hundreds of
-   * images no longer keeps every one of them in memory for as long as it
+   * images no longer keeps the base64 of every one of them for as long as it
    * runs. Both are enumerable own accessors in the order blockFromBlob
    * writes them, so a spread, `JSON.stringify`, `structuredClone` or a deep
    * equality reads the block as before; each read of `data` goes through

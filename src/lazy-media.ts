@@ -4,7 +4,7 @@
  * identifies its image (imagePayload) and its inline size
  * (inlineImageBytes). A source that has it reads `data` only when `data` is
  * read, so the code that weighs and tells apart every image in a history
- * (the image strip's estimates) doesn't read every image to do it.
+ * (the image strip's estimates) doesn't encode every image to do it.
  *
  * Kept under a symbol, not enumerable: spreads, `JSON.stringify`,
  * `structuredClone` and deep equality see the source as before. A copy of

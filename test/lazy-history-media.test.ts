@@ -44,6 +44,22 @@ function countingBlobReads<T>(run: () => T): { result: T; reads: number } {
   }
 }
 
+/**
+ * Runs `run` on a chronicle whose stores answer getBlobLen with `len`, or,
+ * without it, on one that doesn't have the call.
+ */
+function withBlobLen<T>(len: (() => number | null) | undefined, run: () => T): T {
+  const proto = JsStore.prototype as unknown as { getBlobLen?: (hash: string) => number | null };
+  const original = Object.getOwnPropertyDescriptor(proto, 'getBlobLen');
+  Object.defineProperty(proto, 'getBlobLen', { value: len, configurable: true, writable: true });
+  try {
+    return run();
+  } finally {
+    if (original) Object.defineProperty(proto, 'getBlobLen', original);
+    else delete proto.getBlobLen;
+  }
+}
+
 /** A store of `count` messages, each with one image, reopened so nothing of the writes is cached. */
 async function historyOfImages(count: number, size?: number): Promise<void> {
   const manager = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
@@ -92,8 +108,8 @@ describe('media read lazily from the store', () => {
     const manager = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
     try {
       const images = manager.getAllMessages().map((m) => m.content[1]!);
-      // The first weighing reads each blob's bytes once for its length; none is encoded or kept.
-      const first = countingBlobReads(() => images.map((b) => inlineImageBytes(b)));
+      // Without getBlobLen the first weighing reads each blob's bytes once for its length; none is encoded.
+      const first = countingBlobReads(() => withBlobLen(undefined, () => images.map((b) => inlineImageBytes(b))));
       assert.equal(first.reads, images.length);
       const again = countingBlobReads(() => images.map((b) => [inlineImageBytes(b), imagePayload(b)]));
       assert.equal(again.reads, 0, 'weighing again and keying read nothing');
@@ -117,7 +133,57 @@ describe('media read lazily from the store', () => {
     }
   });
 
-  it('strips a history of images by its estimates reading only the images it sends', async () => {
+  it('asks a store that can say it for an image\'s length, and reads no image to weigh it', async () => {
+    await historyOfImages(4, 3001);
+    const manager = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
+    try {
+      const images = manager.getAllMessages().map((m) => m.content[1]!);
+      const { result, reads } = countingBlobReads(() => withBlobLen(() => 3001, () => images.map((b) => inlineImageBytes(b))));
+      assert.equal(reads, 0);
+      assert.deepEqual(result, images.map((_, i) => png(i, 3001).length));
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('gives each reference to one unsigned blob the type it declares, whichever is read first', async () => {
+    const types = ['image/bmp', 'image/x-ms-bmp'];
+    const blocks = types.map((mediaType) => ({ type: 'image', source: { type: 'base64', mediaType, data: Buffer.from('BM made up').toString('base64') } }) as ContentBlock);
+    const writer = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
+    writer.addMessage('user', blocks);
+    writer.close();
+    for (const order of [[0, 1], [1, 0]]) {
+      const manager = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
+      try {
+        const content = manager.getAllMessages()[0]!.content as Array<{ source: { mediaType: string } }>;
+        for (const i of order) assert.equal(content[i]!.source.mediaType, types[i], `read in the order ${order}`);
+      } finally {
+        manager.close();
+      }
+    }
+  });
+
+  it('lets go of the media it cached when its manager closes, but not of a parent\'s when a derived one does', async () => {
+    await historyOfImages(1);
+    const store = JsStore.openOrCreate({ path: STORE });
+    try {
+      const manager = await ContextManager.open({ store, strategy: new PassthroughStrategy() });
+      const block = manager.getAllMessages()[0]!.content[1] as { source: { data: string } };
+      const read = () => countingBlobReads(() => block.source.data);
+      assert.equal(read().reads, 1);
+      const child = await manager.derive({ branch: 'child', strategy: new PassthroughStrategy() });
+      child.close();
+      assert.equal(read().reads, 0, 'the parent still has what it cached');
+      manager.close();
+      const after = read();
+      assert.equal(after.reads, 1, 'nothing is cached past the close');
+      assert.equal(after.result, png(0), 'the store its host still has open is read');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('strips a history of images by its estimates encoding only the images it sends', async () => {
     await historyOfImages(40, 20_000);
     const strategy = new AutobiographicalStrategy({
       headWindowTokens: 0,
@@ -154,11 +220,12 @@ describe('media read lazily from the store', () => {
     const copy = structuredClone(first!); // a copy taken while it is open keeps its data
     manager.close();
     assert.equal(copy.source.data, png(0));
-    // Media the resolve cache doesn't hold has to come from the store.
+    // Read before the close or not: nothing is cached past it.
+    assert.throws(() => first!.source.data, /closed/i);
     assert.throws(() => second!.source.data, /closed/i);
   });
 
-  it('throws for a blob the store lost when its data is read', async () => {
+  it('throws for a blob the store lost when its data is read or it is weighed', async () => {
     await historyOfImages(1);
     const manager = await ContextManager.open({ path: STORE, strategy: new PassthroughStrategy() });
     try {
@@ -168,6 +235,7 @@ describe('media read lazily from the store', () => {
       proto.getBlob = () => null;
       try {
         assert.throws(() => block.source.data, /Blob not found/);
+        assert.throws(() => withBlobLen(() => null, () => inlineImageBytes(block)), /Blob not found/);
       } finally {
         proto.getBlob = original;
       }
