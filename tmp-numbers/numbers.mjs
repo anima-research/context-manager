@@ -1,6 +1,6 @@
 // Temporary: before/after numbers for two PRs on the same synthetic stores.
 // node --expose-gc numbers.mjs <phase> <build dir> <store> [n]
-import { cpSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -62,6 +62,25 @@ if (phase === 'make-folded') {
   again.close();
   rmSync(copy, { recursive: true, force: true });
   out({ mode: mode ?? 'one by one', removals, totalMs: round(ms), logMB: mb(grew), logKBPerRemoval: round(grew / removals / 1e3), msPerRemoval: round(ms / removals), summariesMB, openStoreMs: round(openStoreMs), firstReadMs: round(firstReadMs), openManagerMs: round(openManagerMs) });
+} else if (phase === 'held') {
+  // Is what ten whole writes leave in memory given back once the event loop turns?
+  const copy = `${storePath}-${process.pid}`;
+  cpSync(storePath, copy, { recursive: true });
+  const status = (field) => round(Number(new RegExp(`${field}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))[1]) / 1e3, 0);
+  const collect = () => { for (let i = 0; i < 4; i++) globalThis.Bun ? Bun.gc(true) : globalThis.gc(); };
+  const turn = () => new Promise((done) => setTimeout(done, 20));
+  const cm = await folding({ path: copy });
+  const rows = cm.getPresentedMessages().map((m) => m.id);
+  await turn(); collect();
+  const row = { runtime: globalThis.Bun ? 'bun' : 'node', mode: arg, before: status('VmRSS') };
+  for (let i = 0; i < 10; i++) { cm.retractRows([rows[100 + i * 40]]); if (arg === 'turns') await turn(); }
+  row.after = status('VmRSS'); row.peak = status('VmHWM');
+  collect(); row.afterGc = status('VmRSS');
+  for (let i = 0; i < 5; i++) { await turn(); collect(); }
+  row.afterTurnsAndGc = status('VmRSS');
+  cm.close();
+  rmSync(copy, { recursive: true, force: true });
+  out(row);
 } else if (phase === 'inflate') {
   // Pads every summary's text so that the stored list is `arg` MB, as a long-lived agent's is.
   const store = JsStore.openOrCreate({ path: storePath });

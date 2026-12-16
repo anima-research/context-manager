@@ -32,6 +32,10 @@ jobs:
           n make-folded /tmp/b/installed /tmp/big 3000
           n inflate /tmp/b/installed /tmp/big 286
           df -h /tmp | tail -1
-          for i in 1 2; do for b in installed main letgo; do n peak /tmp/b/$b /tmp/big compress; done; done
+          npm install -g bun@1.4.4 --silent
+          for m in sync turns; do for b in installed main letgo; do
+            n held /tmp/b/$b /tmp/big $m
+            bun tmp-numbers/numbers.mjs held /tmp/b/$b /tmp/big $m | tee -a /tmp/results.jsonl
+          done; done
       - if: always()
         run: cat /tmp/results.jsonl >> "$GITHUB_STEP_SUMMARY" || true
