@@ -154,10 +154,9 @@ export class ParetoKvUnifiedPolicySolver {
   }
 
   solve(options: ParetoSolveOptions): ParetoPolicySolveResult {
-    // The options object is the scope of the per-solve caches (the accepted
-    // presentation read per leaf position, shared by the certificate and the
-    // evaluators). A caller reusing one object across solves, with its
-    // presentation map edited in between, must not be served the old read.
+    // The certificate and the search share one evaluator per options object. A
+    // caller reusing one object across solves, with its presentation map
+    // edited in between, must not be served the old evaluator.
     options = { ...options };
     this.summaryMetricCache = new WeakMap();
     this.lastSubtreeStats = null;
