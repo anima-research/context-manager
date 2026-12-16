@@ -3901,6 +3901,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!rec) return;
     rec.compressed = true;
     rec.summaryId = summaryId;
+    // A rebuild during the call replaced the chunk object: the new one is done too.
+    const standing = this.chunks.find((chunk) => chunk.recordId === recordId);
+    if (standing) {
+      standing.compressed = true;
+      standing.summaryId = summaryId;
+    }
     if (!this.store) return;
     const store = this.store;
     const stored = store.getStateJson(this.chunksStateId);
