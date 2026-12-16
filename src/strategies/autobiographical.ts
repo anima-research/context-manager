@@ -3652,6 +3652,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (abortIfStale()) return;
       this.migrateChunkRecords(ctx.messageStore);
       if (abortIfStale()) return;
+      this.priceOpenAtSavedMultiplier(ctx.messageStore);
       this.rebuildChunks(ctx.messageStore);
       if (abortIfStale()) return;
       this.releaseRowsThatLeft(ctx);
@@ -19198,6 +19199,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.applyCalibration();
   }
 
+  /** Priced at 1, a store that saved a multiplier below 1 would close chunks
+   *  inside its recent window at the open, for good. A saved multiplier above 1
+   *  only shortens the window, and the first compile may still drop it, so it
+   *  waits for that compile. */
+  private priceOpenAtSavedMultiplier(store: MessageStoreView): void {
+    if (!this.config.adaptiveResolution || !store.getTokenCalibration) return;
+    const restore = this.saveDryRunState(store);
+    this.loadCalibration(store, { dryRun: true });
+    const saved = this._calibration;
+    restore();
+    if (saved < 1) store.setTokenCalibration?.(saved);
+  }
+
   /** The fallback for a provisional multiplier above 1 whose compile was
    *  refused (see CALIBRATION_PRICING_EPOCH): discard it to 1, so the select
    *  can run again, and record the reset; a committing select logs and
@@ -25019,9 +25033,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * What a dry select puts back on every path out (see the dry branch in
-   * `select`), saved now: the returned function puts it back. A dry select
-   * and `renderAsNewest` share it, so a render leaves what the next compile
-   * reads as it found it. Dry floor-warning dedup persists separately from
+   * `select`), saved now: the returned function puts it back. A dry select,
+   * `renderAsNewest` and the open's dry calibration load share it, so a render
+   * leaves what the next compile reads as it found it. Dry floor-warning dedup persists separately from
    * this snapshot and never touches the live warning record.
    */
   private saveDryRunState(store: MessageStoreView): () => void {

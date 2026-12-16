@@ -11,7 +11,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
 import { rmSync, existsSync } from 'node:fs';
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
-import type { StrategyContext } from '../src/types/strategy.js';
+import type { MessageStoreView, StrategyContext } from '../src/types/strategy.js';
 import type { ContentBlock } from '@animalabs/membrane';
 
 const STORE = './test-window-edges-hold';
@@ -197,6 +197,91 @@ describe('a recalibration leaves both window edges where the chunks were laid', 
       await manager.close();
     });
   }
+});
+
+describe('a reopen at a saved multiplier', () => {
+  const BUDGET = { maxTokens: 100_000, reserveForResponse: 0 };
+  const TURNS = 100;
+
+  /** Opens as before the repair: priced at 1 until the first compile. */
+  class OpensAtOne extends Held {
+    protected override loadCalibration(store: MessageStoreView, opts: { dryRun: boolean }): void {
+      if (!opts.dryRun) super.loadCalibration(store, opts);
+    }
+  }
+
+  /** A store of 100 turns whose chunks were laid at `multiplier`, closed. */
+  async function laidAt(multiplier: number) {
+    const path = `${STORE}-${process.pid}-${stores++}`;
+    made.push(path);
+    const open = async (Strategy: typeof Held = Held) => {
+      const strategy = new Strategy({
+        targetChunkTokens: 80, headWindowTokens: 0, recentWindowTokens: 1000, autoTickOnNewMessage: false, ...SELECTS['kv-unified'],
+      } as never);
+      const manager = await ContextManager.open({ path, strategy });
+      const say = (from: number, to: number): void => {
+        for (let i = from; i < to; i++) manager.addMessage(i % 2 ? 'agent' : 'user', text(`turn ${i} ` + 'words about what happened in this turn '.repeat(4)));
+      };
+      return { manager, strategy, ctx: contextOf(manager), say };
+    };
+    const first = await open();
+    first.strategy.saveMultiplier(multiplier);
+    first.say(0, 1);
+    await first.manager.compile(BUDGET);
+    first.say(1, TURNS);
+    assert.strictEqual(first.ctx.messageStore.getTokenCalibration!(), multiplier, 'premise: the chunks are laid at the multiplier');
+    const { recentStart } = first.strategy.edges(first.ctx);
+    const owned = first.strategy.owned();
+    assert.ok(owned.size > 0 && recentStart >= owned.size, `premise: chunks own messages before the window (${owned.size}, window from ${recentStart})`);
+    return { open, first, owned, recentStart };
+  }
+
+  it('below 1: the window keeps as many messages, and no chunk closes over one of them', async () => {
+    const { open, first, owned, recentStart } = await laidAt(0.6);
+    await first.manager.close();
+    const { manager, strategy, ctx } = await open();
+    await manager.compile(BUDGET);
+    assert.deepStrictEqual(strategy.owned(), owned, 'no chunk closed over a recent message');
+    assert.strictEqual(strategy.edges(ctx).recentStart, recentStart, 'the window starts where it did');
+    await manager.close();
+  });
+
+  it('above 1: the open closes no chunk, since the first compile decides whether the multiplier stays', async () => {
+    const { open, first, owned } = await laidAt(1);
+    first.strategy.saveMultiplier(1.45);
+    await first.manager.close();
+    const { manager, strategy, ctx } = await open();
+    assert.deepStrictEqual(strategy.owned(), owned);
+    assert.strictEqual(ctx.messageStore.getTokenCalibration!(), 1);
+    await manager.close();
+  });
+
+  it('a store whose recent messages an earlier open chunked keeps those chunks, and its window fills up again', async () => {
+    const { open, first, owned, recentStart } = await laidAt(0.6);
+    await first.manager.close();
+    const early = await open(OpensAtOne);
+    await early.manager.compile(BUDGET);
+    const kept = early.strategy.owned();
+    const short = early.strategy.edges(early.ctx).recentStart;
+    assert.ok(kept.size > owned.size && short > recentStart, `premise: the open chunked recent messages (${owned.size} to ${kept.size})`);
+    await early.manager.close();
+
+    const { manager, strategy, ctx, say } = await open();
+    await manager.compile(BUDGET);
+    assert.deepStrictEqual(strategy.owned(), kept, 'the same chunks, and none more');
+    assert.strictEqual(strategy.edges(ctx).recentStart, short, 'the window starts where it did before this open');
+    say(TURNS, TURNS + 30);
+    await manager.compile(BUDGET);
+    const full = TURNS + 30 - strategy.edges(ctx).recentStart;
+    assert.ok(full >= TURNS - recentStart - 1, `the window holds as many messages as before any reopen (${full} of ${TURNS - recentStart})`);
+    const grown = strategy.owned();
+    await manager.close();
+
+    const again = await open();
+    await again.manager.compile(BUDGET);
+    assert.deepStrictEqual(again.strategy.owned(), grown, 'and the next reopen takes none of them');
+    await again.manager.close();
+  });
 });
 
 describe('a window that was widened grows over what chunks own', () => {
