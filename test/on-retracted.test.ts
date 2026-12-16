@@ -1629,11 +1629,10 @@ describe('the autobiographical strategy lets go of rows that leave the window', 
       const state = strategy as unknown as { chunks: Array<{ messages: StoredMessage[]; compressed: boolean; summaryId?: string }>; summaries: SummaryEntry[] };
       const last = [...state.chunks].reverse().find((c) => c.compressed);
       assert.ok(last && state.summaries.some((s) => s.id === last.summaryId), 'premise: the last chunk is folded');
-      const rows = last.messages.map((m) => m.id);
+      const folded = last.messages.map((m) => m.id);
       const window = cm.getPresentedMessages().map((m) => m.id);
-      const after = window.slice(window.indexOf(rows.at(-1)!) + 1);
-      await linesDuring(async () => cm.retractRows(after, { undone: true }));
-      assert.deepEqual(cm.getPresentedMessages().slice(-rows.length).map((m) => m.id), rows, 'premise: its rows end the window');
+      const rows = window.slice(window.indexOf(folded[0]!)); // with the rows after it, which close the chunk
+      assert.deepEqual(rows.slice(0, folded.length), folded, 'premise: its rows are together in the window');
       await linesDuring(async () => {
         if (heard) {
           cm.retractRows(rows, { undone: true });
@@ -1651,9 +1650,8 @@ describe('the autobiographical strategy lets go of rows that leave the window', 
       };
       assert.deepEqual(named(), [], `${label}: no chunk is compressed under a summary the strategy dropped`);
       rendersWindowOnce(cm, await cm.compile(BIG), label);
-      cm.presentRows(after); // which close the chunk
       await linesDuring(async () => drain(cm));
-      for (const id of rows) assert.ok(coveredRows(cm, strategy).has(id), `${label}: TAG${rows.indexOf(id)} of the chunk is folded again`);
+      for (const id of folded) assert.ok(coveredRows(cm, strategy).has(id), `${label}: TAG${folded.indexOf(id)} of the chunk is folded again`);
       assert.deepEqual(named(), [], `${label}, drained: no chunk is compressed under a summary the strategy dropped`);
       rendersWindowOnce(cm, await cm.compile(BIG), `${label}, drained`);
       cm.close();
