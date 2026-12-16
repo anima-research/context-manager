@@ -168,6 +168,39 @@ describe('Chunk persistence: close-then-compress', () => {
     await manager.close();
   });
 
+  it('a chunk compressed while a message arrived is done: the next tick does not load the summaries again', async () => {
+    const path = freshPath();
+    const { membrane, calls } = mockMembrane();
+    const strategy = new AutobiographicalStrategy({
+      compressionModel: TEST_COMPRESSION_MODEL,
+      targetChunkTokens: 100,
+      headWindowTokens: 0,
+      recentWindowTokens: 0,
+      hierarchical: true,
+      l1HoldbackChunks: 0,
+      autoTickOnNewMessage: false,
+    });
+    const manager = await ContextManager.open({ path, strategy, membrane });
+    const answer = membrane.complete;
+    membrane.complete = async (request: { messages: ApiMessage[] }) => {
+      manager.addMessage('user', [t('arrived during the call')]);
+      return answer(request);
+    };
+    const store = manager.getStore();
+    const closed = () => ((store.getStateJson(CHUNKS) ?? []) as unknown[]).length;
+    for (let i = 0; closed() === 0 && i < 50; i++) manager.addMessage(i % 2 ? 'agent' : 'user', [t(filler(i))]);
+    await manager.tick();
+    assert.strictEqual(l1s(manager).length, 1, 'premise: the chunk was compressed');
+
+    const read: string[] = [];
+    const getStateJson = store.getStateJson.bind(store);
+    store.getStateJson = (id: string) => { read.push(id); return getStateJson(id); };
+    await manager.tick();
+    assert.ok(!read.includes(SUMS), `the next tick read ${read.join(', ')}`);
+    assert.strictEqual(calls.length, 1);
+    manager.close();
+  });
+
   it('persists chunk records when chunks close, so a restart under a drifted targetChunkTokens summarises each closed chunk as it closed', async () => {
     const config = {
       compressionModel: TEST_COMPRESSION_MODEL,
