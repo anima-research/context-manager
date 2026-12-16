@@ -9782,8 +9782,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         places.forEach((entry, i) => {
           if (entry !== null && entry !== held[i]) this.store!.editStateItem(stateId, i, storedJson(entry));
         });
+        // A run at a time: a let-go of many rows drops long ones.
         for (let i = places.length - 1; i >= 0; i--) {
-          if (places[i] === null) this.store!.redactStateItems(stateId, i, i + 1);
+          if (places[i] !== null) continue;
+          const end = i + 1;
+          while (i > 0 && places[i - 1] === null) i--;
+          this.store!.redactStateItems(stateId, i, end);
         }
       });
     } catch (error) {
