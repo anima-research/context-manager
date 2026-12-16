@@ -175,8 +175,11 @@ function lateResultAsText(
   if (!call) return [];
   // Ids can repeat (answeredCallIndexes), and nothing here says which of two calls it answers.
   const named = another ? result.toolUseId : `${call.name} ${JSON.stringify(call.input)}`;
+  const content: ContentBlock[] = typeof result.content === 'string' ? [{ type: 'text', text: result.content }] : result.content;
   return [
     { type: 'text', text: `[${result.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
-    ...(typeof result.content === 'string' ? [{ type: 'text' as const, text: result.content }] : result.content),
+    // Quoted, so no line of a tool's output can pass for a message. Formatters can refuse other blocks outside a result.
+    ...content.map((block): ContentBlock => block.type === 'image' ? block
+      : { type: 'text', text: block.type === 'text' ? JSON.stringify(block.text) : `[${block.type} not shown]` }),
   ];
 }
