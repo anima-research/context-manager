@@ -83,6 +83,21 @@ if (phase === 'make-folded') {
   const log = () => { store.sync(); return statSync(join(copy, 'records.log')).size; };
   const rows = cm.getPresentedMessages().map((m) => m.id);
   const openPeakMB = peak();
+  if (arg === 'compress') {
+    // What a running agent does: a few new messages, then the compressions they make due.
+    let wholeReads = 0;
+    const read = store.getStateJson;
+    store.getStateJson = function (id) { if (id === SUMMARIES) wholeReads++; return read.call(this, id); };
+    const started = now();
+    for (let i = 0; i < 12; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`NEW${i} ` + 'word '.repeat(60))])]);
+    let ticks = 0;
+    for (; ticks < 500 && !cm.isReady(); ticks++) await cm.tick();
+    const row = { mode: 'compress', openPeakMB, compressPeakMB: peak(), wholeReads, ticks, ready: cm.isReady(), ms: round(now() - started, 0) };
+    cm.close();
+    rmSync(copy, { recursive: true, force: true });
+    out(row);
+    process.exit(0);
+  }
   const before = log();
   const t = now();
   cm.retractRows([rows[100]]);
