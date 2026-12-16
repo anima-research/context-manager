@@ -305,6 +305,55 @@ describe('a retraction through another instance sharing the store', () => {
     }
   });
 
+  it('a merge that lands after the instance took up the store marks the sources it now holds, and none merges twice', async () => {
+    const { store, strategy: A, cm: a, calls, membrane } = await instanceA();
+    let b: ContextManager | undefined;
+    try {
+      for (let n = 1; n <= 2; n++) {
+        const ticking = a.tick();
+        await waitFor(() => calls.length === n);
+        calls[n - 1]!.release();
+        await deadline(ticking);
+      }
+      const merging = a.tick();
+      await waitFor(() => calls.length === 3);
+      const work = internals(A).pendingCompressionWork;
+      assert.ok(work && 'sourceIds' in work && calls[2]!.merge, 'premise: a merge is in flight');
+      const sources = [...work.sourceIds];
+      const raw = internals(A).chunkRecords.filter((r) => !r.compressed);
+      assert.ok(raw.length >= 2, 'premise: two records no summary covers');
+
+      // The other instance writes the chunk records; this one's next let-go
+      // finds that, and loads the store's lists in place of its own.
+      b = await ContextManager.open({ store, strategy: strategyFor(), membrane });
+      const before = internals(A).summaries;
+      await linesDuring(async () => {
+        b!.retractRows([raw.at(-1)!.sourceIds[0]!], { undone: true });
+        a.retractRows([raw.at(-2)!.sourceIds[0]!], { undone: true });
+        assert.notEqual(internals(A).summaries, before, 'premise: the instance took up the store during the call');
+        calls[2]!.release();
+        await deadline(merging);
+      });
+      const parentIn = (list: ReadonlyArray<{ id: string; mergedInto?: string }>) => sources.map((id) => list.find((s) => s.id === id)?.mergedInto);
+      const parent = internals(A).summaries.find((s) => s.level === 2)?.id;
+      assert.ok(parent, 'premise: the merge landed');
+      assert.deepEqual(parentIn(stored(store, SUMMARIES)), sources.map(() => parent));
+      assert.deepEqual(parentIn(internals(A).summaries), sources.map(() => parent), 'memory holds the marks the store holds');
+
+      await linesDuring(async () => {
+        for (let i = 0; i < 20; i++) await releasingUntil(calls, a.tick());
+      });
+      for (const id of sources) {
+        assert.equal(stored(store, SUMMARIES).filter((s) => s.sourceIds.includes(id)).length, 1, `${id} has one parent`);
+      }
+    } finally {
+      for (const call of calls) call.release();
+      b?.close();
+      a.close();
+      store.close();
+    }
+  });
+
   it('a merge whose source the other instance dropped before it began makes no call', async () => {
     const { store, strategy: A, cm: a, calls, membrane } = await instanceA();
     let b: ContextManager | undefined;
