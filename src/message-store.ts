@@ -151,7 +151,7 @@ class SlotCache {
   internals: StoredMessageInternal[] = [];
   /** Each message's place in `internals`, built at the first lookup. */
   ids: Map<MessageId, number> | null = null;
-  /** getAll's array, a new one after each write: callers key memos on its identity. */
+  /** What getAll last returned: the views of the first `stored.length` messages. A write means a new array, as callers key memos on its identity. */
   stored: StoredMessage[] | null = null;
 
   hold(internals: StoredMessageInternal[], revision: number | null): void {
@@ -423,10 +423,7 @@ export class MessageStore {
   private writeSlot<T>(write: () => T, apply: (slot: SlotCache, written: T) => boolean): T {
     const held = this.slotIsHeld();
     const written = write();
-    if (held && apply(this.slot, written)) {
-      this.slot.stored = null;
-      this.slot.revision = this.store.stateHeadOffset(this.stateId);
-    }
+    if (held && apply(this.slot, written)) this.slot.revision = this.store.stateHeadOffset(this.stateId);
     return written;
   }
 
@@ -436,6 +433,7 @@ export class MessageStore {
       (slot) => {
         slot.internals.splice(from, to - from);
         slot.ids = null;
+        slot.stored = null;
         return true;
       },
     );
@@ -682,6 +680,7 @@ export class MessageStore {
       (slot) => {
         // The round-trip form, as in append.
         slot.internals[index] = JSON.parse(payload.toString('utf8')) as StoredMessageInternal;
+        slot.stored = null;
         return true;
       },
     );
@@ -835,15 +834,18 @@ export class MessageStore {
    */
   getAll(): StoredMessage[] {
     const internals = this.getAllInternal();
-    // A compile calls this 10 to 14 times with no write in between.
-    return (this.slot.stored ??= internals.map((internal, i) => {
+    const stored = this.slot.stored;
+    if (stored?.length === internals.length) return stored;
+    // After appends only the new messages are viewed.
+    const views = internals.slice(stored?.length ?? 0).map((internal, i) => {
       let view = storedViews.get(internal);
       if (!view) {
         view = this.internalToStored(internal, internal.id, i);
         storedViews.set(internal, view);
       }
       return view;
-    }));
+    });
+    return (this.slot.stored = stored ? stored.concat(views) : views);
   }
 
   /**
