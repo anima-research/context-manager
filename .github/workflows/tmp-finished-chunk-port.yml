@@ -1,0 +1,40 @@
+name: tmp finished chunk on the port
+on: { push: { branches: [tmp/finished-chunk-port] } }
+permissions: { contents: read }
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22.12.0 }
+      - run: npm ci && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0
+      - run: npx tsc --noEmit && npm run build && bash scripts/test-each-file.sh
+      - name: the new test without the fix
+        run: |
+          git checkout 0c63b83e60a3fffccd8b7f35d3db278e9c37044c -- src && npm run build
+          if node --test dist/test/chunk-persistence.test.js > out.txt; then echo "PASSED WITHOUT THE FIX"; exit 1; fi
+          grep -E '^ *(✖|not ok)|the next tick read|^. (pass|fail)|^# (pass|fail)' out.txt | head -20
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env: { BUN_JSC_forceRAMSize: '68719476736' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: 0c63b83e60a3fffccd8b7f35d3db278e9c37044c, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: 8d6d315d147ce54e1c9c0e4a305fc7c232e54b26, path: after }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: (cd before && npm ci && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0) && (cd after && npm ci && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0)
+      - run: |
+          export N=40000; SRC=$PWD/before STORE=/tmp/made bun tmp-bench/finished.mjs make; du -sm /tmp/made
+          for arm in before after before after; do for mode in gc nogc; do
+            rm -rf /tmp/run && cp -r /tmp/made /tmp/run; echo "== $arm"
+            BUN_JSC_useGC=$([ $mode = gc ] && echo true || echo false) SRC=$PWD/$arm STORE=/tmp/run bun tmp-bench/finished.mjs $mode || echo "FAILED $arm $mode"
+          done; done
