@@ -97,8 +97,6 @@ export {
   type SerializedReceiptChainV2,
   type SerializedReceiptChainV3,
   type SerializedLeafBase,
-  type ReceiptPersistTarget,
-  MAX_PERSISTED_LEAF_DELTAS,
   LeafBaseMismatchError,
   type SerializedReceiptHead,
   type LeafRun,

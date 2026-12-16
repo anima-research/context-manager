@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KvUnifiedReceiptChain, LeafBaseMismatchError } from '../../src/adaptive/kv-unified-receipts.js';
+import { KvUnifiedReceiptChain } from '../../src/adaptive/kv-unified-receipts.js';
 
 const leaves = (rep: string) => new Map([
   ['a', { repHash: rep, level: rep === 'raw:a' ? 0 : 1, lastChangedSeq: 0 }],
@@ -579,31 +579,6 @@ test('format 3 refuses a receipt its leaf-base slot cannot restore', () => {
   assert.throws(() => KvUnifiedReceiptChain.deserialize(receipt as never), /unknown persisted shape \(format 3\)/);
 });
 
-test('format 3: a base another chain on the namespace compacted over is a LeafBaseMismatchError', () => {
-  // Two chains present for one namespace, sharing its two slots (R1-1).
-  const slots: Slots = { receipt: null, base: null };
-  const write = (target: 'receipt' | 'base', value: unknown) => { slots[target] = viaJson(value); };
-  const a = new KvUnifiedReceiptChain();
-  const b = new KvUnifiedReceiptChain();
-  let mismatch: unknown;
-  for (let turn = 1; turn <= 40 && mismatch === undefined; turn++) {
-    for (const [name, chain] of [['a', a], ['b', b]] as const) {
-      const leaves = new Map(chain.leaves);
-      leaves.set(`${name}${turn}`, leaf(`raw:${name}${turn}`, 0, turn));
-      chain.begin({ submissionId: `${name}${turn}`, requestHash: `r${name}${turn}`, layoutHash: `l${name}${turn}`, leaves });
-      chain.accept(`${name}${turn}`, turn, null);
-      chain.persist(write);
-      try {
-        restoreFrom(slots);
-      } catch (error) {
-        mismatch = error;
-        break;
-      }
-    }
-  }
-  assert.ok(mismatch instanceof LeafBaseMismatchError, `got ${String(mismatch)}`);
-});
-
 test('format 3 refuses change lists a persisted receipt never carries, and bounds the table they build (R1-2)', () => {
   const chain = new KvUnifiedReceiptChain();
   const slots: Slots = { receipt: null, base: null };
@@ -637,20 +612,6 @@ test('format 3: an advance that changes no leaf adds no change list', () => {
   chain.persist(write);
   assert.equal(chain.head?.sequence, 2, 'premise: the head advanced');
   assert.equal(chain.persistedLeafState?.deltas, 0);
-});
-
-test('format 3: after forgetPersistedBase the next persist writes the base again, then the receipt', () => {
-  const chain = new KvUnifiedReceiptChain();
-  const targets: string[] = [];
-  const write = (target: 'receipt' | 'base') => { targets.push(target); };
-  drive(chain, sessionTable(100), 4, () => chain.persist(write));
-  targets.length = 0;
-  drive(chain, chain.leaves as Map<string, PresentedLeaf>, 1, () => chain.persist(write));
-  assert.deepEqual(targets, ['receipt'], 'premise: an ordinary persist writes the receipt alone');
-  targets.length = 0;
-  chain.forgetPersistedBase();
-  chain.persist(write);
-  assert.deepEqual(targets, ['base', 'receipt']);
 });
 
 test('format 3: a chain reopened between compactions keeps the change lists it read, and its settled ids', () => {

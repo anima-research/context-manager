@@ -100,9 +100,7 @@ export type SerializedReceiptChain = SerializedReceiptChainV1 | SerializedReceip
 
 /** Format 3: the leaf table lives in its own slot (`SerializedLeafBase`),
  * rewritten only at compaction; the receipt names the base it builds on and
- * carries the change lists accepted since, oldest first. A base whose
- * `receiptHash` is the head's own is the table at the head (a compaction
- * whose receipt write did not land) and is used as is. */
+ * carries the change lists accepted since, oldest first. */
 export interface SerializedReceiptChainV3 {
   format: 3;
   head: SerializedReceiptHead | null;
@@ -127,22 +125,12 @@ export type ReceiptPersistTarget = 'receipt' | 'base';
 /** A compaction is due once the change lists' bytes times their count
  * exceed twice the base (this minimises base rewrites plus receipt growth),
  * or at this many lists. */
-export const MAX_PERSISTED_LEAF_DELTAS = 256;
+const MAX_PERSISTED_LEAF_DELTAS = 256;
 
 /** The leaf-base slot holds neither the base a format-3 receipt names nor
  * the table at its head: another chain on this namespace wrote it. */
 export class LeafBaseMismatchError extends Error {
-  constructor(
-    readonly baseReceiptHash: string | null,
-    readonly expectedBaseReceiptHash: string | null,
-    readonly headReceiptHash: string | null,
-  ) {
-    super(
-      `kv-unified receipt: the leaf base is the table at receipt ${String(baseReceiptHash)}, ` +
-        `but the receipt builds on ${String(expectedBaseReceiptHash)} (head ${String(headReceiptHash)})`,
-    );
-    this.name = 'LeafBaseMismatchError';
-  }
+  override name = 'LeafBaseMismatchError';
 }
 
 /** Settled submission ids are only consulted to make a late accept/fail for
@@ -350,7 +338,10 @@ export class KvUnifiedReceiptChain {
       // A compaction wrote the table at the head; its receipt write didn't land.
       deltas = [];
     } else {
-      throw new LeafBaseMismatchError(base.receiptHash, baseRef.receiptHash, head?.receiptHash ?? null);
+      throw new LeafBaseMismatchError(
+        `kv-unified receipt: the leaf base is the table at receipt ${base.receiptHash}, ` +
+          `but the receipt builds on ${baseRef.receiptHash} (head ${head?.receiptHash ?? null})`,
+      );
     }
     const chain = new KvUnifiedReceiptChain({
       head,
@@ -376,13 +367,9 @@ export class KvUnifiedReceiptChain {
       this.persistBase(write);
       return;
     }
-    let deltas = this.persistedDeltas;
-    let deltaBytes = this.persistedDeltaBytes;
-    if (this.unpersistedDeltas.length > 0) {
-      const fresh = this.unpersistedDeltas.map((changes) => encodeLeafRuns(changes.map((c) => [c.leafId, c.value] as const)));
-      deltas = [...deltas, ...fresh];
-      deltaBytes += fresh.reduce((sum, runs) => sum + JSON.stringify(runs).length, 0);
-    }
+    const fresh = this.unpersistedDeltas.map((changes) => encodeLeafRuns(changes.map((c) => [c.leafId, c.value] as const)));
+    const deltas = [...this.persistedDeltas, ...fresh];
+    const deltaBytes = fresh.reduce((sum, runs) => sum + JSON.stringify(runs).length, this.persistedDeltaBytes);
     write('receipt', this.serializeV3(base.receiptHash, deltas));
     this.persistedDeltas = deltas;
     this.persistedDeltaBytes = deltaBytes;
@@ -398,7 +385,7 @@ export class KvUnifiedReceiptChain {
     this.persistedBase = null;
   }
 
-  /** Size of the persisted form, for tests and diagnostics. */
+  /** The base this chain builds on, and the size of what it holds. */
   get persistedLeafState(): { baseReceiptHash: string | null; baseBytes: number; deltas: number; deltaBytes: number } | null {
     const base = this.persistedBase;
     return base === null
