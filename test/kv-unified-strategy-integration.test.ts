@@ -1594,7 +1594,7 @@ test('one pressure compile shares the archive across new offers and skips it for
   const store = fx.manager.getStore();
   const get = t.mock.method(store, 'getStateJson');
   const archiveReads = () => get.mock.calls.filter(({ arguments: [id] }) => id.endsWith('/autobio:summaries')).length;
-  // Another writer moves the slot, so the strategy can't use its own list.
+  // The slot moves, so the shared copy of the archive can't already be there.
   const slot = store.listStates().map(({ id }) => id).find((id) => id.endsWith('/autobio:summaries'))!;
   store.editStateItem(slot, 0, Buffer.from(JSON.stringify(store.getStateItemJson(slot, 0))));
   await fx.manager.compile(grace);
@@ -2583,6 +2583,15 @@ for (const field of ['text', 'provenance', 'local edit', 'missing slot'] as cons
     assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
   });
 }
+
+test('a source changed in memory only does not merge', async t => {
+  const fx = await pressureRaceFixture(t, {}, async () => acceptedMerge);
+  await fx.queue();
+  (fx.selected as unknown as { summaryById(id: string): SummaryEntry }).summaryById('L1-a').content = 'never written';
+  await fx.manager.tick();
+  assert.equal((fx.selected.persistedSummaries() as SummaryEntry[]).find(s => s.id === 'L1-a')!.mergedInto, undefined);
+  assert.equal(fx.selected.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
+});
 
 test('discarding a refused head preserves the rotation of surviving merges', async t => {
   const transient = new Error('rotate fixture');

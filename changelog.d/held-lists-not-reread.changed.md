@@ -1,4 +1,3 @@
-- A compression or merge no longer reads the whole stored summary list or
-  chunk-record list to find one index or one id while the strategy's own
-  lists are still the store's. A merge read the summary list about once per
-  source, and each read parsed the whole slot.
+- Marking the sources of a merge no longer reads the whole stored summary list
+  once per source, and a compression no longer reads it, while the strategy's
+  own list is still the store's.
