@@ -582,7 +582,7 @@ function rowsOfTheMessage(ids: readonly MessageId[]): string {
  * inspection remain available for recovery with switchBranch() or
  * setStrategy(). So do compression holds (holdCompression,
  * releaseCompression) and request settings (setToolDefinitions,
- * setSystemPrompt): they live in memory, and the strategy hears of a released
+ * setSystemPrompt, replaceSystemPrompt): they live in memory, and the strategy hears of a released
  * hold only once an attempt succeeds. So do the window's writes (presentRows,
  * retractRows, retractRemoved, retractAbsentRows), which require only an open
  * manager: they change the window the strategy reads, and the strategy
@@ -4783,10 +4783,21 @@ export class ContextManager {
    * conduct live in system voice, serving it at all is what keeps the
    * summarizer the same agent as the one whose memory it writes. Never
    * called, or called only with an empty value, leaves mint requests in
-   * their no-system-prompt shape.
+   * their no-system-prompt shape. An empty value is ignored, so a push that
+   * is momentarily empty doesn't blank the prompt; a host whose value is
+   * authoritative, "none" included, calls replaceSystemPrompt.
    */
   setSystemPrompt(text: string | undefined): void {
     if (text && text.length > 0) this.systemPrompt = text;
+  }
+
+  /**
+   * Host hook: replace the recorded system prompt outright. Unlike
+   * setSystemPrompt, an empty or undefined value clears it. A mint already
+   * in flight keeps the prompt it was built with.
+   */
+  replaceSystemPrompt(text: string | undefined): void {
+    this.systemPrompt = text && text.length > 0 ? text : undefined;
   }
 
   private createStrategyContext(): StrategyContext {
@@ -5711,7 +5722,7 @@ export class ContextManager {
    * close() with an app-owned store, not with one the manager owned, which
    * close() closes. describeRenderedForms(), which reads the strategy's
    * declared forms, and the manager's own setters, such as
-   * setSystemPrompt(), still answer, and releaseCompression() still doesn't
+   * setSystemPrompt() and replaceSystemPrompt(), still answer, and releaseCompression() still doesn't
    * throw. close() throws the store's own error when closing a store the
    * manager owns fails at its final sync; the store is closed all the same.
    * A second close() does nothing. A close() from inside a listener (onMessage,

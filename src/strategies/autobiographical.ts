@@ -14413,7 +14413,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)));
             // runAttempt prepares this request before dispatch and trace hashing.
             return {
-              ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),
+              ...(request.system ? { system: request.system } : {}),
               shedOversizeImages: true,
               messages: cleaned.map((m) => ({ participant: m.participant, content: stripEmptyTextBlocks(m.content) })).filter((m) => m.content.length > 0),
               config: structuredClone(request.config),
