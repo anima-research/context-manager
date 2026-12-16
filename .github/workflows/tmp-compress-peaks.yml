@@ -1,0 +1,35 @@
+name: Temporary compression peaks
+on:
+  push:
+    branches: [tmp/compress-peaks]
+permissions:
+  contents: read
+jobs:
+  ticks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { order: [installed once main pr532, pr532 main once installed, once pr532 installed main] }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - name: Build
+        run: |
+          for b in installed:v0.25.1 once:0b00ce9e37cfa772270d258cd3a291516aab6cfd main:72f5d9f pr532:4df88257ebf11dd88a7f631ca827553223658ce3; do
+            git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
+            (cd "/tmp/b/${b%%:*}" && npm ci --silent)
+          done
+          for b in installed once; do (cd /tmp/b/$b && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0); done
+          for b in installed once main pr532; do node -p "'$b chronicle ' + require('/tmp/b/$b/node_modules/@animalabs/chronicle/package.json').version"; done
+          npm install -g bun@1.4.4 --silent
+          node tmp-numbers/numbers.mjs make-folded /tmp/b/installed /tmp/folded 3000
+          node --max-old-space-size=8000 tmp-numbers/numbers.mjs inflate /tmp/b/installed /tmp/folded 286
+          free -m | head -2
+      - name: Measure
+        run: |
+          # As much memory as the host has, so that bun collects as it does there.
+          export BUN_JSC_forceRAMSize=68719476736
+          for b in ${{ matrix.order }}; do bun tmp-numbers/numbers.mjs ticks /tmp/b/$b /tmp/folded "${{ strategy.job-index }}" || echo "ENDED EARLY $b $?"; done

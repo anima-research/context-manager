@@ -231,6 +231,37 @@ if (phase === 'make-folded') {
   out({ at: 'collected', marked, ...collected });
   cm.close();
   rmSync(copy, { recursive: true, force: true });
+} else if (phase === 'ticks') {
+  // The most memory each tick reaches, for compressions and merges of six made due by new messages.
+  const { writeFileSync } = await import('node:fs');
+  const copy = `${storePath}-${process.pid}`;
+  cpSync(storePath, copy, { recursive: true });
+  const strategy = new AutobiographicalStrategy({ ...FOLDING, mergeThreshold: 6 });
+  const cm = await ContextManager.open({ path: copy, namespace: 'agent', strategy, membrane });
+  const store = cm.getStore();
+  let wholeReads = 0;
+  const read = store.getStateJson;
+  store.getStateJson = function (id) { if (id === SUMMARIES) wholeReads++; return read.call(this, id); };
+  const mem = (key) => Math.round(Number(new RegExp(`${key}:\\s+(\\d+) kB`).exec(readFileSync('/proc/self/status', 'utf8'))[1]) / 1e3);
+  const turns = async () => { for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done)); };
+  const above = () => strategy.summaries.filter((x) => x.level > 1).length;
+  for (let i = 0; i < 24; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`NEW${i} ` + 'word '.repeat(60))])]);
+  await turns();
+  const top = { compression: 0, merge: 0 }, ticks = { compression: 0, merge: 0 }, reads = { compression: 0, merge: 0 };
+  for (let n = 1; n < 100 && !cm.isReady(); n++) {
+    const merged = above(), made = strategy.summaries.length, readsBefore = wholeReads;
+    writeFileSync('/proc/self/clear_refs', '5'); // VmHWM starts again from what is held now
+    const before = mem('VmRSS'), t = now();
+    await cm.tick();
+    const peak = mem('VmHWM');
+    await turns();
+    const kind = above() > merged ? 'merge' : strategy.summaries.length > made ? 'compression' : 'other';
+    out({ tick: n, kind, before, peak, afterTurns: mem('VmRSS'), wholeReads: wholeReads - readsBefore, ms: round(now() - t, 0) });
+    if (kind !== 'other') { top[kind] = Math.max(top[kind], peak); ticks[kind]++; reads[kind] += wholeReads - readsBefore; }
+  }
+  out({ summary: true, order: arg, ready: cm.isReady(), top, ticks, reads });
+  cm.close();
+  rmSync(copy, { recursive: true, force: true });
 } else if (phase === 'make-history') {
   const cm = await ContextManager.open({ path: storePath, strategy: new PassthroughStrategy() });
   for (let i = 0; i < Number(arg); i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + `word${i % 97} `.repeat(220))]);
