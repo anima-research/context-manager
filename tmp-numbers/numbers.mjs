@@ -62,6 +62,39 @@ if (phase === 'make-folded') {
   again.close();
   rmSync(copy, { recursive: true, force: true });
   out({ mode: mode ?? 'one by one', removals, totalMs: round(ms), logMB: mb(grew), logKBPerRemoval: round(grew / removals / 1e3), msPerRemoval: round(ms / removals), summariesMB, openStoreMs: round(openStoreMs), firstReadMs: round(firstReadMs), openManagerMs: round(openManagerMs) });
+} else if (phase === 'inflate') {
+  // Pads every summary's text so that the stored list is `arg` MB, as a long-lived agent's is.
+  const store = JsStore.openOrCreate({ path: storePath });
+  const list = store.getStateJson(SUMMARIES);
+  const each = Math.floor((Number(arg) * 1e6) / list.length);
+  let seed = 1;
+  const word = () => ((seed = (seed * 48271) % 2147483647)).toString(36);
+  for (const s of list) { const words = []; for (let n = 0; n < each;) { const w = word(); words.push(w); n += w.length + 1; } s.content = words.join(' '); }
+  store.setStateJson(SUMMARIES, list);
+  out({ summaries: list.length, summariesMB: mb(JSON.stringify(list).length) });
+  store.close();
+} else if (phase === 'peak') {
+  // The most memory the process ever held: by the open, by one removal, by ten.
+  const copy = `${storePath}-${process.pid}`;
+  cpSync(storePath, copy, { recursive: true });
+  const peak = () => round(process.resourceUsage().maxRSS / 1e3, 0);
+  const cm = await folding({ path: copy });
+  const store = cm.getStore();
+  const log = () => { store.sync(); return statSync(join(copy, 'records.log')).size; };
+  const rows = cm.getPresentedMessages().map((m) => m.id);
+  const openPeakMB = peak();
+  const before = log();
+  const t = now();
+  cm.retractRows([rows[100]]);
+  const oneMs = now() - t;
+  const onePeakMB = peak();
+  for (let i = 1; i < 10; i++) cm.retractRows([rows[100 + i * 40]]);
+  const tenPeakMB = peak();
+  const logMB = mb(log() - before);
+  const settled = memory();
+  cm.close();
+  rmSync(copy, { recursive: true, force: true });
+  out({ openPeakMB, onePeakMB, tenPeakMB, afterGc: settled, oneRemovalMs: round(oneMs), logMBForTen: logMB });
 } else if (phase === 'make-history') {
   const cm = await ContextManager.open({ path: storePath, strategy: new PassthroughStrategy() });
   for (let i = 0; i < Number(arg); i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + `word${i % 97} `.repeat(220))]);
