@@ -6,8 +6,9 @@ import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy } from '../
 import type { AutobiographicalOptions } from '../src/index.js';
 import type { Chunk } from '../src/strategies/autobiographical.js';
 
-// Parallel calls answered one result to a message, with a chunk ending
-// between the results: the later results' chunk doesn't hold their call (#354).
+// A chunk can end between a call and its result: between parallel results
+// stored one to a message (#354), or inside a long reply stored in pieces,
+// whose calls are on the first piece.
 
 const STORE = './test-late-tool-results';
 const clean = () => rmSync(STORE, { recursive: true, force: true });
@@ -23,7 +24,7 @@ const result = (id: string, content: string | ContentBlock[], extra = {}) => ({ 
 async function compress(
   Strategy: typeof AutobiographicalStrategy,
   options: AutobiographicalOptions = {},
-  { refuse, turnAfterFirst = false }: { refuse?: (sent: string) => boolean; turnAfterFirst?: boolean } = {},
+  { refuse, turnAfterFirst = false, reply }: { refuse?: (sent: string) => boolean; turnAfterFirst?: boolean; reply?: string } = {},
 ) {
   clean();
   const answered: string[] = [];
@@ -43,16 +44,19 @@ async function compress(
   const manager = await ContextManager.open({ path: STORE, strategy, membrane: membrane as never });
   manager.setToolDefinitions([{ name: 'read_file', description: 'read', inputSchema: { type: 'object' } }]);
   for (let i = 0; i < 4; i++) manager.addMessage(i % 2 ? 'agent' : 'user', [text(long(`turn-${i}`, 8))]);
-  manager.addMessage('agent', RESULTS.map((i) => use(`call-${i}`)));
-  for (const i of RESULTS) {
-    manager.addMessage('user', [result(`call-${i}`, long(`result-${i}`, 30))]);
-    if (turnAfterFirst && i === 1) manager.addMessage('user', [text('turn-9')]);
+  const calls = RESULTS.map((i) => use(`call-${i}`));
+  const results = RESULTS.map((i) => result(`call-${i}`, long(`result-${i}`, 30)));
+  manager.addMessage('agent', reply ? [text(reply), ...calls] : calls);
+  for (const content of reply ? [results] : results.map((r) => [r])) {
+    manager.addMessage('user', content);
+    if (turnAfterFirst && content[0] === results[0]) manager.addMessage('user', [text('turn-9')]);
   }
   for (let i = 10; i < 40; i++) manager.addMessage(i % 2 ? 'agent' : 'user', [text(long(`turn-${i}`, 8))]);
   for (let i = 0; i < 100; i++) await manager.tick();
   const { chunks } = strategy as unknown as { chunks: Chunk[] };
   assert.ok(chunks.length > 0 && chunks.every((c) => c.compressed), 'premise: every chunk is compressed');
-  const parted = chunks.filter((c) => c.messages.some((m) => m.content.some((b) => b.type === 'tool_result'))).length > 1;
+  const holds = (c: Chunk, type: string) => c.messages.some((m) => m.content.some((b) => b.type === type));
+  const parted = chunks.some((c) => holds(c, 'tool_result') && !holds(c, 'tool_use'));
   const l2 = manager.getSummariesInRange({ level: 2 }).map((s) => answered[Number(/memory (\d+)\./.exec(s.content)![1]) - 1]!);
   await manager.close();
   return { answered, parted, l2 };
@@ -65,15 +69,21 @@ describe('a tool result that lands in a later chunk than its call', () => {
   for (const [name, Strategy] of [['autobiographical', AutobiographicalStrategy], ['Knowledge', KnowledgeStrategy]] as const) {
     it(`reaches the summarizer with its call's name and input, under the ${name} chunker`, async () => {
       const { answered, parted } = await compress(Strategy);
-      assert.ok(parted, 'premise: a chunk ends between the results');
+      assert.ok(parted, 'premise: a chunk ends between the calls and a result');
       assert.deepEqual(reached(answered), RESULTS);
       assert.ok(answered.some((r) => r.includes('[Result from an earlier tool call: read_file {"path":"call-6.txt"}]')));
     });
   }
 
+  it('reaches the summarizer when the reply that made the calls is long enough to be stored in pieces', async () => {
+    const { answered, parted } = await compress(AutobiographicalStrategy, { adaptiveResolution: true }, { reply: long('reply', 300) });
+    assert.ok(parted, 'premise: a chunk ends between the calls and a result');
+    assert.deepEqual(reached(answered), RESULTS);
+  });
+
   it('reaches the merge over its own chunk\'s summary, whose request holds the raw messages', async () => {
     const { l2, parted } = await compress(AutobiographicalStrategy, { mergeThreshold: 2 });
-    assert.ok(parted, 'premise: a chunk ends between the results');
+    assert.ok(parted, 'premise: a chunk ends between the calls and a result');
     assert.ok(!l2.some((r) => r.includes('result-1 ') && r.includes('result-6 ')), 'premise: no merge covers every result');
     assert.deepEqual(reached(l2), RESULTS);
   });
