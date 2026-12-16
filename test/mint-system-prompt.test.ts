@@ -33,14 +33,13 @@
  * that both mint families carry the set prompt, that it leads the request
  * rather than being spliced into the replayed messages, that an undeclared
  * host leaves the pre-threading request shape untouched, and that
- * KnowledgeStrategy inherits it. Five pin the SLOT, which is last-value-wins
- * behaviour, not history. Two are setSystemPrompt's: 'a later non-empty call
- * replaces the recorded prompt' and 'an empty or undefined later call never
- * downgrades a recorded prompt'. Three are replaceSystemPrompt's: a clear by
- * undefined, a clear by '', and a replacement followed by a clear and then a
- * setSystemPrompt that restores a prompt. No case here asserts that a mint
- * receives the prompt that was in force during the span it compresses,
- * because the mechanism does not retain one.
+ * KnowledgeStrategy inherits it. Two pin the SLOT, which is last-value-wins
+ * behaviour, not history: 'a later non-empty call replaces the recorded
+ * prompt' and 'an empty or undefined later call never downgrades a recorded
+ * prompt'. The replaceSystemPrompt cases pin that it can clear the slot too.
+ * No case here asserts that a mint receives the prompt that was in
+ * force during the span it compresses, because the mechanism does not retain
+ * one.
  */
 
 import { describe, it, before, after } from 'node:test';
