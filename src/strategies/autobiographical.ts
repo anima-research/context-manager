@@ -3822,7 +3822,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this._l1ByMessage = null;
     this._recordChunks = null;
     this._salience = null;
-    this._exactL1 = null;
     this._postStripMemo = null;
     this._coverageMemo = null;
     delete this.kvUnifiedReuse.forest;
@@ -4811,7 +4810,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
     const persisted = this.readPersistedSummariesShared();
-    if (!Array.isArray(persisted)) return undefined;
+    if (persisted === this.summaries || !Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
     );
@@ -4820,25 +4819,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return this.heldExactL1(chunkIdKey);
   }
 
-  /** First held L1 per joined source-id key, rebuilt only when the summary
-   *  list's entries change (the scan joined every L1's ids on every call). */
-  private _exactL1: { entries: readonly SummaryEntry[]; byKey: Map<string, SummaryEntry> } | null = null;
+  /** The first held L1 over exactly these sources. Only one that starts as the key does has its ids joined. */
   private heldExactL1(chunkIdKey: string): SummaryEntry | undefined {
-    const memo = this._exactL1;
-    const current = this.summaries;
-    let byKey: Map<string, SummaryEntry>;
-    if (memo && memo.entries.length === current.length && memo.entries.every((s, i) => s === current[i])) {
-      byKey = memo.byKey;
-    } else {
-      byKey = new Map();
-      for (const summary of current) {
-        if (summary.level !== 1) continue;
-        const key = summary.sourceIds.join(':');
-        if (!byKey.has(key)) byKey.set(key, summary);
-      }
-      this._exactL1 = { entries: [...current], byKey };
-    }
-    return byKey.get(chunkIdKey);
+    return this.summaries.find(({ level, sourceIds }) =>
+      level === 1 && chunkIdKey.startsWith(sourceIds[0] ?? '') && sourceIds.join(':') === chunkIdKey);
   }
 
   /**
@@ -5006,8 +4990,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * mergedInto isn't compared, because it is mutable graph state, not
    * authored node identity.
    */
-  private persistedCanonicalSummariesById(): Map<string, SummaryEntry> {
+  private persistedCanonicalSummariesById(): ReadonlyMap<string, SummaryEntry> {
     const stored = this.readPersistedSummariesShared();
+    if (stored === this.summaries) return this.summaryIndex(); // each is its own stored copy
     if (!Array.isArray(stored)) return new Map();
     const copiesById = new Map<string, SummaryEntry[]>();
     for (const alternate of stored as Array<SummaryEntry | null>) {
@@ -5341,7 +5326,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // not trust a merely in-memory node, even though production pushSummary()
     // normally appends synchronously before it enters the local mirror.
     const byId = this.persistedCanonicalSummariesById();
-    const position = new Map(allMessages.map((message, index) => [message.id, index]));
+    const position = this.positionIndex(allMessages);
     const orderedParents = keptSummaries
       .map((summary) => byId.get(summary.id))
       .filter((summary): summary is SummaryEntry => !!summary && summary.level > 1)
@@ -8090,14 +8075,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * grouping without a store view) this degrades to record order, as
    * ownershipPositionIndex does.
    */
-  protected mergePositionIndex(): Map<MessageId, number> {
+  protected mergePositionIndex(): ReadonlyMap<MessageId, number> {
     const listing = this._storeOrderSource;
     if (listing?.length === 0) return new Map();
-    const { members, chunkMember } = this.ownedMembers();
-    if (!listing) return new Map(members.map((id, i) => [id, i] as const));
-    const index = new Map(this._storeOrder);
+    if (!listing) return new Map(this.ownedMembers().members.map((id, i) => [id, i] as const));
+    // The shared store order, copied only to add a chunk member it lacks.
+    let index = this._storeOrder;
     let position = listing.length;
-    for (const id of members) if (!index.has(id) && chunkMember.has(id)) index.set(id, position++);
+    for (const chunk of this.chunks) for (const { id } of chunk.messages) {
+      if (index.has(id)) continue;
+      if (index === this._storeOrder) index = new Map(index);
+      index.set(id, position++);
+    }
     return index;
   }
 
@@ -8143,15 +8132,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return { members, chunkMember };
   }
 
-  /** First live L1 per message id (the fold-path fallback in selectAdaptive),
-   *  rebuilt only when the summary list's entries change. */
+  /** First live L1 per message id. New entries at the list's end are added to
+   *  the map in place, so a caller must not hold it across an await. */
   private _l1ByMessage: { entries: readonly SummaryEntry[]; map: Map<MessageId, SummaryId> } | null = null;
   private l1ByMessageIndex(): Map<MessageId, SummaryId> {
     const memo = this._l1ByMessage;
     const current = this.summaries;
-    if (memo && memo.entries.length === current.length && memo.entries.every((s, i) => s === current[i])) return memo.map;
-    const map = new Map<MessageId, SummaryId>();
-    for (const s of current) {
+    const grown = memo !== null && memo.entries.length <= current.length && memo.entries.every((s, i) => s === current[i]);
+    if (grown && memo.entries.length === current.length) return memo.map;
+    const map = grown ? memo.map : new Map<MessageId, SummaryId>();
+    for (const s of grown ? current.slice(memo.entries.length) : current) {
       if (s.level !== 1) continue;
       for (const mid of s.sourceIds) {
         if (!map.has(mid)) map.set(mid, s.id);
@@ -12261,12 +12251,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       return;
     }
 
-    const coveredByL1 = new Set<string>();
-    for (const s of this.summaries) {
-      if (s.level === 1 && Array.isArray(s.sourceIds)) {
-        for (const id of s.sourceIds) coveredByL1.add(id);
-      }
-    }
+    const coveredByL1 = this.l1ByMessageIndex();
 
     // 2. FULLY COVERED (non-exact) → drop rather than duplicate history
     //    (bug 6.10, Tengro): boundaries shifted across a rebuild and every
@@ -12434,9 +12419,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // canonical order instead so recall pairs remain chronological for every ID
     // representation and newly-created summaries extend rather than splice the
     // provider-cache prefix.
-    const messageOrder = new Map<MessageId, number>(
-      allMessages.map((message, index) => [message.id, index]),
-    );
+    const messageOrder = this.positionIndex(allMessages);
     const chunkFirstId = chunk.messages[0]?.id;
     // The chunk's start is its first message still in the store: a host can
     // remove a stored message (agent-framework's Discord module does, on a
@@ -12525,8 +12508,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // removed starts at its first message still there, and one with none
       // left isn't recalled. A chunk with no message left (chunkStartIdx -1)
       // recalls none.
-      const summariesById = new Map<string, SummaryEntry>();
-      for (const s of this.summaries) summariesById.set(s.id, s);
+      const summariesById = this.summaryIndex();
       const startOf = new Map<string, number>();
       for (const s of frontier) startOf.set(s.id, this.summaryStartInStore(s, messageOrder, summariesById));
       const priorSummaries = frontier
@@ -13449,7 +13431,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           : this.compressionResponseInputTokens(counted);
 
       const summariesById = this.persistedCanonicalSummariesById();
-      const messagePosition = new Map(allMessages.map((message, index) => [message.id, index]));
+      const messagePosition = this.positionIndex(allMessages);
       const canonicalLeafIds = keptSummaries.flatMap(
         (summary) => this.recallCurveLeafIds(summary, summariesById, messagePosition) ?? [],
       ).sort((a, b) => (messagePosition.get(a) ?? 0) - (messagePosition.get(b) ?? 0));
@@ -15211,7 +15193,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * exists to prevent. For the same reason a chunk's runs end where this
    * process won't retry its request (endChunkFailureRuns).
    */
-  private pendingRetrySpans(messageOrder: Map<MessageId, number>): Array<[number, number, number]> {
+  private pendingRetrySpans(messageOrder: ReadonlyMap<MessageId, number>): Array<[number, number, number]> {
     const spans: Array<[number, number, number]> = [];
     const addSpan = (ids: readonly string[], level: number): void => {
       let first = Infinity;
@@ -15242,7 +15224,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return spans;
   }
 
-  protected mergeRunsInput(position: Map<MessageId, number> = this.mergePositionIndex()): StoreRunsInput<SummaryEntry> {
+  protected mergeRunsInput(position: ReadonlyMap<MessageId, number> = this.mergePositionIndex()): StoreRunsInput<SummaryEntry> {
     const queued = new Set<string>();
     for (const m of this.mergeQueue) for (const id of m.sourceIds) queued.add(id);
     return {
@@ -15522,7 +15504,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * store parented or dropped it, and this one takes that up when its next
    * merge or compression reads the store.
    */
-  private carryStranded(level: number, position: Map<MessageId, number>): void {
+  private carryStranded(level: number, position: ReadonlyMap<MessageId, number>): void {
     for (;;) {
       const base = this.mergeRunsInput(position);
       const roots = this.summaries.filter((s) => s.level === level && !getSummaryParentId(s) && !base.queued.has(s.id));
@@ -15857,11 +15839,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const llmMessages: Array<{ participant: string; content: ContentBlock[] }> = [];
 
     // Build lookup maps
-    const summariesById = new Map<string, SummaryEntry>();
-    for (const s of this.summaries) summariesById.set(s.id, s);
+    const summariesById = this.summaryIndex();
     const allMessages = ctx.messageStore.getAll();
-    const messageById = new Map<MessageId, typeof allMessages[number]>();
-    for (const m of allMessages) messageById.set(m.id, m);
+    const positionOf = this.positionIndex(allMessages);
 
     // Compute every leaf message id covered by this merge's lineage —
     // these are part of the TARGET and must not also appear in the
@@ -15884,7 +15864,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // only when none is: nothing in the store says when that history
     // happened, so the merge gets no head (headAsOf) and recalls no summary
     // (1a), as a compression chunk in that state does.
-    const positionOf = this.positionIndex(allMessages);
     const mergeStartIdx = this.startInStore(sourceLeafIds, positionOf);
 
     // ---- 1a. PRIOR RECALL SET (chronologically before merge range) ----
@@ -16103,7 +16082,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       } else if (src.sourceLevel === 0) {
         // Source is an L1; its sourceIds are raw message ids. Emit them raw.
         for (const messageId of src.sourceIds) {
-          const m = messageById.get(messageId);
+          const m = allMessages[positionOf.get(messageId) ?? -1];
           if (m) {
             llmMessages.push({ participant: m.participant, content: compressionInputContent(m.content) });
           }
@@ -20640,8 +20619,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     openedMessageIds: Set<MessageId>;
     coveredMessageIds: Set<MessageId>;
   } {
-    const summariesById = new Map<string, SummaryEntry>();
-    for (const s of this.summaries) summariesById.set(s.id, s);
+    const summariesById = this.summaryIndex();
     const holdsForceRaw = (summary: SummaryEntry): boolean => {
       if (forceRawMessageIds.size === 0) return false;
       const leaves = new Set<MessageId>();
