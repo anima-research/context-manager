@@ -35,7 +35,7 @@ class Probe extends AutobiographicalStrategy {
       getAll: () => messageIds.map((id) => ({ id })),
     } as never);
   }
-  mergePositions(messageIds?: string[]): Map<string, number> {
+  mergePositions(messageIds?: string[]): ReadonlyMap<string, number> {
     if (messageIds) this.refreshStoreOrder(messageIds.map((id) => ({ id })));
     return this.mergePositionIndex();
   }

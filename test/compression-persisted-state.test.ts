@@ -135,6 +135,21 @@ describe('compression lifecycle: persisted state', () => {
     manager.close();
   });
 
+  it('a message is not summarized again by a second chunk record over it once the first has its summary', async (t) => {
+    const { path, ids } = await seeded(t, (store, ids) => {
+      store.appendToStateJson(CHUNKS, { id: 'c-0', sourceIds: ids.slice(0, 4), compressed: false });
+      store.appendToStateJson(CHUNKS, { id: 'c-1', sourceIds: ids.slice(1, 3), compressed: false });
+    });
+    logged('warn', t);
+    logged('error', t);
+    const manager = await ContextManager.open({ path, strategy: new AutobiographicalStrategy(config()), membrane: membraneOf().membrane });
+    for (let i = 0; i < 4; i++) await manager.tick();
+    const summarized = (manager.getStore().getStateJson(SUMS) as Array<{ sourceIds: string[] }>).flatMap((summary) => summary.sourceIds);
+    assert.ok(summarized.includes(ids[1]!), 'premise: one of the two records was compressed');
+    assert.deepEqual(summarized, [...new Set(summarized)], 'no message is in two summaries');
+    manager.close();
+  });
+
   it('a chunk the overlap guard keeps out of the queue counts as pending compression debt', async (t) => {
     const { path } = await seeded(t, (store, ids) => {
       store.appendToStateJson(CHUNKS, { id: 'c-0', sourceIds: ids.slice(0, 4), compressed: false });
