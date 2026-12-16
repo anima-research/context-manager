@@ -621,6 +621,24 @@ describe('a half-written unfold', () => {
 
   const LISTS = ['summaries', 'chunks', 'mergeQueue'].map((name) => `agent/autobio:${name}`);
 
+  it('a retraction writes no chunk record over its neighbour where the load left a stored one out', async () => {
+    const { path, ids } = await foldedStore(24);
+    const store = JsStore.openOrCreate({ path });
+    const records = store.getStateJson(LISTS[1]!) as Internals['chunkRecords'];
+    store.setStateJson(LISTS[1]!, [{ note: 'no id, no rows' }, ...records]);
+    const strategy = new AutobiographicalStrategy(FOLDING);
+    await linesDuring(async () => {
+      const cm = await ContextManager.open({ store, namespace: 'agent', strategy, membrane: mockMembrane() });
+      assert.equal(internals(strategy).chunkRecords.length, records.length, 'premise: the load left it out');
+      cm.retractRows([ids[4]!]);
+      cm.close();
+    });
+    const stored = store.getStateJson(LISTS[1]!) as Internals['chunkRecords'];
+    assert.deepEqual(stored.map((r) => r.id), records.map((r) => r.id));
+    assert.ok(stored.every((r) => !r.sourceIds.includes(ids[4]!)), 'no record holds the row');
+    store.close();
+  });
+
   /** What opening the store leaves in its summaries and chunk records. */
   async function openedLists(path: string) {
     let cm!: ContextManager;
