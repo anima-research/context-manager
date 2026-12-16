@@ -6,6 +6,40 @@ permissions:
   contents: read
 jobs:
   numbers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+      - name: Build plain 0.25.1, main, 531 alone and 532
+        run: |
+          for b in installed:v0.25.1 main:72f5d9f only531:8873b6b6cbe708ac70acf13d0ba9b324fad99048 pr532:4df88257ebf11dd88a7f631ca827553223658ce3; do
+            git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
+            (cd "/tmp/b/${b%%:*}" && npm ci --silent)
+          done
+          (cd /tmp/b/installed && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0)
+          for b in installed main only531 pr532; do node -p "'$b chronicle ' + require('/tmp/b/$b/node_modules/@animalabs/chronicle/package.json').version"; done
+          npm install -g bun@1.4.4 --silent
+      - name: Measure
+        run: |
+          set -euo pipefail
+          n() { node --expose-gc --max-old-space-size=8000 tmp-numbers/numbers.mjs "$@" | tee -a /tmp/results.jsonl; }
+          n make-folded /tmp/b/installed /tmp/folded 3000
+          for i in 1 2 3; do for b in installed main pr532; do n letgo /tmp/b/$b /tmp/folded 150; n letgo /tmp/b/$b /tmp/folded 1500 onecall; done; done
+          n inflate /tmp/b/installed /tmp/folded 286
+          for i in 1 2; do for b in installed main only531 pr532; do
+            n peak /tmp/b/$b /tmp/folded
+            bun tmp-numbers/numbers.mjs held /tmp/b/$b /tmp/folded sync | tee -a /tmp/results.jsonl
+          done; done
+          for i in 1 2; do for b in installed main pr532; do n peak /tmp/b/$b /tmp/folded compress; done; done
+      - if: always()
+        run: cat /tmp/results.jsonl >> "$GITHUB_STEP_SUMMARY" || true
+  merges:
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -18,7 +52,7 @@ jobs:
           node-version: '22.12.0'
       - name: Build plain 0.25.1, 0.25.1 with the marks reading memory, main and 532
         run: |
-          for b in installed:v0.25.1 marks:v0.25.1 once:v0.25.1 main:72f5d9f pr532:28ca24191a13151d81dc617c920d08907d72f440; do git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"; done
+          for b in installed:v0.25.1 marks:v0.25.1 once:v0.25.1 main:72f5d9f pr532:4df88257ebf11dd88a7f631ca827553223658ce3; do git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"; done
           python3 - <<'PY'
           p = '/tmp/b/marks/src/strategies/autobiographical.ts'; s = open(p).read()
           a = '    const store = this.store;\n    const stored = store.getStateJson(this.summariesStateId);\n    if (!Array.isArray(stored)) {\n      this.heldAsStoredAt.delete(this.summariesStateId);'

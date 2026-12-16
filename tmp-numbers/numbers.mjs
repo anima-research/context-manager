@@ -173,7 +173,7 @@ if (phase === 'make-folded') {
   for (let i = 1; i <= 2; i++) {
     for (const key of Object.keys(seen)) delete seen[key];
     const t = now();
-    await cm.compile();
+    await cm.compile({ maxTokens: 10_000_000, reserveForResponse: 4000 });
     out({ at: `compile ${i}`, ms: round(now() - t, 0), reads: { ...seen }, ...look() });
   }
   JsStore.prototype.getStateJson = plainRead;
