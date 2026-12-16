@@ -195,19 +195,25 @@ function emptyMembrane() {
 }
 
 /**
- * Run `fn` with the store refusing every write of `ids` (setStateJson), as a
- * write that fails after the window's tombstone landed does.
+ * Run `fn` with the store refusing every write of `ids`, whole or of one
+ * entry, as a write that fails after the window's tombstone landed does.
+ * `refused` hears of each.
  */
-function refusingWrites<T>(store: JsStore, ids: readonly string[], fn: () => T): T {
-  const real = store.setStateJson.bind(store);
-  (store as unknown as { setStateJson: typeof real }).setStateJson = (id: string, value: unknown) => {
-    if (ids.includes(id)) throw new Error(`zz the store refused the write of ${id}`);
-    return real(id, value);
-  };
+function refusingWrites<T>(store: JsStore, ids: readonly string[], fn: () => T, refused?: () => void): T {
+  const own = store as unknown as Record<string, (id: string, ...rest: unknown[]) => unknown>;
+  const names = ['setStateJson', 'editStateItem', 'redactStateItems'];
+  for (const name of names) {
+    const real = own[name]!;
+    own[name] = (id, ...rest) => {
+      if (!ids.includes(id)) return real.call(store, id, ...rest);
+      refused?.();
+      throw new Error(`zz the store refused the write of ${id}`);
+    };
+  }
   try {
     return fn();
   } finally {
-    (store as unknown as { setStateJson: typeof real }).setStateJson = real;
+    for (const name of names) delete own[name];
   }
 }
 
@@ -290,6 +296,55 @@ describe('a retraction through another instance sharing the store', () => {
       assert.ok(refolded, 'premise: the other instance refolded the record of the dropped source');
       const chunk = internals(A).chunks.find((c) => c.recordId === refolded.id);
       assert.ok(chunk && !chunk.compressed && internals(A).compressionQueue.includes(internals(A).chunks.indexOf(chunk)), `the refolded record is queued again: ${JSON.stringify(chunk)}`);
+    } finally {
+      for (const call of calls) call.release();
+      b?.close();
+      a.close();
+      store.close();
+    }
+  });
+
+  it('a merge that lands after the instance took up the store marks the sources it now holds, and none merges twice', async () => {
+    const { store, strategy: A, cm: a, calls, membrane } = await instanceA();
+    let b: ContextManager | undefined;
+    try {
+      for (let n = 1; n <= 2; n++) {
+        const ticking = a.tick();
+        await waitFor(() => calls.length === n);
+        calls[n - 1]!.release();
+        await deadline(ticking);
+      }
+      const merging = a.tick();
+      await waitFor(() => calls.length === 3);
+      const work = internals(A).pendingCompressionWork;
+      assert.ok(work && 'sourceIds' in work && calls[2]!.merge, 'premise: a merge is in flight');
+      const sources = [...work.sourceIds];
+      const raw = internals(A).chunkRecords.filter((r) => !r.compressed);
+      assert.ok(raw.length >= 2, 'premise: two records no summary covers');
+
+      // The other instance writes the chunk records; this one's next let-go
+      // finds that, and loads the store's lists in place of its own.
+      b = await ContextManager.open({ store, strategy: strategyFor(), membrane });
+      const before = internals(A).summaries;
+      await linesDuring(async () => {
+        b!.retractRows([raw.at(-1)!.sourceIds[0]!], { undone: true });
+        a.retractRows([raw.at(-2)!.sourceIds[0]!], { undone: true });
+        assert.notEqual(internals(A).summaries, before, 'premise: the instance took up the store during the call');
+        calls[2]!.release();
+        await deadline(merging);
+      });
+      const parentIn = (list: ReadonlyArray<{ id: string; mergedInto?: string }>) => sources.map((id) => list.find((s) => s.id === id)?.mergedInto);
+      const parent = internals(A).summaries.find((s) => s.level === 2)?.id;
+      assert.ok(parent, 'premise: the merge landed');
+      assert.deepEqual(parentIn(stored(store, SUMMARIES)), sources.map(() => parent));
+      assert.deepEqual(parentIn(internals(A).summaries), sources.map(() => parent), 'memory holds the marks the store holds');
+
+      await linesDuring(async () => {
+        for (let i = 0; i < 20; i++) await releasingUntil(calls, a.tick());
+      });
+      for (const id of sources) {
+        assert.equal(stored(store, SUMMARIES).filter((s) => s.sourceIds.includes(id)).length, 1, `${id} has one parent`);
+      }
     } finally {
       for (const call of calls) call.release();
       b?.close();
@@ -1038,6 +1093,74 @@ describe('a retraction through another instance sharing the store', () => {
       assert.ok(!lines.some((line) => line.includes("aren't as this instance holds them")), `nothing was taken up: ${lines.join('\n')}`);
       assert.deepEqual(reads, [[CHUNKS], []], 'the chunk records, which another write moved, were read once, and the summaries not at all');
     } finally {
+      for (const call of calls) call.release();
+      a.close();
+      store.close();
+    }
+  });
+
+  // The verifier's plant at 4233830 (post-#350 follow-up): writeHeldState
+  // drops the revision it held the state at before the write, so a write
+  // that throws without landing, which leaves the revision where it was,
+  // doesn't read as one nothing moved. Where the read back throws too,
+  // memory has taken the let-go's side (writeUnfolded) and the store still
+  // holds the L1: only the next retraction's compare finds that, and lets
+  // go of the row the store still folds.
+  it("a retraction after this instance's own write of the summaries threw without landing, its read back throwing too, reads the store and lets go of the row the store still folds", async () => {
+    const { store, strategy: A, cm: a, calls } = await instanceA();
+    const handle = store as unknown as Record<string, unknown>;
+    try {
+      const ticking = a.tick();
+      await waitFor(() => calls.length === 1);
+      calls[0]!.release();
+      await deadline(ticking);
+      const l1 = internals(A).summaries.find((s) => s.level === 1)!;
+      const row = l1.sourceIds[0]!;
+      // A row past the last closed chunk, which nothing folds, so its let-go writes no summaries.
+      for (let i = 24; i < 26; i++) a.presentRows([a.addMessage('User', [{ type: 'text', text: `${i} zz` }])]);
+      const folded = new Set([
+        ...internals(A).summaries.flatMap((s) => s.sourceIds),
+        ...internals(A).chunkRecords.flatMap((r) => r.sourceIds),
+      ]);
+      const loose = a.getPresentedMessages().map((m) => m.id).filter((id) => !folded.has(id));
+      assert.ok(loose.length >= 1, `premise: a row nothing folds: ${JSON.stringify(internals(A).chunkRecords)}`);
+
+      const realRead = store.getStateJson.bind(store);
+      let readFails = false;
+      handle.getStateJson = (id: string) => {
+        if (readFails && id === SUMMARIES) {
+          readFails = false;
+          throw new Error('zz the read back of the summaries threw');
+        }
+        return realRead(id);
+      };
+      let first: string[];
+      try {
+        first = await linesDuring(async () => {
+          refusingWrites(store, [SUMMARIES], () => { a.retractRows([row], { undone: true }); }, () => { readFails = true; });
+        });
+      } finally {
+        delete handle.getStateJson;
+      }
+      assert.ok(first.some((line) => line.includes('zz the store refused')), `premise: the let-go's write threw: ${first.join('\n')}`);
+      assert.ok(stored(store, SUMMARIES).some((s) => s.id === l1.id), "premise: the store's summaries still hold the L1");
+      assert.ok(internals(A).summaries.every((s) => s.id !== l1.id), "premise: memory took the let-go's side");
+
+      let reads: string[] = [];
+      const lines = await linesDuring(async () => {
+        reads = readsDuring(store, [SUMMARIES], () => a.retractRows([loose.at(-1)!], { undone: true }));
+      });
+      assert.ok(reads.length > 0, `the next retraction reads the summaries, whose revision the failed write left unmoved: ${lines.join('\n')}`);
+      assert.ok(
+        lines.some((line) => line.includes("aren't as this instance holds them") && line.includes(row)),
+        `it takes up the store, and lets go of the row the store still folds: ${lines.join('\n')}`,
+      );
+      assert.ok(
+        stored(store, SUMMARIES).every((s) => s.id !== l1.id && !s.sourceIds.includes(row)),
+        `the store no longer holds the L1 over the row: ${stored(store, SUMMARIES).map((s) => s.id).join(', ')}`,
+      );
+    } finally {
+      delete handle.getStateJson;
       for (const call of calls) call.release();
       a.close();
       store.close();

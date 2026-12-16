@@ -4328,10 +4328,37 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * instance didn't hold, which kv-unified's canonical forest refuses on
    * every compile.
    */
+  /**
+   * The persisted summary list, for callers that only read it, shared while the slot's head stays
+   * where it was: one compression read the whole list several times
+   * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
+   * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
+   * Callers must not mutate what it returns.
+   */
+  private _persistedSummariesMemo: { branch: string; head: number; value: unknown } | null = null;
+  private readPersistedSummariesShared(): unknown {
+    const store = this.store;
+    if (!store) return undefined;
+    const heads = store as { stateHeadOffset?: (id: string) => number | null };
+    if (typeof heads.stateHeadOffset !== 'function') {
+      return store.getStateJson(this.summariesStateId);
+    }
+    const branch = store.currentBranch().id;
+    const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
+    if (this._persistedSummariesMemo?.branch === branch && this._persistedSummariesMemo.head === head) {
+      return this._persistedSummariesMemo.value;
+    }
+    this._persistedSummariesMemo = null; // before the read, so the old copy can go
+    const value = store.getStateJson(this.summariesStateId);
+    this._persistedSummariesMemo = { branch, head, value };
+    setImmediate(() => { this._persistedSummariesMemo = null; });
+    return value;
+  }
+
   private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
-    const persisted = this.store?.getStateJson(this.summariesStateId);
+    const persisted = this.readStoredSummaries();
     if (!Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
@@ -4522,7 +4549,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * authored node identity.
    */
   private persistedCanonicalSummariesById(): Map<string, SummaryEntry> {
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readStoredSummaries();
     if (!Array.isArray(stored)) return new Map();
     const copiesById = new Map<string, SummaryEntry[]>();
     for (const alternate of stored as Array<SummaryEntry | null>) {
@@ -7029,19 +7056,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     this.requireBranchMutation('setMergedInto');
+    // A load during the merge's call replaces the sources it was given: mark the copy held now.
+    entry = this.summaryById(entry.id) ?? entry;
     entry.mergedInto = mergedIntoId;
     if (!this.store) return;
-    // Resolve the log position by ID against the PERSISTED array — never by
-    // in-memory index. loadPersistedState now drops empty and unreadable
-    // summaries and persists the canonical array, so its mirror matches the
-    // log on load. Cross-instance appends can still change the log afterward.
-    // Before that canonical repair, editing by in-memory index wrote
-    // merge-updates onto NEIGHBORING entries, silently
-    // clobbering them (4 summaries lost in the 2026-07 Lena incident, leaving
-    // duplicate-id copies with diverging mergedInto). Update every stored
-    // copy with this id so past duplicates converge too.
+    // The position comes from the stored list, or from memory only while that is the same list
+    // (heldList): a place in a list that differs is a neighbour's row. Every stored copy is updated.
     const store = this.store;
-    const stored = store.getStateJson(this.summariesStateId);
+    const stored = this.heldList(this.summariesStateId, this.summaries) ? this.summaries : store.getStateJson(this.summariesStateId);
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -8372,6 +8394,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return revision !== undefined && revision === this.heldAsStoredAt.get(stateId);
   }
 
+  /** Whether `mirror` is the stored list, place for place. The lengths count too:
+   *  a load leaves an unreadable chunk record in the store and out of memory. */
+  private heldList(stateId: string, mirror: readonly unknown[]): boolean {
+    return this.stillHeldAsStored(stateId) && this.store!.getStateLen(stateId) === mirror.length;
+  }
+
+  /** The stored summaries, to read only: this instance's own list while it is the store's.
+   *  A check that decides a merge reads the store's copy (readPersistedSummariesShared). */
+  private readStoredSummaries(): unknown {
+    return this.heldList(this.summariesStateId, this.summaries) ? this.summaries : this.readPersistedSummariesShared();
+  }
+
   /**
    * One of this instance's writes of its summaries or chunk records, which
    * memory has taken already, or takes as it returns (`write`). Where this
@@ -8393,7 +8427,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * added. The store can fold a row this instance let go of in memory
    * only, where its write threw and couldn't be read back (writeUnfolded),
    * or one another instance took out whose own writes failed; the let-go
-   * then writes the whole states without it, as the next open would
+   * then writes the states without it, as the next open would
    * (releaseRowsThatLeft).
    */
   private takeUpStoreBeforeLetGo(leaving: Set<MessageId>, ctx: StrategyContext): MessageId[] {
@@ -8614,13 +8648,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * changed, as the open changes one, never a summary in place.
    *
    * The summaries are written first, then the records, then the queue,
-   * each a write of its own: the store writes no two states at once. Each
-   * is set in memory once its write returns. A write that throws may have
-   * landed first, so its state is read back, and memory takes what the
-   * write put where the store holds it and keeps what it held where the
-   * store doesn't; where the store can't be read to tell, memory takes
-   * what the write put, so this instance writes nothing back that it let
-   * go of (writeUnfolded). The writes after it aren't made. Should the
+   * each set in memory once written (writeUnfolded). Where a write throws,
+   * the ones after it aren't made. Should the
    * records' write not follow, the open makes a record whose L1 it lacks
    * compressible again (releaseUnsummarizedRecords) and, once a host
    * presents, trims one whose rows the window holds apart to its
@@ -8647,25 +8676,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     const refolded: string[] = [];
     const emptied: string[] = [];
-    const records: ChunkRecord[] = [];
-    for (const record of this.chunkRecords) {
+    const recordPlaces = this.chunkRecords.map((record): ChunkRecord | null => {
       const kept = sourcesOf(record);
-      if (kept === undefined && !(record.summaryId && dropped.has(record.summaryId))) {
-        records.push(record);
-        continue;
-      }
+      if (kept === undefined && !(record.summaryId && dropped.has(record.summaryId))) return record;
       const sourceIds = kept ?? record.sourceIds;
       if (sourceIds.length === 0) {
         emptied.push(record.id);
-        continue;
+        return null;
       }
       const { summaryId: _summaryId, ...rest } = record;
-      records.push({ ...rest, sourceIds, compressed: false });
       refolded.push(record.id);
-    }
+      return { ...rest, sourceIds, compressed: false };
+    });
 
     const orphaned: string[] = [];
-    const summaries = dropped.size === 0 ? this.summaries : this.summaries.filter((summary) => !dropped.has(summary.id)).map((summary) => {
+    const summaryPlaces = this.summaries.map((summary): SummaryEntry | null => {
+      if (dropped.has(summary.id)) return null;
       const pointers = (['parentId', 'mergedInto'] as const).filter((field) => {
         const pointer = summary[field] as unknown;
         return typeof pointer === 'string' && dropped.has(pointer);
@@ -8676,50 +8702,70 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       orphaned.push(summary.id);
       return copy;
     });
-    const mergeQueue = dropped.size === 0 ? this.mergeQueue : this.mergeQueue.filter((merge) => !merge.sourceIds.some((id) => dropped.has(id)));
+    const queuePlaces = this.mergeQueue.map((merge) => (merge.sourceIds.some((id) => dropped.has(id)) ? null : merge));
 
     if (dropped.size > 0) {
-      this.writeUnfolded(this.summariesStateId, summaries, () => { this.summaries = summaries; });
+      this.writeUnfolded(this.summariesStateId, this.summaries, summaryPlaces, (kept) => { this.summaries = kept; });
     }
     if (refolded.length > 0 || emptied.length > 0) {
-      this.writeUnfolded(this.chunksStateId, records, () => { this.chunkRecords = records; });
+      this.writeUnfolded(this.chunksStateId, this.chunkRecords, recordPlaces, (kept) => { this.chunkRecords = kept; });
     }
-    if (mergeQueue.length !== this.mergeQueue.length) {
-      this.writeUnfolded(this.mergeQueueStateId, mergeQueue, () => { this.mergeQueue = mergeQueue; });
+    if (queuePlaces.includes(null)) {
+      this.writeUnfolded(this.mergeQueueStateId, this.mergeQueue, queuePlaces, (kept) => { this.mergeQueue = kept; });
     }
     return { dropped: [...dropped], orphaned, refolded, emptied };
   }
 
   /**
-   * One of unfold's writes: `value` to the state `stateId`, then `take`,
-   * which sets it in memory. A write can land in the store and then throw,
-   * so where it throws the state is read back: memory takes `value` where
-   * the store holds it, and keeps what it held where the store doesn't.
-   * The read is compared with `value` as the store keeps it, a lone
-   * surrogate half in a string as U+FFFD (storedCanonicalJson), so a
-   * summary's text that holds one doesn't read as a write that didn't land.
-   * Where the read throws too, memory takes `value`, the side of the
-   * let-go: it then holds nothing the unfold dropped, so no later write of
-   * that state from memory puts it back; what the store may still hold,
-   * the next let-go repairs (onRetracted finds the store apart from memory,
-   * takes it up and lets go of each row out of the window it still folds),
-   * or the next open, as after a stop between the writes. The write's own
-   * error is thrown on, so the writes after it aren't made.
+   * One of unfold's writes. `places` is the list `held` place for place: null
+   * where an entry goes, a copy where one changes. `take` sets the rest in
+   * memory.
+   *
+   * Where the store holds the list too (heldList), only those entries are
+   * written: the changed ones first, then the ones that go, last first, so a
+   * summary goes before those it was made from. The next open finishes what a
+   * stop between two of them leaves (settleStoredSummaries,
+   * releaseUnsummarizedRecords, releaseRowsThatLeft, demoteSplitSummaries).
+   *
+   * A write can land and then throw. Memory keeps `held` only where the store
+   * still reads as it, so no later write puts back an entry that was let go.
    */
-  private writeUnfolded(stateId: string, value: unknown, take: () => void): void {
+  private writeUnfolded<T extends object>(
+    stateId: string,
+    held: readonly T[],
+    places: ReadonlyArray<T | null>,
+    take: (kept: T[]) => void,
+  ): void {
+    const kept = places.filter((entry): entry is T => entry !== null);
+    const byEntry = this.heldList(stateId, held);
     try {
-      this.writeHeldState(stateId, () => this.store?.setStateJson(stateId, value));
+      this.writeHeldState(stateId, () => {
+        if (!byEntry) {
+          this.store?.setStateJson(stateId, kept);
+          return;
+        }
+        places.forEach((entry, i) => {
+          if (entry !== null && entry !== held[i]) this.store!.editStateItem(stateId, i, storedJson(entry));
+        });
+        // A run at a time: a let-go of many rows drops long ones.
+        for (let i = places.length - 1; i >= 0; i--) {
+          if (places[i] !== null) continue;
+          const end = i + 1;
+          while (i > 0 && places[i - 1] === null) i--;
+          this.store!.redactStateItems(stateId, i, end);
+        }
+      });
     } catch (error) {
-      let landed = true;
+      let changed = true;
       try {
-        landed = canonicalJson(this.store?.getStateJson(stateId) ?? null) === storedCanonicalJson(value);
+        changed = canonicalJson(this.store?.getStateJson(stateId) ?? null) !== storedCanonicalJson(held);
       } catch {
         // The store can't say: the let-go's side.
       }
-      if (landed) take();
+      if (changed) take(kept);
       throw error;
     }
-    take();
+    take(kept);
   }
 
   private windowGrew(operation: string, ctx: StrategyContext): void {
@@ -9420,7 +9466,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
     const held = parented.size;
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.readPersistedSummariesShared();
     let dropped = false;
     if (Array.isArray(stored)) {
       const ids = new Set(sources.map((source) => source.id));
@@ -14856,7 +14902,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       exactL1.add(summary.sourceIds.join(':'));
     }
     // tick adopts an exact L1 the store holds too (findExactL1).
-    const persisted = this.store?.getStateJson(this.summariesStateId);
+    const persisted = this.readStoredSummaries();
     for (const summary of Array.isArray(persisted) ? (persisted as SummaryEntry[]) : []) {
       if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.add(summary.sourceIds.join(':'));
     }
