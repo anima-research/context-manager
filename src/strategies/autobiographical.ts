@@ -7027,7 +7027,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
   }
 
-  protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
+  protected setMergedInto(
+    entry: SummaryEntry, mergedIntoId: string, stored: unknown = this.store?.getStateJson(this.summariesStateId),
+  ): void {
     this.requireBranchMutation('setMergedInto');
     entry.mergedInto = mergedIntoId;
     if (!this.store) return;
@@ -7041,7 +7043,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // duplicate-id copies with diverging mergedInto). Update every stored
     // copy with this id so past duplicates converge too.
     const store = this.store;
-    const stored = store.getStateJson(this.summariesStateId);
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -14536,8 +14537,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         }, this.ns);
       }
 
+      // One read for all the marks: an edit moves no entry, and nothing else runs between them.
+      const stored = this.store?.getStateJson(this.summariesStateId);
       for (const source of sources) {
-        this.setMergedInto(source, newEntry.id);
+        this.setMergedInto(source, newEntry.id, stored);
       }
 
       // Check if this merge triggers a further merge
