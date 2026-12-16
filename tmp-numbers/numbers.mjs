@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [phase, build, storePath, arg] = process.argv.slice(2);
+const [phase, build, storePath, arg, mode] = process.argv.slice(2);
 const { JsStore } = createRequire(resolve(build, 'package.json'))('@animalabs/chronicle');
 const { AutobiographicalStrategy, PassthroughStrategy, ContextManager } = await import(pathToFileURL(resolve(build, 'dist/src/index.js')).href);
 const SUMMARIES = 'agent/autobio:summaries';
@@ -42,7 +42,8 @@ if (phase === 'make-folded') {
   const step = Math.floor((rows.length * 0.9) / removals);
   const before = log();
   const start = now();
-  for (let i = 0; i < removals; i++) cm.retractRows([rows[i * step]]);
+  if (mode === 'onecall') cm.retractRows(rows.slice(300, 300 + removals));
+  else for (let i = 0; i < removals; i++) cm.retractRows([rows[i * step]]);
   const ms = now() - start;
   const grew = log() - before;
   const summariesMB = mb(JSON.stringify(store.getStateJson(SUMMARIES)).length);
@@ -60,7 +61,7 @@ if (phase === 'make-folded') {
   const openManagerMs = now() - t;
   again.close();
   rmSync(copy, { recursive: true, force: true });
-  out({ removals, logMB: mb(grew), logKBPerRemoval: round(grew / removals / 1e3), msPerRemoval: round(ms / removals), summariesMB, openStoreMs: round(openStoreMs), firstReadMs: round(firstReadMs), openManagerMs: round(openManagerMs) });
+  out({ mode: mode ?? 'one by one', removals, totalMs: round(ms), logMB: mb(grew), logKBPerRemoval: round(grew / removals / 1e3), msPerRemoval: round(ms / removals), summariesMB, openStoreMs: round(openStoreMs), firstReadMs: round(firstReadMs), openManagerMs: round(openManagerMs) });
 } else if (phase === 'make-history') {
   const cm = await ContextManager.open({ path: storePath, strategy: new PassthroughStrategy() });
   for (let i = 0; i < Number(arg); i++) cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + `word${i % 97} `.repeat(220))]);
