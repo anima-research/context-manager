@@ -5,7 +5,8 @@ import type { PickerInputs } from '../../src/adaptive/picker.js';
 import { CanonicalSummaryForest, SparseLabelCeilingError } from '../../src/adaptive/kv-unified.js';
 import { ParetoKvUnifiedPolicySolver, type ParetoSolveOptions } from '../../src/adaptive/kv-unified-pareto.js';
 import type { KvUnifiedReuse } from '../../src/adaptive/kv-unified-reuse.js';
-import { ExactKvUnifiedPolicySolver } from '../../src/adaptive/kv-unified-policy.js';
+import { ExactKvUnifiedPolicySolver, frontierSignature } from '../../src/adaptive/kv-unified-policy.js';
+import { compareTraces, type TraceNode } from '../../src/adaptive/kv-unified-subtree.js';
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
 import { buildChronicleWithChain, MockChronicle, candidateMetrics as metrics } from './harness.js';
@@ -630,4 +631,54 @@ test('a level the bit mask cannot hold still invalidates the memo when its const
   assert.equal(cold.selected.frontier.get('c0'), 30, 'the constraint holds');
   assert.deepEqual(warm.selected.frontier, cold.selected.frontier, 'the warm solve sees the constraint');
   assert.deepEqual(metrics(warm.candidates), metrics(cold.candidates));
+});
+
+test('a tie between cuts is ordered as their full signatures order it, without building them', () => {
+  let state = 541;
+  const random = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(random() * from.length)];
+  const levelsOf = (trace: TraceNode | null, into = new Map<string, number>()): Map<string, number> => {
+    if (!trace) return into;
+    if ('ids' in trace) for (const id of trace.ids) into.set(id, trace.level);
+    else levelsOf(trace.delta, into);
+    return levelsOf(trace.parent, into);
+  };
+  const seen = { before: 0, same: 0, after: 0, textDecides: 0, missing: 0 };
+  for (let run = 0; run < 400; run++) {
+    // Leaves are assigned in an order of their own, as gap-bearing ownership does.
+    const ids = Array.from({ length: 24 }, (_, i) => `m${i}`);
+    const leafIds = [...ids].sort(() => random() - 0.5);
+    const assign = (from: number, to: number, parent: TraceNode | null = null): TraceNode =>
+      ({ parent, ids: ids.slice(from, to), level: Math.floor(random() * 13) });
+    // The kept sets of a span, as the memo shares them: folded whole, unassigned, or composed of its halves' sets.
+    const sets = (from: number, to: number): (TraceNode | null)[] => {
+      if (to - from <= 3) return [assign(from, to), assign(from, to), assign(from + 1, to, assign(from, from + 1))];
+      const middle = (from + to) / 2, older = sets(from, middle), newer = sets(middle, to);
+      const composed = () => ({ parent: { parent: null, delta: pick(older) }, delta: pick(newer) });
+      return [assign(from, to), run % 4 === 0 ? null : composed(), composed(), composed()];
+    };
+    const pool = sets(0, 24);
+    for (const a of pool) for (const b of pool) {
+      const [x, y] = [levelsOf(a), levelsOf(b)];
+      const expected = Math.sign(frontierSignature(x, leafIds).localeCompare(frontierSignature(y, leafIds)));
+      assert.equal(Math.sign(compareTraces(a, b, (id) => leafIds.indexOf(id))), expected, `run ${run}`);
+      seen[expected < 0 ? 'before' : expected > 0 ? 'after' : 'same']++;
+      const first = leafIds.find((id) => (x.get(id) ?? 0) !== (y.get(id) ?? 0));
+      if (first !== undefined && Math.sign((x.get(first) ?? 0) - (y.get(first) ?? 0)) !== expected) seen.textDecides++;
+      if (x.size !== y.size) seen.missing++;
+    }
+  }
+  for (const [kind, count] of Object.entries(seen)) assert.ok(count > 100, `premise: ${kind} ${count}`);
+});
+
+test('of equal cuts the search keeps the one whose earliest messages are raw', () => {
+  // Four equal messages, each under its own summary, and room for two of them raw.
+  const chronicle = new MockChronicle({ recallPairTokens: 40, mergeThreshold: 9 });
+  for (let i = 0; i < 4; i++) { chronicle.addChunk({ id: `m${i}`, rawTokens: 100 }); chronicle.produceL1([`m${i}`]); }
+  const result = new ParetoKvUnifiedPolicySolver(inputsOf(chronicle)).solve({
+    maxTokens: 300, tokenBucketSize: 10, continuityBucketSize: 10, fidelityBucketSize: 10, engine: 'subtree',
+    policy: { alpha: 0, budgetLowRatio: 0, budgetHighRatio: 1, budgetUnderLambda: 0, budgetOverLambda: 0, cacheLambda: 0, continuityLambda: 0 },
+  });
+  assert.ok(result.feasible);
+  assert.deepEqual([0, 1, 2, 3].map((i) => result.selected.frontier.get(`m${i}`) ?? 0), [0, 0, 1, 1]);
 });
