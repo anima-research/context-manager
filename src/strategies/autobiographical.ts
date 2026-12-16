@@ -7701,7 +7701,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // The position comes from the stored list, or from memory only while that is the same list
     // (heldList): a place in a list that differs is a neighbour's row. Every stored copy is updated.
     const store = this.store;
-    const stored = this.readStoredSummaries();
+    const stored = this.heldList(this.summariesStateId, this.summaries) ? this.summaries : store.getStateJson(this.summariesStateId);
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -7840,7 +7840,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
     if (!this.store) return undefined;
     if (view?.lineage !== undefined) return view.lineage;
-    const stored = this.readPersistedSummariesShared();
+    const stored = this.store.getStateJson(this.summariesStateId);
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -8848,7 +8848,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.refreshMergeQuarantine();
     if (this.mergeQuarantine.size === 0) return;
     // The local archive can predate a sibling's new summaries or parents.
-    const stored = this.readPersistedSummariesShared();
+    const stored = this.store?.getStateJson(this.summariesStateId);
     if (this.store && !Array.isArray(stored) && this.summaries.length > 0) return;
     const summaries = Array.isArray(stored) ? stored as SummaryEntry[] : this.summaries;
     const byId = new Map(summaries.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]));
@@ -9421,7 +9421,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** The stored summaries, to read only: this instance's own list while it is the store's.
-   *  A check that decides a merge reads the store's copy instead (readPersistedSummariesShared). */
+   *  A check that decides a merge reads the store itself. */
   private readStoredSummaries(): unknown {
     return this.heldList(this.summariesStateId, this.summaries) ? this.summaries : this.readPersistedSummariesShared();
   }
@@ -10529,7 +10529,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
     const held = parented.size;
-    const stored = this.readPersistedSummariesShared();
+    const stored = this.store?.getStateJson(this.summariesStateId);
     let dropped = false;
     if (Array.isArray(stored)) {
       const ids = new Set(sources.map((source) => source.id));
