@@ -652,3 +652,23 @@ test('format 3: after forgetPersistedBase the next persist writes the base again
   chain.persist(write);
   assert.deepEqual(targets, ['base', 'receipt']);
 });
+
+test('format 3: a chain reopened between compactions keeps the change lists it read, and its settled ids', () => {
+  const slots: Slots = { receipt: null, base: null };
+  const write = (target: 'receipt' | 'base', value: unknown) => { slots[target] = viaJson(value); };
+  let chain = new KvUnifiedReceiptChain();
+  let carried = 0;
+  for (let turn = 1; turn <= 60; turn++) {
+    const leaves = turn === 1 ? sessionTable(800) : new Map(chain.leaves);
+    leaves.set(`n${turn}`, leaf(`raw:n${turn}`, 0, turn));
+    chain.begin({ submissionId: `s${turn}`, requestHash: `r${turn}`, layoutHash: `l${turn}`, leaves });
+    chain.accept(`s${turn}`, turn, null);
+    chain.persist(write);
+    if ((slots.receipt as { leafDeltas: unknown[] }).leafDeltas.length > 0) carried++;
+    const reopened = restoreFrom(slots);
+    assert.deepEqual(sortedLeaves(reopened.leaves), sortedLeaves(chain.leaves), `reopened after turn ${turn}`);
+    assert.equal(reopened.accept(`s${turn}`, turn, null).duplicate, true, `s${turn} is settled after a reopen`);
+    chain = reopened;
+  }
+  assert.ok(carried > 10, `premise: receipts carried change lists (${carried} of 60)`);
+});
