@@ -123,6 +123,7 @@ import type { CarrierPolicy, IngressChunkResult } from '../types/strategy.js';
 import { type Diagnostics, namespaceDiagnostics } from '../diagnostics.js';
 import { holdsSystemChange, isSystemChange, systemChangePositions } from '../system-changes.js';
 import { storedJson } from '../stored-json.js';
+import { SharedRequestJson } from '../request-json.js';
 
 /** A persisted reset record is trusted only if it has the expected shape. */
 function isCalibrationReset(v: unknown): v is CalibrationReset {
@@ -1862,6 +1863,8 @@ interface RecallCurveVariant {
   request: NormalizedRequest;
   requestHash: string;
   deterministicInputBoundTokens: number;
+  /** sentBoundTokens of the request. */
+  sentBoundTokens: number;
 }
 
 interface CompressionAttemptTrace {
@@ -5040,14 +5043,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *     route, which sends the item: the item's own overhead, such as its id
    *     and status, unmeasured.
    */
-  private sentBoundTokens(request: NormalizedRequest): number {
-    return this.compressionRequestInputBoundTokens({
-      ...request,
-      messages: request.messages.map((m) => ({ ...m, content: m.content.map(sentForm) })),
-    });
+  private sentBoundTokens(request: NormalizedRequest, sentJson = new SharedRequestJson(sentForm)): number {
+    return this.compressionRequestInputBoundTokens(request, sentJson.of(request));
   }
 
-  private compressionRequestInputBoundTokens(request: NormalizedRequest): number {
+  private compressionRequestInputBoundTokens(request: NormalizedRequest, serialized = JSON.stringify(request)): number {
     // Serialize the COMPLETE normalized request rather than maintaining a
     // hand-picked field list that can silently fall behind Membrane's request
     // type. Every enumerable field actually dispatched is therefore counted,
@@ -5056,7 +5056,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // conservatively dominate ordinary tokenizer vocabulary pieces. The fixed
     // and per-message reserve covers formatter/provider role envelopes and
     // special tokens that are not represented by normalized JSON itself.
-    const serialized = JSON.stringify(request);
     if (typeof serialized !== 'string') {
       throw new Error('Compression request is not serializable');
     }
@@ -5339,6 +5338,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       });
 
     const variants: RecallCurveVariant[] = [];
+    // A variant repeats every canonical block but one pair's, and the tools.
+    const json = new SharedRequestJson();
+    const sentJson = new SharedRequestJson(sentForm);
     for (const parent of orderedParents) {
       const directChildren = parent.sourceIds.map((id) => byId.get(id));
       if (directChildren.some((child) => !child || !child.content || !child.content.trim())) continue;
@@ -5420,13 +5422,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       try {
         // Logged only if it's dispatched; see prepareCompressionAhead.
         const preparedRequest = this.prepareCompressionAhead(request);
+        const serialized = json.of(preparedRequest);
         variants.push({
           parent,
           children,
           leafCoverageHash,
           request: preparedRequest,
-          requestHash: sha256Json(preparedRequest),
-          deterministicInputBoundTokens: this.compressionRequestInputBoundTokens(preparedRequest),
+          requestHash: createHash('sha256').update(serialized, 'utf8').digest('hex'),
+          deterministicInputBoundTokens: this.compressionRequestInputBoundTokens(preparedRequest, serialized),
+          sentBoundTokens: this.sentBoundTokens(preparedRequest, sentJson),
         });
       } catch {
         // One malformed/unsupported variant cannot suppress later candidates.
@@ -5479,10 +5483,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * block's raw replay forms beside its fields, and an edit releases them,
    * so the complete bounds' difference credited a released rawXml, which the
    * native formatter never sends, against what the rewrite adds (a hoist's
-   * fell to -137 where what it sends grew by 592).
+   * fell to -137 where what it sends grew by 592). `addedBoundTokens` is that
+   * difference.
    */
   private compressionAdmission(
-    base: NormalizedRequest,
+    addedBoundTokens: number,
     rewrite: NormalizedRequest,
     rewriteBoundTokens: number,
     baseProviderInputTokens: number | undefined,
@@ -5493,7 +5498,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // must dominate admission even if our serialization happens to be
     // smaller. The positive delta keeps a nominally smaller or identical
     // serialization from treating an expansion as free.
-    const expansionDeltaTokens = Math.max(1, this.sentBoundTokens(rewrite) - this.sentBoundTokens(base));
+    const expansionDeltaTokens = Math.max(1, addedBoundTokens);
     // Once the provider has counted the base, that observed token total is
     // the baseline. The complete normalized UTF-8 bound remains the
     // fail-closed fallback when usage is absent, but must not override real
@@ -5539,6 +5544,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const fallbackLimit = this.normalizedCompressionFallbackLimit();
     if (fallbackLimit === 0) return [];
     const canonicalRequestBoundTokens = this.compressionRequestInputBoundTokens(canonicalRequest);
+    const canonicalSentBoundTokens = this.sentBoundTokens(canonicalRequest);
     const accountingSource = canonicalProviderInputTokens !== undefined
       ? 'canonical_provider_usage_plus_expansion' as const
       : 'complete_normalized_request_bound' as const;
@@ -5548,7 +5554,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (providerAttempts >= fallbackLimit) break;
       // A recall-curve variant is an expansion of the canonical prompt.
       const admission = this.compressionAdmission(
-        canonicalRequest,
+        variant.sentBoundTokens - canonicalSentBoundTokens,
         variant.request,
         variant.deterministicInputBoundTokens,
         canonicalProviderInputTokens,
@@ -13997,7 +14003,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           hoistedRequest = this.prepareCompressionAhead(hoistedRequest);
           const requestHash = sha256Json(hoistedRequest);
           const admission = this.compressionAdmission(
-            base.request,
+            this.sentBoundTokens(hoistedRequest) - this.sentBoundTokens(base.request),
             hoistedRequest,
             this.compressionRequestInputBoundTokens(hoistedRequest),
             base.providerInputTokens,
