@@ -4779,8 +4779,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * where it was: one compression read the whole list several times
    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
    * Held by a WeakRef, so the copy costs no memory the collector wants.
-   * While this instance holds the list as the store does, it is this
-   * instance's own list and nothing is read (heldList).
+   * Reads nothing while this instance's own list is the store's (heldList).
    * Callers must not mutate what it returns.
    */
   private _persistedSummariesMemo: { branch: string; head: number; value: WeakRef<object> | null; raw: unknown } | null = null;
@@ -7693,10 +7692,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     this.requireBranchMutation('setMergedInto');
-    entry.mergedInto = mergedIntoId;
-    // A merge keeps its sources through the model's call, and a load during
-    // it (takeUpStoreState) replaces them: the copy held now is the one to
-    // mark and write.
+    // A load during the merge's call replaces the sources it was given: mark the copy held now.
     const held = this.summaryById(entry.id) ?? entry;
     held.mergedInto = mergedIntoId;
     this.writeStoredSummary(held, 'setMergedInto', 'merge state');
@@ -9428,10 +9424,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return revision !== undefined && revision === this.heldAsStoredAt.get(stateId);
   }
 
-  /** Whether `mirror` is the state's stored list, item for item, so a caller
-   *  can use it instead of reading the slot. The lengths are compared too: a
-   *  load leaves an unreadable chunk record out of memory and in the store,
-   *  and callers write by index. */
+  /** Whether `mirror` is the stored list, place for place. The lengths count too:
+   *  a load leaves an unreadable chunk record in the store and out of memory. */
   private heldList(stateId: string, mirror: readonly unknown[]): boolean {
     return this.stillHeldAsStored(stateId) && this.store!.getStateLen(stateId) === mirror.length;
   }

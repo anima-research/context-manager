@@ -1,11 +1,5 @@
-/**
- * The summaries and chunk records are held in memory, and the strategy knows
- * when its lists are still the store's (heldAsStoredAt). While they are, a
- * compression and a merge read neither slot: each read parsed the whole slot
- * to find one index or one id, once per merged source among others. A slot
- * another writer moved, or one that holds a record the load left out, is
- * read as before.
- */
+/** A compression or a merge reads neither list from the store while the strategy's own
+ *  copies are current (heldAsStoredAt), and still edits the right row when they are not. */
 
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
