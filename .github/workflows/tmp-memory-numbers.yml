@@ -18,24 +18,30 @@ jobs:
           node-version: '22.12.0'
       - name: Build main and both PRs
         run: |
-          for b in installed:v0.25.1 main:72f5d9f letgo:11a4b75; do
+          for b in main:72f5d9f letgo:331f08375f76aa91dd37c8665d016c5bb53108be; do
             git worktree add --detach "/tmp/b/${b%%:*}" "${b##*:}"
             (cd "/tmp/b/${b%%:*}" && npm ci --silent)
           done
-          # The oldest chronicle we still run.
-          (cd /tmp/b/installed && npm install --no-save --ignore-scripts --silent @animalabs/chronicle@0.6.0)
-          for b in installed main letgo; do node -p "'$b chronicle ' + require('/tmp/b/$b/node_modules/@animalabs/chronicle/package.json').version"; done
+      - name: The neighbour test fails without the length check
+        run: |
+          git worktree add --detach /tmp/b/unchecked 331f08375f76aa91dd37c8665d016c5bb53108be
+          cd /tmp/b/unchecked
+          python3 - <<'PY'
+          p = 'src/strategies/autobiographical.ts'; s = open(p).read()
+          a = ' && this.store!.getStateLen(stateId) === mirror.length'
+          assert s.count(a) == 1
+          open(p, 'w').write(s.replace(a, ''))
+          PY
+          npm ci --silent
+          if node dist/test/unfold-half-write.test.js > /tmp/unchecked.log 2>&1; then echo 'MUTATION: passed, so the test is no good'; exit 1; fi
+          grep -E '^ *not ok' /tmp/unchecked.log | sed 's/^/MUTATION: /'
       - name: Measure
         run: |
           set -euo pipefail
           n() { node --expose-gc --max-old-space-size=8000 tmp-numbers/numbers.mjs "$@" | tee -a /tmp/results.jsonl; }
-          n make-folded /tmp/b/installed /tmp/big 3000
-          n inflate /tmp/b/installed /tmp/big 286
-          df -h /tmp | tail -1
-          npm install -g bun@1.4.4 --silent
-          for m in sync turns; do for b in installed main letgo; do
-            n held /tmp/b/$b /tmp/big $m
-            bun tmp-numbers/numbers.mjs held /tmp/b/$b /tmp/big $m | tee -a /tmp/results.jsonl
-          done; done
+          n make-folded /tmp/b/main /tmp/folded 3000
+          for i in 1 2 3; do for b in main letgo; do n letgo /tmp/b/$b /tmp/folded 150; n letgo /tmp/b/$b /tmp/folded 1500 onecall; done; done
+          n inflate /tmp/b/main /tmp/folded 286
+          for i in 1 2; do for b in main letgo; do n peak /tmp/b/$b /tmp/folded; done; done
       - if: always()
         run: cat /tmp/results.jsonl >> "$GITHUB_STEP_SUMMARY" || true
