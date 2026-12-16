@@ -4774,8 +4774,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * every compile.
    */
   /**
-   * The persisted summary list, for callers that only read it (findExactL1,
-   * persistedCanonicalSummariesById), shared while the slot's head stays
+   * The persisted summary list, for callers that only read it, shared while the slot's head stays
    * where it was: one compression read the whole list several times
    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
    * Held by a WeakRef, so the copy costs no memory the collector wants.
@@ -7699,15 +7698,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Write a summary this instance changed in memory over every stored copy of it. */
   private writeStoredSummary(entry: SummaryEntry, operation: string, what: string): void {
     if (!this.store) return;
-    // Resolve the log position by ID against the PERSISTED array — never by
-    // in-memory index. loadPersistedState now drops empty and unreadable
-    // summaries and persists the canonical array, so its mirror matches the
-    // log on load. Cross-instance appends can still change the log afterward.
-    // Before that canonical repair, editing by in-memory index wrote
-    // merge-updates onto NEIGHBORING entries, silently
-    // clobbering them (4 summaries lost in the 2026-07 Lena incident, leaving
-    // duplicate-id copies with diverging mergedInto). Update every stored
-    // copy with this id so past duplicates converge too.
+    // The position comes from the stored list, or from memory only while that is the same list
+    // (heldList): a place in a list that differs is a neighbour's row. Every stored copy is updated.
     const store = this.store;
     const stored = this.readStoredSummaries();
     if (!Array.isArray(stored)) {
