@@ -7,9 +7,9 @@
 
   Before, the materialized history, which the store keeps for its life, held
   every image in it, so an agent's memory grew with every image its history
-  had ever carried, however few a compile sent (on a production store of
-  10,793 messages with 627 images, 740 MiB of JS heap, 1.9 GB RSS, for 10 live
-  images). The image strip's estimates now weigh (`inlineImageBytes`) and key
+  had ever carried, however few a compile sent (on a production store with
+  hundreds of images, most of the JS heap was images the request didn't
+  need). The image strip's estimates now weigh (`inlineImageBytes`) and key
   (`imagePayload`) such an image by its blob, without encoding its data: an
   image read from the store is keyed by its blob's hash, and a copy of its
   source (a spread of `source`, as against a spread of the block) is keyed by
