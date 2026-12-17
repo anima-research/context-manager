@@ -621,22 +621,67 @@ describe('a half-written unfold', () => {
 
   const LISTS = ['summaries', 'chunks', 'mergeQueue'].map((name) => `agent/autobio:${name}`);
 
-  it('a retraction writes no chunk record over its neighbour where the load left a stored one out', async () => {
+  it('a retraction writes no chunk record over its neighbour where a stored one was left out', async () => {
     const { path, ids } = await foldedStore(24);
     const store = JsStore.openOrCreate({ path });
-    const records = store.getStateJson(LISTS[1]!) as Internals['chunkRecords'];
-    store.setStateJson(LISTS[1]!, [{ note: 'no id, no rows' }, ...records]);
+    const read = () => store.getStateJson(LISTS[1]!) as Internals['chunkRecords'];
+    const addUnreadable = () => store.setStateJson(LISTS[1]!, [{ note: 'no id, no rows' }, ...read()]);
+    addUnreadable();
     const strategy = new AutobiographicalStrategy(FOLDING);
+    const held = () => JSON.parse(JSON.stringify(internals(strategy).chunkRecords)) as Internals['chunkRecords'];
     await linesDuring(async () => {
       const cm = await ContextManager.open({ store, namespace: 'agent', strategy, membrane: mockMembrane() });
-      assert.equal(internals(strategy).chunkRecords.length, records.length, 'premise: the load left it out');
-      cm.retractRows([ids[4]!]);
+      assert.deepEqual(held(), read().slice(1), 'premise: the load left it out');
+      for (const [row, by] of [[ids[4]!, 'the load'], [ids[12]!, 'the compare']] as const) {
+        assert.ok(held().some((r) => r.sourceIds.includes(row)), `${by}: premise: a record over the row`);
+        cm.retractRows([row]);
+        assert.ok(held().every((r) => !r.sourceIds.includes(row)), `${by}: no record holds the row`);
+        assert.deepEqual(read(), held(), `left out by ${by}: the store holds the records memory does`);
+        addUnreadable();
+      }
+      const before = held();
+      const undo = throughEach(store, (id, write) => {
+        if (id === LISTS[1]) throw new Error('zz the store refused the chunk records');
+        return write();
+      });
+      assert.ok(before.some((r) => r.sourceIds.includes(ids[8]!)), 'premise: a record over the row');
+      cm.retractRows([ids[8]!]);
+      undo();
+      assert.deepEqual(held(), before, 'a refused write leaves memory as the store loads');
       cm.close();
     });
-    const stored = store.getStateJson(LISTS[1]!) as Internals['chunkRecords'];
-    assert.deepEqual(stored.map((r) => r.id), records.map((r) => r.id));
-    assert.ok(stored.every((r) => !r.sourceIds.includes(ids[4]!)), 'no record holds the row');
     store.close();
+  });
+
+  it('a retraction in which any one write throws, refused or landed, is finished by the next one', async () => {
+    const { path, ids } = await foldedStore(60);
+    const throwingAt = async (at: number, lands: boolean) => {
+      const copy = freshPath();
+      cpSync(path, copy, { recursive: true });
+      let made = 0;
+      await linesDuring(async () => {
+        const cm = await ContextManager.open({ path: copy, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+        const undo = throughEach(cm.getStore(), (id, write) => {
+          if (!LISTS.includes(id) || made++ !== at) return write();
+          if (lands) write();
+          throw new Error(`zz write ${at} threw`);
+        });
+        cm.retractRows([ids[4]!]);
+        undo();
+        cm.retractRows([ids[40]!]);
+        cm.close();
+      });
+      return { made, lists: await openedLists(copy) };
+    };
+    const whole = await throwingAt(Infinity, false);
+    assert.ok(whole.made >= 4, `premise: the let-go is several writes: ${whole.made}`);
+    for (let at = 0; at < whole.made; at++) {
+      for (const lands of [false, true]) {
+        const { made, lists } = await throwingAt(at, lands);
+        assert.equal(made, at + 1, 'premise: the writes after it are not made');
+        assert.deepEqual(lists, whole.lists, `write ${at} of ${whole.made} ${lands ? 'landed, then threw' : 'was refused'}`);
+      }
+    }
   });
 
   /** What opening the store leaves in its summaries and chunk records. */

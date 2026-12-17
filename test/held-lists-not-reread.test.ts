@@ -13,17 +13,24 @@ const SUMMARIES = 'default/autobio:summaries';
 /** A summary only another writer knows. */
 const FOREIGN = { id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 8, sourceIds: ['gone'], sourceRange: { first: 'gone', last: 'gone' }, created: 1 };
 
-const membrane = {
-  complete: async () => ({
-    content: [{ type: 'text', text: 'A summary of what happened.' }], stopReason: 'end_turn',
-    usage: { inputTokens: 80, outputTokens: 20 },
-  }),
-} as never;
+/** While `refuse` is set, every request is kept as text and refused. */
+function model() {
+  const state = { refuse: false, refused: [] as string[] };
+  const complete = async (request: { messages: unknown }) => {
+    if (state.refuse) state.refused.push(JSON.stringify(request.messages));
+    return {
+      content: state.refuse ? [] : [{ type: 'text', text: 'A summary of what happened.' }],
+      stopReason: state.refuse ? 'refusal' : 'end_turn', usage: { inputTokens: 80, outputTokens: 20 },
+    };
+  };
+  return Object.assign(state, { membrane: { complete } as never });
+}
 
 /** Counts the whole reads of the stored summaries, in all and during each mark. */
 class Counted extends AutobiographicalStrategy {
   reads = 0;
   readonly readsPerMark: number[] = [];
+  held(): SummaryEntry[] { return this.summaries; }
   protected override setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     const before = this.reads;
     super.setMergedInto(entry, mergedIntoId);
@@ -31,7 +38,7 @@ class Counted extends AutobiographicalStrategy {
   }
 }
 
-async function open(t: TestContext, mergeThreshold: number): Promise<{ manager: ContextManager; store: JsStore; strategy: Counted }> {
+async function open(t: TestContext, mergeThreshold: number, { membrane } = model()): Promise<{ manager: ContextManager; store: JsStore; strategy: Counted }> {
   const dir = mkdtempSync(join(tmpdir(), 'cm-held-lists-'));
   const strategy = new Counted({
     compressionModel: 'test-compression-model', hierarchical: true, mergeThreshold, targetChunkTokens: 100,
@@ -90,4 +97,32 @@ describe('summaries held as the store holds them', () => {
       for (const id of merge.sourceIds) assert.equal(rows.find((row) => row.id === id)?.mergedInto, merge.id);
     }
   });
+
+  it('a summary whose id memory gives twice is written to its own row', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const before = stored(store);
+    const [first, second] = strategy.held();
+    first!.id = second!.id;
+    (strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void }).setMergedInto(second!, 'L2-900');
+    assert.deepEqual(stored(store), before.map((row, i) => (i === 1 ? { ...row, mergedInto: 'L2-900' } : row)));
+  });
+
+  for (const changed of [false, true]) {
+    it(`a refused compression ${changed ? 'tries no' : 'tries a'} recall variant over summaries ${changed ? 'changed in memory only' : 'the store holds'}`, async (t) => {
+      const calls = model();
+      const { manager, strategy } = await open(t, 3, calls);
+      await take(manager, 60);
+      const leaves = strategy.held().filter((summary) => summary.level === 1 && summary.mergedInto);
+      assert.ok(leaves.length > 0, 'premise: a merge landed');
+      if (changed) for (const leaf of leaves) leaf.content = 'never written';
+      calls.refuse = true;
+      for (let i = 0; i < 8; i++) manager.addMessage('User', [{ type: 'text', text: `later ${i}: ${'one more considered sentence. '.repeat(8)}` }]);
+      for (let i = 0; i < 4; i++) await manager.tick();
+      assert.ok(calls.refused.length > 0, 'premise: a compression was refused');
+      const merged = strategy.held().filter((summary) => summary.mergedInto).map((summary) => `Recall memory ${summary.id}.`);
+      assert.equal(calls.refused.some((sent) => merged.some((header) => sent.includes(header))), !changed);
+      assert.ok(!calls.refused.some((sent) => sent.includes('never written')));
+    });
+  }
 });
