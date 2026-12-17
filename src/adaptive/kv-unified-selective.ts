@@ -98,13 +98,16 @@ export function scoreBoundedCandidates(source: readonly BoundedPolicyCandidate[]
   const score = (index: number): ExactPolicyCandidate => {
     if (scored[index]) return scored[index]!;
     const c = refine(index);
-    return scored[index] = {
+    const result: ExactPolicyCandidate = {
       get frontier() { return c.frontier; }, get layout() { return c.layout; },
       renderedTokens: c.renderedTokens, fidelityLoss: c.fidelityLoss, continuityLoss: c.continuityLoss,
       cacheChurn: c.cacheChurn, budgetPenalty: c.budgetPenalty,
       cacheExcess: Math.max(0, c.cacheChurn - cacheFloor), continuityExcess: Math.max(0, c.continuityLoss - continuityFloor),
       score: policyScore(c.fidelityLoss, c.budgetPenalty, c.cacheChurn, c.continuityLoss, cacheFloor, continuityFloor, policy, multiplier),
     };
+    // By position too, as the exact solver's candidates are: whoever takes the cut then needs no map by id.
+    Object.defineProperty(result, 'levels', { get: () => c.levels, enumerable: false });
+    return scored[index] = result;
   };
   let best: ExactPolicyCandidate | undefined;
   let carried: ExactPolicyCandidate | undefined;

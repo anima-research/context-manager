@@ -61,7 +61,7 @@ function presentationFor(inputs: PickerInputs, random: () => number, coveredFrac
 test('the subtree engine matches the object engine exactly without a grid, warm and cold', () => {
   let state = 4242;
   const random = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32);
-  let compared = 0;
+  let compared = 0, layouts = 0;
   for (let run = 0; run < 90; run++) {
     const { inputs } = randomForest(random, run);
     const { layout, leaves } = presentationFor(inputs, random, run % 2 ? 1 : 0.5, run % 3);
@@ -84,6 +84,12 @@ test('the subtree engine matches the object engine exactly without a grid, warm 
     assert.ok(reference.feasible && subtree.feasible);
     assert.ok(solver.lastSubtreeStats, 'the subtree engine ran');
     assert.deepEqual(subtree.selected.frontier, reference.selected.frontier, `selected run ${run}`);
+    assert.deepEqual(Array.from(subtree.selected.levels!), forest.orderedLeaves().map((leaf) => subtree.selected.frontier.get(leaf.id)), `levels by position, run ${run}`);
+    // The host records this layout as the accepted one instead of rendering the cut again.
+    if (subtree.cacheRelevant) {
+      assert.deepEqual(subtree.selected.layout, renderLayout(inputs, new SummaryTree(inputs), subtree.selected.frontier), `layout run ${run}`);
+      layouts++;
+    }
     assert.equal(subtree.selected.score, reference.selected.score);
     assert.equal(subtree.cacheFloor, reference.cacheFloor);
     assert.equal(subtree.continuityFloor, reference.continuityFloor);
@@ -92,6 +98,7 @@ test('the subtree engine matches the object engine exactly without a grid, warm 
     compared++;
   }
   assert.equal(compared, 90);
+  assert.equal(layouts, 75, 'the prefix is the same in five runs of six');
 });
 
 test('the subtree engine stays within the reported bound of the oracle on a grid', () => {
@@ -118,6 +125,35 @@ test('the subtree engine stays within the reported bound of the oracle on a grid
     assert.ok(subtree.selected.score <= oracle.selected.score + bound + 1e-6,
       `run ${run}: subtree ${subtree.selected.score} vs oracle ${oracle.selected.score} + bound ${bound}`);
   }
+});
+
+test('the reported bound takes each leaf at the level it was accepted at', () => {
+  let state = 777;
+  const random = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+  let told = 0;
+  for (let run = 0; run < 60; run++) {
+    const { inputs } = randomForest(random, run);
+    const { leaves } = presentationFor(inputs, random, run % 2 ? 1 : 0.5, 1);
+    const forest = new CanonicalSummaryForest(inputs, FOREST_OPTIONS);
+    const floor = forest.minimumTokens();
+    assert.ok(floor.feasible);
+    // Only fidelity and continuity are priced, so the bound is short enough to write down. The grid is coarse,
+    // so that a cell holds more labels than it keeps and there is an error to bound.
+    const solved = new ParetoKvUnifiedPolicySolver(inputs, forest).solve({
+      maxTokens: floor.floorTokens + 1 + random() * 500, presentation: { currentSeq: 3, leaves }, engine: 'subtree',
+      tokenBucketSize: 5_000, continuityBucketSize: 5_000, fidelityBucketSize: 5_000, labelCeiling: 1_000_000,
+      policy: { continuityLambda: 50, continuityScale: 100, cacheLambda: 0, budgetUnderLambda: 0, budgetOverLambda: 0 },
+    });
+    assert.ok(solved.feasible);
+    const furthest = (leaf: ReturnType<typeof forest.orderedLeaves>[number]) =>
+      Math.max(1, ...leaf.availableLevels.map((level) => Math.abs(level - (leaves.get(leaf.id)?.level ?? 0))));
+    const most = forest.orderedLeaves().reduce((sum, leaf) => sum + leaf.rawTokens * furthest(leaf), 0);
+    const { approximationScoreErrorBound, approximationFidelityErrorBound, approximationContinuityErrorBound } = solved.propagation!;
+    const expected = approximationFidelityErrorBound + (2 * 50 * most) / 100 ** 2 * approximationContinuityErrorBound;
+    assert.ok(Math.abs(approximationScoreErrorBound - expected) <= 1e-9 * expected, `run ${run}: ${approximationScoreErrorBound} for ${expected}`);
+    if (approximationContinuityErrorBound > 0) told++;
+  }
+  assert.ok(told > 5, `runs with an error in continuity: ${told}`);
 });
 
 test('the subtree engine reuses the deltas of unchanged summaries across compiles and matches a cold solve', () => {

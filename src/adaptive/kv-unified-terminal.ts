@@ -454,6 +454,14 @@ export class TerminalPolicyEvaluator {
     });
   }
 
+  /** Whether the cut puts every leaf, by position, at the level given for it. */
+  hasLevels(trace: FrontierTraceReference, levels: ArrayLike<number>): boolean {
+    this.fill(trace);
+    if (levels.length !== this.levels.length) return false;
+    for (let i = 0; i < levels.length; i++) if (this.levels[i] !== levels[i]) return false;
+    return true;
+  }
+
   candidate(trace: FrontierTraceReference | FrontierLevels, renderedTokens: number): UnscoredCandidate {
     this.evaluations++;
     this.fill(trace);

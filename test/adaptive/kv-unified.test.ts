@@ -533,6 +533,9 @@ test('kv-unified minimum-token pass agrees with brute force on random small fore
     } else {
       assert.equal(result.feasible, true, `case ${caseIndex} should have a feasible assignment`);
       assert.equal(result.floorTokens, bruteFloor, `case ${caseIndex} token floor`);
+      assert.ok(result.feasible);
+      assert.equal(accountFrontier(inputs, result.frontier).tokens, bruteFloor, `case ${caseIndex} cut of the token floor`);
+      assert.deepEqual([...result.levels], leaves.map((leaf) => result.frontier.get(leaf.id)), `case ${caseIndex} levels by position`);
     }
   }
 });

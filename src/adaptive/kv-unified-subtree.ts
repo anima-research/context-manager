@@ -438,7 +438,7 @@ export class SubtreeMemoSolver {
     const roundoff = 32 * Number.EPSILON * this.leaves.length * Math.max(1, options.maxTokens);
     if (!terminal.some((candidate) => {
       if (Math.abs(candidate.tokens - feasibility.floorTokens) > roundoff) return false;
-      return sameFrontier(evaluator.candidate(candidate.trace, candidate.tokens).frontier, feasibility.frontier);
+      return evaluator.hasLevels(candidate.trace, feasibility.levels);
     })) {
       const byLevel = new Map<number, ChunkId[]>();
       for (const [id, level] of feasibility.frontier) {
@@ -1255,12 +1255,6 @@ function reconstructFrontier(trace: TraceNode | null): Map<ChunkId, number> {
   const frontier = new Map<ChunkId, number>();
   visitTrace(trace, (ids, level) => { for (const id of ids) frontier.set(id, level); });
   return frontier;
-}
-
-function sameFrontier(a: ReadonlyMap<ChunkId, number>, b: ReadonlyMap<ChunkId, number>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [id, level] of a) if (b.get(id) !== level) return false;
-  return true;
 }
 
 function dominates(a: Label, b: Label, cacheRelevant: boolean): boolean {

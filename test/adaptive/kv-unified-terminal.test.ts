@@ -57,6 +57,19 @@ test('prepared terminal metrics exactly match rendering and oracle sums across c
     const evaluator = new TerminalPolicyEvaluator(inputs, forest, options);
     const oracle = new ExactKvUnifiedPolicySolver(inputs, forest);
     const enumeration = forest.enumerateExactCuts();
+    // The smallest cut is told from every other one by position as it is by id.
+    const floor = forest.minimumTokens();
+    assert.ok(floor.feasible);
+    const leaves = forest.orderedLeaves();
+    for (const { frontier } of enumeration.candidates) {
+      assert.equal(evaluator.hasLevels(traceFor(frontier), floor.levels),
+        leaves.every((leaf) => (frontier.get(leaf.id) ?? 0) === floor.frontier.get(leaf.id)), `smallest cut at ${run}`);
+    }
+    // A leaf the smallest cut has no entry for is not one at level 0.
+    const raw = new Int32Array(leaves.length);
+    assert.equal(evaluator.hasLevels(null, raw), true);
+    raw[run % raw.length] = -1;
+    assert.equal(evaluator.hasLevels(null, raw), false);
     const candidates = enumeration.candidates.map((candidate) => {
       const prepared = evaluator.candidate(traceFor(candidate.frontier), candidate.renderedTokens);
       const exact = oracle.scoreCandidates([candidate], options, enumeration.stats);

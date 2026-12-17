@@ -698,17 +698,13 @@ export class ParetoKvUnifiedPolicySolver {
     const cachePrice = Math.max(0, policy.cacheWritePrice - policy.cacheReadPrice);
     const maxCache = options.maxTokens * cachePrice;
     const cacheSlope = (2 * policy.cacheLambda * maxCache) / (policy.cacheScale ** 2);
-    const maxContinuity = this.leaves.reduce(
-      (total, leaf) => {
-        const previousLevel = options.presentation?.leaves.get(leaf.id)?.level ?? 0;
-        const maxDistance = Math.max(
-          1,
-          ...leaf.availableLevels.map((level) => Math.abs(level - previousLevel)),
-        );
-        return total + leaf.rawTokens * maxDistance;
-      },
-      0,
-    );
+    let maxContinuity = 0;
+    for (const leaf of this.leaves) {
+      const previousLevel = options.presentation?.leaves.get(leaf.id)?.level ?? 0;
+      let maxDistance = 1;
+      for (const level of leaf.availableLevels) maxDistance = Math.max(maxDistance, Math.abs(level - previousLevel));
+      maxContinuity += leaf.rawTokens * maxDistance;
+    }
     const continuitySlope =
       (2 * policy.continuityLambda * maxContinuity) / (policy.continuityScale ** 2);
     const rho =
