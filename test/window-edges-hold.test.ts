@@ -67,6 +67,9 @@ class Held extends AutobiographicalStrategy {
   set(key: 'headWindowTokens' | 'recentWindowTokens', tokens: number): void {
     (this as unknown as { config: Record<string, number> }).config[key] = tokens;
   }
+  saveMultiplier(multiplier: number): void {
+    this.store!.setStateJson(this.calibrationStateId, { multiplier, at: 1, pricing: AutobiographicalStrategy.CALIBRATION_PRICING_EPOCH });
+  }
   seedL1(id: string, sourceIds: string[]): void {
     this.summaries.push({
       id, level: 1, content: `${id} recalls ${sourceIds.length} messages`, tokens: 8, sourceLevel: 0, sourceIds,

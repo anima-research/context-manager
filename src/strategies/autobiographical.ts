@@ -25035,8 +25035,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * What a dry select puts back on every path out (see the dry branch in
    * `select`), saved now: the returned function puts it back. A dry select,
    * `renderAsNewest` and the open's dry calibration load share it, so a render
-   * leaves what the next compile reads as it found it. Dry floor-warning dedup persists separately from
-   * this snapshot and never touches the live warning record.
+   * leaves what the next compile reads as it found it. Dry floor-warning dedup
+   * persists separately from this snapshot and never touches the live warning
+   * record.
    */
   private saveDryRunState(store: MessageStoreView): () => void {
     const saved = {
