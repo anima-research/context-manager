@@ -3889,6 +3889,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.writeHeldState(this.chunksStateId, () => this.store?.appendToStateJson(this.chunksStateId, record));
   }
 
+  /** A rebuild during a compression replaced the chunk object: the one that stands for the record now is done too. */
+  private markStandingChunk(recordId: string | undefined, summaryId: string): void {
+    const standing = recordId ? this.chunks.find((chunk) => chunk.recordId === recordId) : undefined;
+    if (!standing) return;
+    standing.compressed = true;
+    standing.summaryId = summaryId;
+  }
+
   /**
    * Mark a chunk's record compressed, linking its L1. Resolves the log slot
    * by ID against the persisted array — never by in-memory index (see
@@ -3901,12 +3909,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!rec) return;
     rec.compressed = true;
     rec.summaryId = summaryId;
-    // A rebuild during the call replaced the chunk object: the new one is done too.
-    const standing = this.chunks.find((chunk) => chunk.recordId === recordId);
-    if (standing) {
-      standing.compressed = true;
-      standing.summaryId = summaryId;
-    }
+    this.markStandingChunk(recordId, summaryId);
     if (!this.store) return;
     const store = this.store;
     const stored = store.getStateJson(this.chunksStateId);
@@ -13083,6 +13086,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // the span's progress and quarantine debt in the shared slots.
         chunk.compressed = true;
         chunk.summaryId = coalescedSummary.id;
+        this.markStandingChunk(chunk.recordId, coalescedSummary.id);
         return;
       } else if (this.durableQuarantineFor(this.compressionRefusalQuarantine, quarantineRecord)) {
         // The reload took up the ledger, where the call's family is now
