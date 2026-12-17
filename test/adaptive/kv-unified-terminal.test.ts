@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CanonicalSummaryForest } from '../../src/adaptive/kv-unified.js';
 import { ExactKvUnifiedPolicySolver, type AcceptedPresentationReference } from '../../src/adaptive/kv-unified-policy.js';
-import { TerminalPolicyEvaluator, presentedLeavesByIndex, type FrontierTrace } from '../../src/adaptive/kv-unified-terminal.js';
+import { TerminalPolicyEvaluator, presentedLeavesByIndex, visitFrontierTrace, type FrontierTrace } from '../../src/adaptive/kv-unified-terminal.js';
 import { ParetoKvUnifiedPolicySolver } from '../../src/adaptive/kv-unified-pareto.js';
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
@@ -88,6 +88,58 @@ test('prepared terminal metrics exactly match rendering and oracle sums across c
     assert.equal(actual.cacheFloor, expected.cacheFloor);
     assert.equal(actual.continuityFloor, expected.continuityFloor);
   }
+});
+
+test('a searched cut is estimated from the sums the search carried as from a walk through it', () => {
+  const { estimate } = TerminalPolicyEvaluator.prototype;
+  const seen = { fromSums: 0, matched: 0, extension: 0, outside: 0, accepted: 0, fractional: 0 };
+  let fractional = false, outside = false;
+  TerminalPolicyEvaluator.prototype.estimate = function (this: TerminalPolicyEvaluator, trace, tokens, carried) {
+    let walks = 0;
+    const watched = { forEachAssignment: (visit: Parameters<typeof visitFrontierTrace>[1]) => { walks++; visitFrontierTrace(trace, visit); } };
+    const told = estimate.call(this, watched, tokens, carried);
+    const walked = walks > 0;
+    const exact = this.candidate(trace, tokens);
+    assert.equal(told.cacheChurn, exact.cacheChurn);
+    assert.equal(told.budgetPenalty, exact.budgetPenalty);
+    assert.equal(told.matchesPresentation, exact.matchesPresentation);
+    for (const [interval, loss] of [[told.fidelity, exact.fidelityLoss], [told.continuity, exact.continuityLoss]] as const) {
+      assert.ok(interval.lower <= loss && loss <= interval.upper && interval.upper - interval.lower <= 1e-9 * loss, `${loss} in ${JSON.stringify(interval)}`);
+    }
+    if (!carried) return told;
+    if (walked) {
+      if (told.matchesPresentation) seen.accepted++;
+      if (fractional) seen.fractional++;
+      assert.ok(fractional || exact.continuityLoss === 0, 'a cut was walked for no reason');
+    } else {
+      seen.fromSums++;
+      if (carried.matchedUnits > 1) seen.matched++;
+      if (carried.extension > 0) seen.extension++;
+      if (outside) seen.outside++;
+    }
+    return told;
+  };
+  try {
+    for (let seed = 1; seed <= 600; seed++) {
+      const { inputs, options } = seededPolicyFixture(seed, seed % 3 !== 0, seed % 3 === 0);
+      fractional = seed % 5 === 0;
+      if (fractional) for (const chunk of inputs.chunks) chunk.rawTokens += 0.1;
+      const forest = new CanonicalSummaryForest(inputs, { preserveGapBearingSummaries: true });
+      outside = forest.orderedLeaves().some((leaf) => {
+        const entry = options.presentation?.leaves.get(leaf.id);
+        return leaf.externallyAccounted && !!entry && (entry.level !== 0 || entry.repHash !== leaf.repHashes[0]);
+      });
+      // Twice, so that the second search composes sets kept from the first.
+      const reuse = {};
+      for (let k = 0; k < 2; k++) {
+        const solved = new ParetoKvUnifiedPolicySolver(inputs, forest).solve({ ...options, reuse, engine: 'subtree', terminalEvaluation: 'selective' });
+        assert.ok(solved.feasible || seed % 5 === 0);
+      }
+    }
+  } finally {
+    TerminalPolicyEvaluator.prototype.estimate = estimate;
+  }
+  for (const [what, times] of Object.entries(seen)) assert.ok(times > 20, `${what}: ${JSON.stringify(seen)}`);
 });
 
 test('general scoring does not reread every source token cost for every candidate', () => {

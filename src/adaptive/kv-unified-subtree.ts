@@ -8,7 +8,7 @@ import {
   type CanonicalSummary,
   type MinimumTokenResult,
 } from './kv-unified.js';
-import { TerminalPolicyEvaluator, presentedLeavesByIndex, type FrontierTraceSource } from './kv-unified-terminal.js';
+import { TerminalPolicyEvaluator, presentedLeavesByIndex, type CarriedSums, type FrontierTraceSource } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
 import {
   ExactKvUnifiedPolicySolver,
@@ -429,10 +429,14 @@ export class SubtreeMemoSolver {
     options.onProgress?.({ phase: 'propagated', elapsedMs: performance.now() - this.started, states: this.states, labels: labels.length });
 
     const evaluator = new TerminalPolicyEvaluator(this.inputs, forest, options);
-    const terminal: { trace: FrontierTraceSource; tokens: number }[] = [];
+    // No label holds what the leaves outside the middle lose: it is the same for every cut.
+    let outside = 0;
+    for (let i = 0; i < this.leaves.length; i++) if (this.external[i]) outside += this.continuity(i, 0);
+    const terminal: { trace: FrontierTraceSource; tokens: number; carried?: CarriedSums }[] = [];
     for (const label of labels) {
-      const finished = this.emitTail(label);
-      if (finished.tokens <= options.maxTokens) terminal.push({ trace: traceSource(finished.trace), tokens: finished.tokens });
+      const { trace, tokens, extension, fidelity, continuity, cache } = this.emitTail(label);
+      if (tokens <= options.maxTokens) terminal.push({ trace: traceSource(trace), tokens,
+        carried: { extension, fidelity, continuity: continuity + outside, matchedUnits: cache.matchedUnits } });
     }
     const feasibility = this.knownFeasibility;
     const roundoff = 32 * Number.EPSILON * this.leaves.length * Math.max(1, options.maxTokens);
@@ -459,7 +463,7 @@ export class SubtreeMemoSolver {
       ? new ExactKvUnifiedPolicySolver(this.inputs, forest).scorePreparedCandidates(
           terminal.map((candidate) => evaluator.candidate(candidate.trace, candidate.tokens)), options, stats, this.cacheRelevant)
       : scoreBoundedCandidates(
-          terminal.map((candidate) => evaluator.estimate(candidate.trace, candidate.tokens)), options, stats, this.cacheRelevant, evaluator.orderedLeafIds);
+          terminal.map((candidate) => evaluator.estimate(candidate.trace, candidate.tokens, candidate.carried)), options, stats, this.cacheRelevant, evaluator.orderedLeafIds);
     const scoredMs = performance.now() - scoring;
     this.lastStats = this.stats;
     this.dropDeparted();
@@ -875,8 +879,12 @@ export class SubtreeMemoSolver {
       for (const unit of this.tail) { tokens += unit.tokens; if (unit.extension) extension += unit.tokens; }
       return { ...finished, tokens: finished.tokens + tokens, extension: finished.extension + extension };
     }
-    for (const unit of this.tail) finished = this.emit(finished, unit.kind, unit.key, unit.tokens, unit.extension, unit.sequence);
-    return this.flush(finished, Number.POSITIVE_INFINITY);
+    // What is still buffered comes before the tail, and each tail unit before the next.
+    finished = this.flush(finished, Number.POSITIVE_INFINITY);
+    for (const unit of this.tail) {
+      finished = this.flush(this.emit(finished, unit.kind, unit.key, unit.tokens, unit.extension, unit.sequence), Number.POSITIVE_INFINITY);
+    }
+    return finished;
   }
 
   // ---- pruning (the DAG engines' grid, on labels measured from any origin) ----

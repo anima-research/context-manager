@@ -94,6 +94,15 @@ interface CompiledAction {
   readonly emissions: Uint32Array;
 }
 
+/** What a search has summed up for a complete cut while composing it. */
+export interface CarriedSums {
+  readonly extension: number;
+  readonly fidelity: number;
+  readonly continuity: number;
+  /** Leading units of the cut that are the accepted layout's. */
+  readonly matchedUnits: number;
+}
+
 export function visitFrontierTrace(trace: FrontierTraceReference,
   visit: (ids: readonly ChunkId[], level: number) => void): void {
   if (trace && 'forEachAssignment' in trace) trace.forEachAssignment(visit);
@@ -131,6 +140,7 @@ export class TerminalPolicyEvaluator {
   private readonly emissionAtLeaf: Uint32Array;
   private readonly previousUnits: Uint32Array;
   private readonly markerUnits: ReadonlySet<number>;
+  private cachedTokens: Float64Array | null | undefined;
   private readonly headCode: number;
   private readonly tailCode: number;
   private readonly tailCodes: readonly number[];
@@ -364,10 +374,27 @@ export class TerminalPolicyEvaluator {
   /** Sum compiled action terms instead of scanning every leaf for every cut.
    * Cache is exact: deduplicate emitted units, sort their first assigned leaf
    * indices, and perform the same chronological offset/extension arithmetic.
-   * No cache-prefix estimate from propagation is trusted here. */
-  estimate(trace: FrontierTraceReference, renderedTokens: number): BoundedPolicyCandidate {
+   *
+   * `carried` makes the walk unnecessary: the losses are the same terms added
+   * in another order, which the intervals allow for, and whole token counts
+   * add up to the same in any order. Of the cache only the number of matched
+   * units is taken over; its tokens are today's, not the receipt's. A cut
+   * without continuity loss is walked all the same, to tell whether it is the
+   * accepted one. */
+  estimate(trace: FrontierTraceReference, renderedTokens: number, carried?: CarriedSums): BoundedPolicyCandidate {
     let exact: UnscoredCandidate | undefined;
     const refine = () => exact ??= this.candidate(trace, renderedTokens);
+    const cached = carried && carried.continuity > 0 ? this.cachedAfter() : null;
+    if (carried && cached) {
+      return {
+        renderedTokens, budgetPenalty: budgetPenalty(renderedTokens, this.maxTokens, this.policy),
+        cacheChurn: this.cacheRelevant ? Math.max(0, renderedTokens - cached[carried.matchedUnits] - carried.extension) *
+          Math.max(0, this.policy.cacheWritePrice - this.policy.cacheReadPrice) : 0,
+        fidelity: nonnegativeSumInterval(carried.fidelity, this.ids.length),
+        continuity: nonnegativeSumInterval(carried.continuity, this.ids.length),
+        matchesPresentation: false, exact: refine,
+      };
+    }
     let fidelity = 0, continuity = 0, matches = true, leaves = 0, unitCount = 0;
     const generation = ++this.generation;
     visitFrontierTrace(trace, (ids, level) => {
@@ -425,6 +452,20 @@ export class TerminalPolicyEvaluator {
       cacheChurn, fidelity: nonnegativeSumInterval(fidelity, leaves), continuity: nonnegativeSumInterval(continuity, leaves),
       matchesPresentation: matches, exact: refine,
     };
+  }
+
+  /** Tokens up to the last marker within the first k accepted units, at today's
+   * sizes, by k. Null where a token count is not whole. */
+  private cachedAfter(): Float64Array | null {
+    if (this.cachedTokens !== undefined) return this.cachedTokens;
+    if (!this.unitTokens.every(Number.isInteger)) return this.cachedTokens = null;
+    const cached = new Float64Array(this.previousUnits.length + 1);
+    let offset = 0;
+    for (let k = 1; k < cached.length; k++) {
+      offset += this.unitTokens[this.previousUnits[k - 1]];
+      cached[k] = this.markerUnits.has(k) ? offset : cached[k - 1];
+    }
+    return this.cachedTokens = cached;
   }
 
   private fill(trace: FrontierTraceReference | FrontierLevels): void {
