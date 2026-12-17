@@ -154,18 +154,17 @@ export class ParetoKvUnifiedPolicySolver {
   }
 
   solve(options: ParetoSolveOptions): ParetoPolicySolveResult {
-    // The options object is the scope of the per-solve caches (the accepted
-    // presentation read per leaf position, shared by the certificate and the
-    // evaluators). A caller reusing one object across solves, with its
-    // presentation map edited in between, must not be served the old read.
-    options = { ...options };
+    // One evaluator per solve, built when the certificate or the search first
+    // needs it.
+    let built: TerminalPolicyEvaluator | undefined;
+    const evaluator = () => built ??= new TerminalPolicyEvaluator(this.inputs, this.forest, options);
     this.summaryMetricCache = new WeakMap();
     this.lastSubtreeStats = null;
     const internalHoles = this.forest.hasInternalProtectedHoles();
     const gapBearingOwnership = this.forest.gapBearingSummaryIds.length > 0;
     if (options.hysteresisCertificate) {
       const started = performance.now();
-      const certified = certifyCarriedLayout(this.inputs, this.forest, options);
+      const certified = certifyCarriedLayout(this.inputs, this.forest, options, evaluator);
       this.lastCertificateMs = performance.now() - started;
       if (certified) return certified;
     }
@@ -176,7 +175,7 @@ export class ParetoKvUnifiedPolicySolver {
         const buffered = gapBearingOwnership || internalHoles;
         const bound = (error: ApproximationEnvelope) => this.approximationBound(options, normalizePolicy(options.policy), error);
         if (options.engine !== 'dag') {
-          const subtree = new SubtreeMemoSolver(this.inputs, this.forest, options, buffered, bound, feasibility);
+          const subtree = new SubtreeMemoSolver(this.inputs, this.forest, options, buffered, bound, feasibility, evaluator());
           try {
             const result = subtree.solve();
             this.lastSubtreeStats = subtree.lastStats;

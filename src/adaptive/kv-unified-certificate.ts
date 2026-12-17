@@ -1,13 +1,12 @@
 import type { ChunkId } from './folding-strategy.js';
 import type { PickerInputs } from './picker.js';
 import type { PresentedLeaf } from './kv-unified-policy.js';
-import { CanonicalSummaryForest, orderedChunks, type CanonicalLeaf, type CanonicalSummary } from './kv-unified.js';
-import { TerminalPolicyEvaluator, presentedLeavesByIndex } from './kv-unified-terminal.js';
+import { CanonicalSummaryForest, type CanonicalLeaf, type CanonicalSummary } from './kv-unified.js';
+import { TerminalPolicyEvaluator } from './kv-unified-terminal.js';
 import {
   ExactKvUnifiedPolicySolver,
   budgetPenalty,
   cacheCost,
-  fidelityLeafLoss,
   normalizePolicy,
   type ExactPolicySolveOptions,
   type ExactPolicySolveResult,
@@ -70,7 +69,7 @@ export interface CertificateDag {
   /** Last compile's accepted-level check per leaf: the leaf object, the
    *  receipt entry it was checked against, and the level it fixed. A leaf
    *  seen again with the same objects passes with the same level. */
-  fixed?: { leaves: CanonicalLeaf[]; previous: (PresentedLeaf | undefined)[]; level: Int32Array };
+  fixed?: { leaves: CanonicalLeaf[]; previous: readonly (PresentedLeaf | undefined)[]; level: Int32Array };
   /** The graph's edges and per-node constants as flat typed arrays, rebuilt
    *  when the node count changes (see `flatten`). */
   flat?: FlatDag;
@@ -402,11 +401,15 @@ function buildDag(
  * to the existing solver. Internal holes use the canonical select-participants
  * plus expand-holes recurrence. Excessive context/extension graphs and nonzero
  * carried cache churn decline; no eligibility or adoption rule is relaxed.
+ *
+ * `getEvaluator` hands over the solve's evaluator, which the search then uses
+ * too; a call without it builds its own.
  */
 export function certifyCarriedLayout(
   inputs: PickerInputs,
   forest: CanonicalSummaryForest,
   options: ExactPolicySolveOptions,
+  getEvaluator = () => new TerminalPolicyEvaluator(inputs, forest, options),
 ): CertifiedPolicyResult | null {
   const epsilon = options.adoptEpsilon ?? 0;
   if (!options.presentation || !Number.isFinite(epsilon) || epsilon <= 0 ||
@@ -417,10 +420,9 @@ export function certifyCarriedLayout(
   // Bound recursive context construction independently of the node-count cap.
   // Decline deep ownership chains before entering the recursive compiler.
   if (leaves.some((leaf) => leaf.summaryIds.length > 256)) return null;
-  const chunks = forest.builtFrom(inputs) ? forest.orderedChunks() : orderedChunks(inputs.chunks);
   const n = leaves.length;
-  const newest = n > 0 ? chunks[n - 1].sequence : 0;
   const presentation = options.presentation;
+  const evaluator = getEvaluator();
 
   // Accepted level per leaf, or -1 for a leaf appended since the presentation.
   // Old leaves are fixed at their accepted level. New leaves are free:
@@ -435,9 +437,7 @@ export function certifyCarriedLayout(
   const known = cached && (cached.ownership === forest.ownership || cached.ownership === forest.lineage?.parent)
     ? cached.fixed : undefined;
   const checkedLeaves: CanonicalLeaf[] = new Array(n);
-  // One receipt lookup per leaf position, shared with this compile's
-  // evaluator.
-  const checkedPrevious = presentedLeavesByIndex(presentation.leaves, forest, options) as (PresentedLeaf | undefined)[];
+  const checkedPrevious = evaluator.previous;
   for (let i = 0; i < n; i++) {
     const leaf = leaves[i];
     const previous = checkedPrevious[i];
@@ -472,10 +472,6 @@ export function certifyCarriedLayout(
   const { nodes, roots } = dag;
   const flat = flatten(dag);
   const nodeCount = flat.length;
-  const leafFidelity = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    leafFidelity[i] = leaves[i].externallyAccounted ? 0 : fidelityLeafLoss(chunks[i], 1, newest, policy);
-  }
   // Per-node constants for this compile: a leaf node's tokens/canSelect can
   // change between compiles (reuseDag patches them), so read them fresh.
   const nodeTokens = new Float64Array(nodeCount);
@@ -489,7 +485,7 @@ export function certifyCarriedLayout(
     let fidelity = 0;
     const level = flat.level[i];
     for (let k = flat.participantStart[i], end = flat.participantStart[i + 1]; k < end; k++) {
-      fidelity += leafFidelity[flat.participants[k]] * level;
+      fidelity += evaluator.fidelity[flat.participants[k]] * level;
     }
     nodeFidelity[i] = fidelity;
     node.fidelity = fidelity;
@@ -616,7 +612,6 @@ export function certifyCarriedLayout(
   // Every enumerated cut is structurally valid under the wall (witness:
   // ${witness.renderedTokens} tokens), so no minimum-token floor is needed.
   void witness;
-  const evaluator = new TerminalPolicyEvaluator(inputs, forest, options);
   const unscored = candidates.map((candidate) =>
     evaluator.candidate({ levels: candidate.levels }, candidate.renderedTokens));
   const scored = new ExactKvUnifiedPolicySolver(inputs, forest).scorePreparedCandidates(

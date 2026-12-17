@@ -8,18 +8,15 @@ import {
   type CanonicalSummary,
   type MinimumTokenResult,
 } from './kv-unified.js';
-import { TerminalPolicyEvaluator, presentedLeavesByIndex, type FrontierTraceSource } from './kv-unified-terminal.js';
+import type { FrontierTraceSource, TerminalPolicyEvaluator } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
 import {
   ExactKvUnifiedPolicySolver,
   bandedAge,
-  continuityLeafBase,
-  fidelityLeafBase,
   frontierSignature,
   normalizePolicy,
   withBestScoreUnder,
   type KvUnifiedWelfarePolicy,
-  type PresentedLeaf,
 } from './kv-unified-policy.js';
 import type { ApproximationEnvelope, ParetoPolicySolveResult, ParetoSolveOptions } from './kv-unified-pareto.js';
 
@@ -255,26 +252,22 @@ export class SubtreeMemoSolver {
     buffered: boolean,
     private readonly approximationBound: (error: ApproximationEnvelope) => number,
     private readonly knownFeasibility: Extract<MinimumTokenResult, { feasible: true }>,
+    private readonly evaluator: TerminalPolicyEvaluator,
   ) {
     this.policy = normalizePolicy(options.policy);
     this.leaves = forest.orderedLeaves();
     this.leafIds = this.leaves.map((leaf) => leaf.id);
-    const chunks = new Map(inputs.chunks.map((chunk) => [chunk.id, chunk]));
-    const newest = inputs.chunks.reduce((value, chunk) => Math.max(value, chunk.sequence), 0);
     const n = this.leaves.length;
-    this.fidelityBase = new Float64Array(n);
-    this.continuityBase = new Float64Array(n);
+    const { previous, fidelity, continuity } = evaluator;
+    this.fidelityBase = fidelity;
+    this.continuityBase = continuity;
     this.previousLevel = new Int32Array(n).fill(-1);
     this.previousMatches = new Uint8Array(n);
     this.external = new Uint8Array(n);
     this.hashA = new Uint32Array(n + 1);
     this.hashB = new Uint32Array(n + 1);
     const presentation = options.presentation;
-    const previous = presentation
-      ? presentedLeavesByIndex(presentation.leaves, forest, options) as readonly (PresentedLeaf | undefined)[]
-      : null;
     const currentSeq = presentation?.currentSeq ?? 0;
-    let age = 0;
     const view = new DataView(new ArrayBuffer(8));
     const bits = (value: number): [number, number] => {
       view.setFloat64(0, value);
@@ -282,13 +275,8 @@ export class SubtreeMemoSolver {
     };
     for (let i = n - 1; i >= 0; i--) {
       const leaf = this.leaves[i];
-      const midpoint = age + leaf.rawTokens / 2;
-      age += leaf.rawTokens;
-      const chunk = chunks.get(leaf.id)!;
-      this.fidelityBase[i] = fidelityLeafBase(chunk, newest, this.policy);
-      const entry = previous?.[i];
+      const entry = previous[i];
       if (entry) {
-        this.continuityBase[i] = continuityLeafBase(chunk, entry, currentSeq, midpoint, this.policy);
         this.previousLevel[i] = entry.level;
         const at = leaf.availableLevels.indexOf(entry.level);
         this.previousMatches[i] = at >= 0 && leaf.repHashes[at] === entry.repHash ? 1 : 0;
@@ -319,7 +307,7 @@ export class SubtreeMemoSolver {
     }
     if (this.diag && process.env.KVU_SUBTREE_DIAG_LEAF) {
       for (const i of process.env.KVU_SUBTREE_DIAG_LEAF.split(',').map(Number)) {
-        const leaf = this.leaves[i]; const entry = previous?.[i];
+        const leaf = this.leaves[i]; const entry = previous[i];
         let midpoint = 0; for (let j = n - 1; j > i; j--) midpoint += this.leaves[j].rawTokens; midpoint += leaf.rawTokens / 2;
         console.error(`[kvu-subtree] leaf ${i} ${leaf.id} raw=${leaf.rawTokens} fid=${this.fidelityBase[i]} cont=${this.continuityBase[i]} prev=${entry ? `${entry.level}/${entry.lastChangedSeq}` : '-'} currentSeq=${currentSeq} midpoint=${midpoint.toFixed(0)} banded=${bandedAge(midpoint, this.policy.ageBandSteps).toFixed(0)}`);
       }
@@ -415,7 +403,7 @@ export class SubtreeMemoSolver {
     }
     options.onProgress?.({ phase: 'propagated', elapsedMs: performance.now() - this.started, states: this.states, labels: labels.length });
 
-    const evaluator = new TerminalPolicyEvaluator(this.inputs, forest, options);
+    const { evaluator } = this;
     const terminal: { trace: FrontierTraceSource; tokens: number }[] = [];
     for (const label of labels) {
       const finished = this.emitTail(label);
