@@ -25,7 +25,7 @@ export function isImageBlock(block: { type?: unknown }): boolean {
 export function inlineImageBytes(block: unknown): number {
   const image = block as { data?: unknown; source?: { data?: unknown; url?: unknown } };
   const src = image.source;
-  // A source read lazily from the store knows its length without reading its data.
+  // A source read lazily from the store knows its length without encoding its data.
   const lazy = lazyBlobOf(src);
   if (lazy) return lazy.base64Length();
   if (typeof src?.data === 'string') return src.data.length;
