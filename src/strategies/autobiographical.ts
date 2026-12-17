@@ -2645,7 +2645,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get locksStateId(): string { return `${this.ns}/autobio:locks`; }
   protected get calibrationStateId(): string { return `${this.ns}/autobio:calibration`; }
   protected get kvUnifiedReceiptStateId(): string { return `${this.ns}/kvunified:presentation-receipt`; }
-  /** The leaf table a format-3 receipt builds on, rewritten only at compaction. */
+  /** The leaf table a format-3 receipt builds on, written at compaction and when a chain has no base there yet. */
   protected get kvUnifiedLeafBaseStateId(): string { return `${this.ns}/kvunified:presentation-leaf-base`; }
   private kvUnifiedReceipts = new KvUnifiedReceiptChain();
   /** A persisted kv-unified receipt was found while loading under another
@@ -18824,7 +18824,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
   }
 
-  /** Write the receipt chain; the leaf table goes to its own slot only at compaction. */
+  /** Write the receipt chain; the leaf table goes to its own slot at compaction and when the chain has no base there yet. */
   private persistKvUnifiedReceipts(): void {
     this.kvUnifiedReceipts.persist((target, value) => {
       this.writeStateJson(target === 'base' ? this.kvUnifiedLeafBaseStateId : this.kvUnifiedReceiptStateId, value);

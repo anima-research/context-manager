@@ -6,5 +6,6 @@
   back to a release without this, stop the host and set
   `<ns>/kvunified:presentation-receipt` to null in every namespace on every
   branch. Otherwise releases from 0.14.0 refuse the receipt at load, and earlier
-  ones load it as an empty leaf table. Such a release still refuses a rollback
-  or a child agent that starts from a point before the clearing.
+  ones load it as an empty leaf table. Clearing does not reach history: a
+  rollback or a child agent that starts from an earlier point meets the format-3
+  receipt again, with the same result.

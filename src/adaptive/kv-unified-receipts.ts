@@ -99,7 +99,7 @@ export interface SerializedReceiptChainV2 {
 export type SerializedReceiptChain = SerializedReceiptChainV1 | SerializedReceiptChainV2;
 
 /** Format 3: the leaf table lives in its own slot (`SerializedLeafBase`),
- * rewritten only at compaction; the receipt names the base it builds on and
+ * written at compaction and when a chain has no base there yet; the receipt names the base it builds on and
  * carries the change lists accepted since, oldest first. */
 export interface SerializedReceiptChainV3 {
   format: 3;
