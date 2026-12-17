@@ -86,10 +86,7 @@ import { heldLevelPin, CanonicalSummaryForest } from '../adaptive/kv-unified.js'
 import { SummaryTree } from '../adaptive/summary-tree.js';
 import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { describeFoldDiff, formatFoldDiff, type FoldDiff, type RequestDivergence } from '../adaptive/fold-diff.js';
-import {
-  KvUnifiedReceiptChain,
-  type SerializedReceiptChain,
-} from '../adaptive/kv-unified-receipts.js';
+import { KvUnifiedReceiptChain, LeafBaseMismatchError } from '../adaptive/kv-unified-receipts.js';
 import type { CacheRenderRecord, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
 import { OldestFirstStrategy } from '../adaptive/strategies/oldest-first.js';
 import type {
@@ -2648,6 +2645,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected get locksStateId(): string { return `${this.ns}/autobio:locks`; }
   protected get calibrationStateId(): string { return `${this.ns}/autobio:calibration`; }
   protected get kvUnifiedReceiptStateId(): string { return `${this.ns}/kvunified:presentation-receipt`; }
+  /** The leaf table a format-3 receipt builds on, written at compaction and when a chain has no base there yet. */
+  protected get kvUnifiedLeafBaseStateId(): string { return `${this.ns}/kvunified:presentation-leaf-base`; }
   private kvUnifiedReceipts = new KvUnifiedReceiptChain();
   /** A persisted kv-unified receipt was found while loading under another
    * folding strategy; superseded at this strategy's first presentation. */
@@ -3360,6 +3359,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         `${ns}/autobio:calibration`,
         `${ns}/autobio:merge-quarantine`,
         `${ns}/kvunified:presentation-receipt`,
+        `${ns}/kvunified:presentation-leaf-base`,
       ],
       statePrefixes: [],
     };
@@ -3957,6 +3957,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         id: this.kvUnifiedReceiptStateId,
         strategy: 'snapshot',
       });
+      registerState({
+        id: this.kvUnifiedLeafBaseStateId,
+        strategy: 'snapshot',
+      });
     }
     registerState({
       id: this.counterStateId,
@@ -4181,16 +4185,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     if (this.config.foldingStrategy === 'kv-unified') {
       if (!options.keepKvUnifiedPresentation) {
-        const receiptState = this.store.getStateJson(this.kvUnifiedReceiptStateId);
-        this.kvUnifiedReceipts = receiptState && typeof receiptState === 'object'
-          ? KvUnifiedReceiptChain.deserialize(receiptState as unknown as SerializedReceiptChain)
-          : new KvUnifiedReceiptChain();
+        this.kvUnifiedReceipts = this.restoreKvUnifiedReceipts(this.store);
         this.kvUnifiedDraft = null;
         this.kvUnifiedPendingDraft = null;
         this.kvUnifiedPendingLayout = null;
         this.kvUnifiedPendingMarkerUnitIndices = [];
         this.kvUnifiedPendingImmutablePrefixHash = null;
         this.kvUnifiedPendingRender = null;
+      } else {
+        // Another instance on this store may have compacted since this
+        // chain last wrote the base slot: then the next persist writes the
+        // base again rather than build on one the slot no longer holds.
+        const persisted = this.kvUnifiedReceipts.persistedLeafState;
+        const slot = this.store.getStateJson(this.kvUnifiedLeafBaseStateId) as { receiptHash?: unknown } | null;
+        if (persisted && slot?.receiptHash !== persisted.baseReceiptHash) this.kvUnifiedReceipts.forgetPersistedBase();
       }
     } else {
       // A presentation receipt is kv-unified's record of the LAST accepted
@@ -18802,10 +18810,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.persistKvUnifiedReceipts();
   }
 
-  /** Write the receipt chain snapshot (one entry per leaf: 75k entries, ~5 MB
-   *  of JSON on a long history). */
+  /** A receipt whose leaf base another instance replaced restores as a
+   *  fresh chain; its first persist writes both slots again. */
+  private restoreKvUnifiedReceipts(store: JsStore): KvUnifiedReceiptChain {
+    const receiptState = store.getStateJson(this.kvUnifiedReceiptStateId);
+    if (!receiptState || typeof receiptState !== 'object') return new KvUnifiedReceiptChain();
+    try {
+      return KvUnifiedReceiptChain.restore(receiptState, () => store.getStateJson(this.kvUnifiedLeafBaseStateId));
+    } catch (error) {
+      if (!(error instanceof LeafBaseMismatchError)) throw error;
+      this.diag.error(`[autobiographical] ${error.message}; starting a fresh presentation chain`);
+      return new KvUnifiedReceiptChain();
+    }
+  }
+
+  /** Write the receipt chain; the leaf table goes to its own slot at compaction and when the chain has no base there yet. */
   private persistKvUnifiedReceipts(): void {
-    this.writeStateJson(this.kvUnifiedReceiptStateId, this.kvUnifiedReceipts.serialize());
+    this.kvUnifiedReceipts.persist((target, value) => {
+      this.writeStateJson(target === 'base' ? this.kvUnifiedLeafBaseStateId : this.kvUnifiedReceiptStateId, value);
+    });
   }
 
   /** JSON state write through the byte setter. Handing the native store a
