@@ -382,6 +382,56 @@ function buildDag(
   return { ownership: forest.ownership, leafObjects: leaves, nodes, roots, leafNode, summaryNode: fullNodes };
 }
 
+/** One pass over the graph, children first: at a price of `slope` per token,
+ * the cheapest cover of every node goes into `costs`, its tokens into `tokens`.
+ * Returns the summed size of the terms, for the rounding allowance.
+ *
+ * Up to 32 of these are nearly all of a failing proof's work. As a loop inside
+ * the long function below they often ran in Bun's unoptimized code, about seven
+ * times slower, for several requests in a row. */
+function cheapestCovers(flat: FlatDag, nodeTokens: Float64Array, nodeFidelity: Float64Array, slope: number,
+  costs: Float64Array, tokens: Float64Array): number {
+  let magnitude = 1;
+  const { leafIndex: leafAt, selectedStart, selectedChildren, childStart, children, canExpand } = flat;
+  for (let i = 0; i < flat.length; i++) {
+    const ownTokens = nodeTokens[i];
+    const ownFidelity = nodeFidelity[i];
+    if (leafAt[i] >= 0) {
+      // A leaf node has no children and cannot expand: the same arithmetic
+      // as below with both child sums empty and `expanded` infinite.
+      if (Number.isFinite(ownTokens)) {
+        const selected = ownFidelity + slope * ownTokens;
+        costs[i] = selected;
+        tokens[i] = ownTokens;
+        magnitude += Math.abs(ownFidelity) + Math.abs(slope * ownTokens);
+      } else {
+        costs[i] = Infinity;
+        tokens[i] = 0;
+      }
+      continue;
+    }
+    let selected = Number.isFinite(ownTokens) ? ownFidelity + slope * ownTokens : Infinity;
+    let selectedTokens = ownTokens;
+    for (let k = selectedStart[i], end = selectedStart[i + 1]; k < end; k++) {
+      const child = selectedChildren[k];
+      selected += costs[child];
+      selectedTokens += tokens[child];
+    }
+    let expanded = canExpand[i] === 1 ? 0 : Infinity;
+    let expandedTokens = 0;
+    for (let k = childStart[i], end = childStart[i + 1]; k < end; k++) {
+      const child = children[k];
+      expanded += costs[child];
+      expandedTokens += tokens[child];
+    }
+    const select = selected < expanded;
+    costs[i] = select ? selected : expanded;
+    tokens[i] = select ? selectedTokens : expandedTokens;
+    if (Number.isFinite(selected)) magnitude += Math.abs(ownFidelity) + Math.abs(slope * ownTokens);
+  }
+  return magnitude;
+}
+
 /** Try to prove that the existing hysteresis rule selects the carried cut.
  *
  * Convexity gives B(T) >= B(t) + B'(t)(T-t). A linear forest solve then gives
@@ -644,44 +694,7 @@ export function certifyCarriedLayout(
       ? -2 * policy.budgetUnderLambda * (low - tangentAt) / underScale ** 2
       : tangentAt > high
         ? 2 * policy.budgetOverLambda * (tangentAt - high) / overScale ** 2 : 0;
-    let magnitude = 1;
-    const leafAt = flat.leafIndex;
-    for (let i = 0; i < nodeCount; i++) {
-      const ownTokens = nodeTokens[i];
-      const ownFidelity = nodeFidelity[i];
-      if (leafAt[i] >= 0) {
-        // A leaf node has no children and cannot expand: the same arithmetic
-        // as below with both child sums empty and `expanded` infinite.
-        if (Number.isFinite(ownTokens)) {
-          const selected = ownFidelity + slope * ownTokens;
-          costs[i] = selected;
-          tokens[i] = ownTokens;
-          magnitude += Math.abs(ownFidelity) + Math.abs(slope * ownTokens);
-        } else {
-          costs[i] = Infinity;
-          tokens[i] = 0;
-        }
-        continue;
-      }
-      let selected = Number.isFinite(ownTokens) ? ownFidelity + slope * ownTokens : Infinity;
-      let selectedTokens = ownTokens;
-      for (let k = flat.selectedStart[i], end = flat.selectedStart[i + 1]; k < end; k++) {
-        const child = flat.selectedChildren[k];
-        selected += costs[child];
-        selectedTokens += tokens[child];
-      }
-      let expanded = flat.canExpand[i] === 1 ? 0 : Infinity;
-      let expandedTokens = 0;
-      for (let k = flat.childStart[i], end = flat.childStart[i + 1]; k < end; k++) {
-        const child = flat.children[k];
-        expanded += costs[child];
-        expandedTokens += tokens[child];
-      }
-      const select = selected < expanded;
-      costs[i] = select ? selected : expanded;
-      tokens[i] = select ? selectedTokens : expandedTokens;
-      if (Number.isFinite(selected)) magnitude += Math.abs(ownFidelity) + Math.abs(slope * ownTokens);
-    }
+    const magnitude = cheapestCovers(flat, nodeTokens, nodeFidelity, slope, costs, tokens);
     const fixed = inputs.headTokens + inputs.tailTokens;
     let linearCost = slope * fixed;
     let linearTokens = fixed;
