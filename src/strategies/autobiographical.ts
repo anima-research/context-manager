@@ -2598,6 +2598,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   static readonly CHUNK_QUARANTINE_SHAPE_CAP = 3;
 
   // Hierarchical state
+  /** Change it only together with the store: until another write moves the stored list, this one is
+   *  read, and edited by place, as if it were that list (heldAsStoredAt). */
   protected summaries: SummaryEntry[] = [];
   protected summaryIdCounter = 0;
   protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; fallbackModel?: boolean; blockedModel?: string }> = [];
@@ -3775,6 +3777,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.chunkRecords = [];
     this.chunkIdCounter = 0;
     this.heldAsStoredAt.clear();
+    this._persistedSummariesMemo = null;
     this.chunkRecordsOrphaned = false;
     this._orphanWarned = false;
     this._overlapBlocked.clear();
@@ -4780,7 +4783,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
    * Callers must not mutate what it returns.
    */
-  private _persistedSummariesMemo: { branch: string; head: number; value: unknown } | null = null;
+  private _persistedSummariesMemo: { store: JsStore; branch: string; head: number; value: unknown } | null = null;
   private readPersistedSummariesShared(): unknown {
     const store = this.store;
     if (!store) return undefined;
@@ -4790,12 +4793,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     const branch = store.currentBranch().id;
     const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
-    if (this._persistedSummariesMemo?.branch === branch && this._persistedSummariesMemo.head === head) {
-      return this._persistedSummariesMemo.value;
-    }
+    const memo = this._persistedSummariesMemo;
+    if (memo?.store === store && memo.branch === branch && memo.head === head) return memo.value;
     this._persistedSummariesMemo = null; // before the read, so the old copy can go
     const value = store.getStateJson(this.summariesStateId);
-    this._persistedSummariesMemo = { branch, head, value };
+    this._persistedSummariesMemo = { store, branch, head, value };
     setImmediate(() => { this._persistedSummariesMemo = null; });
     return value;
   }
@@ -4997,10 +4999,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * have an authored copy in Chronicle that sameAuthoredSummary finds the
    * same: its id, level, source level, content, source range and source ids.
    * mergedInto isn't compared, because it is mutable graph state, not
-   * authored node identity.
+   * authored node identity. With the list this instance holds as `stored`
+   * (readStoredSummaries), memory is compared with itself: never where the
+   * answer decides what is sent.
    */
-  private persistedCanonicalSummariesById(): Map<string, SummaryEntry> {
-    const stored = this.readStoredSummaries();
+  private persistedCanonicalSummariesById(stored = this.readPersistedSummariesShared()): Map<string, SummaryEntry> {
     if (!Array.isArray(stored)) return new Map();
     const copiesById = new Map<string, SummaryEntry[]>();
     for (const alternate of stored as Array<SummaryEntry | null>) {
@@ -5017,6 +5020,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
     }
     return canonical;
+  }
+
+  /** Whether the store itself holds a recall variant's parent, and every summary under it, as the variant was built from. */
+  private recallVariantStored({ parent, children }: RecallCurveVariant, position: ReadonlyMap<string, number>): boolean {
+    const stored = this.persistedCanonicalSummariesById();
+    return [parent, ...children].every((node) => {
+      const held = stored.get(node.id);
+      return held !== undefined && this.sameAuthoredSummary(node, held);
+    }) && this.recallCurveLeafIds(parent, stored, position) !== null;
   }
 
   private compressionFailedAttemptTrace(
@@ -5332,8 +5344,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): RecallCurveVariant[] {
     // Alternate curves are allowed to use persisted authored nodes only. Do
     // not trust a merely in-memory node, even though production pushSummary()
-    // normally appends synchronously before it enters the local mirror.
-    const byId = this.persistedCanonicalSummariesById();
+    // normally appends synchronously before it enters the local mirror. Every
+    // compression builds them, before its first call, so the store itself is
+    // read only when one is about to be sent (recallVariantStored).
+    const byId = this.persistedCanonicalSummariesById(this.readStoredSummaries());
     const position = new Map(allMessages.map((message, index) => [message.id, index]));
     const orderedParents = keptSummaries
       .map((summary) => byId.get(summary.id))
@@ -7696,9 +7710,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private writeStoredSummary(entry: SummaryEntry, operation: string, what: string): void {
     if (!this.store) return;
     // The position comes from the stored list, or from memory only while that is the same list
-    // (heldList): a place in a list that differs is a neighbour's row. Every stored copy is updated.
+    // (heldList) and the entry is the only one there with its id. A position from a list that had
+    // drifted once wrote merge marks over neighbouring rows, and 4 summaries were lost.
     const store = this.store;
-    const stored = this.heldList(this.summariesStateId, this.summaries) ? this.summaries : store.getStateJson(this.summariesStateId);
+    const named = this.summaries.filter((summary) => summary.id === entry.id);
+    const held = named.length === 1 && named[0] === entry && this.heldList(this.summariesStateId, this.summaries);
+    const stored = held ? this.summaries : store.getStateJson(this.summariesStateId);
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -13430,7 +13447,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           ? undefined
           : this.compressionResponseInputTokens(counted);
 
-      const summariesById = this.persistedCanonicalSummariesById();
+      const summariesById = this.persistedCanonicalSummariesById(this.readStoredSummaries()); // names the request in its traces, permits nothing
       const messagePosition = new Map(allMessages.map((message, index) => [message.id, index]));
       const canonicalLeafIds = keptSummaries.flatMap(
         (summary) => this.recallCurveLeafIds(summary, summariesById, messagePosition) ?? [],
@@ -14150,6 +14167,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             }, this.ns, quarantineRecord.chunkSourceHash);
             continue;
           }
+          if (!this.recallVariantStored(variant, messagePosition)) continue;
           const result = await ladderStep(curveLabel, variant.requestHash, () => runAttempt(
             variant.request,
             curveLabel,
