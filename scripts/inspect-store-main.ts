@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
-import { ContextManager, AutobiographicalStrategy, MessageStore, bodyBoundsIn } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, MessageStore, bodyBoundsIn, withParents } from '../src/index.js';
 
 interface SummaryEntry {
   id: string;
@@ -188,7 +188,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     const messages = slot === undefined ? [] : new MessageStore(store, slot === 'isolated' ? { namespace } : {}).getAll();
     // Read as stored. A value the strategy wouldn't have written is reported, never read as empty.
     const shapeOf = (value: unknown) => (value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value === 'object' ? 'a map' : `a ${typeof value}`);
-    const stored = store.getStateJson(summariesId);
+    const stored = withParents(store.getStateJson(summariesId));
     const summariesUnreadable = stored !== undefined && stored !== null && !Array.isArray(stored);
     if (summariesUnreadable) {
       console.error(`⚠️ ${summariesId} holds ${shapeOf(stored)}, not a list of summaries; the summaries are shown as unreadable.`);

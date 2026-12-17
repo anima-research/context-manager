@@ -32,6 +32,7 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
 import type { SummaryEntry } from '../src/types/index.js';
+import { withParents } from '../src/strategies/summary-parents.js';
 
 // ---------------------------------------------------------------------------
 // Heuristics
@@ -251,7 +252,7 @@ function main(): void {
   const levelCounts = new Map<number, number>();
 
   for (const stateId of summaryStates) {
-    const value = store.getStateJson(stateId);
+    const value = withParents(store.getStateJson(stateId));
     if (!Array.isArray(value)) continue;
     const entries = (value as SummaryEntry[]).filter(
       (raw) => raw && typeof raw.content === 'string',

@@ -13,6 +13,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
 import type { SummaryEntry } from '../src/types/index.js';
+import { withParents } from '../src/strategies/summary-parents.js';
 
 const [storePath, stateId, outDir, idsCsv] = process.argv.slice(2);
 if (!storePath || !stateId || !outDir || !idsCsv) {
@@ -23,7 +24,7 @@ const targetIds = idsCsv.split(',').map((s) => s.trim()).filter(Boolean);
 const targetSet = new Set(targetIds);
 
 const store = JsStore.open({ path: storePath });
-const summaries = store.getStateJson(stateId) as SummaryEntry[];
+const summaries = withParents(store.getStateJson(stateId)) as SummaryEntry[];
 if (!Array.isArray(summaries)) {
   console.error(`State ${stateId} is not an array`);
   process.exit(1);

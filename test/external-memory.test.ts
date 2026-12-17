@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { format } from 'node:util';
 import { JsStore } from '@animalabs/chronicle';
 
-import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, withParents } from '../src/index.js';
 import type { MemoryWorkItem, SummaryEntry } from '../src/types/index.js';
 import { main } from '../scripts/external-memory-main.js';
 import { residentStrategyOptions } from '../scripts/resident-settings.js';
@@ -88,7 +88,7 @@ function read<T>(path: string, body: (store: JsStore) => T): T {
   const store = JsStore.open({ path });
   try { return body(store); } finally { store.close(); }
 }
-const summariesOf = (path: string): SummaryEntry[] => read(path, (store) => store.getStateJson(`${NS}/autobio:summaries`) as SummaryEntry[]);
+const summariesOf = (path: string): SummaryEntry[] => read(path, (store) => withParents(store.getStateJson(`${NS}/autobio:summaries`) as SummaryEntry[]));
 /**
  * The memory the store holds: its summaries, chunk records, merge queue and merge quarantine, the item count of every
  * strategy state, and the store's sequence, which any write to any state moves.
@@ -396,7 +396,7 @@ describe('external-memory', () => {
 
     // The store's history holds the old text, at the sequence the tool prints.
     const sequence = Number(/getStateJsonAt\('agents\/Ada\/autobio:summaries', (\d+)\)/.exec(applied.stdout)![1]);
-    const old = read(path, (store) => store.getStateJsonAt(`${NS}/autobio:summaries`, sequence) as SummaryEntry[]).find((s) => s.id === target.id)!;
+    const old = read(path, (store) => withParents(store.getStateJsonAt(`${NS}/autobio:summaries`, sequence) as SummaryEntry[])).find((s) => s.id === target.id)!;
     assert.deepEqual(old, target);
 
     const missing = await run(['edit', path, '--namespace', NS, '--id', 'L1-9999', '--body-file', text, '--by', 'operator', '--apply']);

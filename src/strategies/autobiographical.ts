@@ -56,6 +56,7 @@ import {
   hasSummaryText, isIdList, isReadableRange, loadedChunkRecords, releasedRecordsLine, releaseUnsummarizedRecords,
   settleRepairLine, settleStoredSummaries, settlingRepaired, summaryIdCounterPast,
 } from './settle-summaries.js';
+import { listGivesParent, withParents } from './summary-parents.js';
 import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
 import { selectKeeperL1s } from './keeper-selection.js';
 import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
@@ -3900,7 +3901,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /**
    * Mark a chunk's record compressed, linking its L1. Resolves the log slot
    * by ID against the persisted array — never by in-memory index (see
-   * setMergedInto for the clobber this avoids).
+   * writeStoredSummary for the clobber this avoids).
    */
   protected markChunkRecordCompressed(recordId: string | undefined, summaryId: string): void {
     if (!this.chunkPersistenceEnabled || !recordId) return;
@@ -4071,7 +4072,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return Number.isFinite(n) && n >= max ? n + 1 : max;
       }, 0);
     }
-    const summaries = this.store.getStateJson(this.summariesStateId);
+    const summaries = withParents(this.store.getStateJson(this.summariesStateId));
     const loaded = Array.isArray(summaries) ? (summaries as unknown[]) : [];
     const settled = settleStoredSummaries<SummaryEntry>(loaded, this.chunkRecords);
     // The counter starts past every summary id the store holds, dropped ones
@@ -4763,6 +4764,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       entry.sourceRange = { first: ids[0]!, last: ids[ids.length - 1]! };
     }
+    // Once a second summary lists a source, the list alone no longer gives its
+    // parent (withParents), so the source is stored with it first. A merge
+    // takes no source that has a parent, and writes nothing here.
+    if (entry.level > 1) for (const id of new Set(ids)) {
+      const source = this.summaryById(id);
+      if (source && getSummaryParentId(source) != null) this.writeStoredSummary(source, 'pushSummary', 'parent');
+    }
     this.summaries.push(entry);
     this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
   }
@@ -4782,8 +4790,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * every compile.
    */
   /**
-   * The persisted summary list, for callers that only read it, shared while the slot's head stays
-   * where it was: one compression read the whole list several times
+   * The persisted summary list, for callers that only read it, each with its parent (withParents), shared while
+   * the slot's head stays where it was: one compression read the whole list several times
    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
    * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
    * Callers must not mutate what it returns.
@@ -4794,14 +4802,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!store) return undefined;
     const heads = store as { stateHeadOffset?: (id: string) => number | null };
     if (typeof heads.stateHeadOffset !== 'function') {
-      return store.getStateJson(this.summariesStateId);
+      return withParents(store.getStateJson(this.summariesStateId));
     }
     const branch = store.currentBranch().id;
     const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
     const memo = this._persistedSummariesMemo;
     if (memo?.store === store && memo.branch === branch && memo.head === head) return memo.value;
     this._persistedSummariesMemo = null; // before the read, so the old copy can go
-    const value = store.getStateJson(this.summariesStateId);
+    const value = withParents(store.getStateJson(this.summariesStateId));
     this._persistedSummariesMemo = { store, branch, head, value };
     setImmediate(() => { this._persistedSummariesMemo = null; });
     return value;
@@ -7715,12 +7723,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
   }
 
+  /**
+   * Give a summary its parent. The store has it already where the parent is
+   * the one stored summary a level up that lists this one (withParents), as
+   * every merge's and every carry's is. Then nothing is written: the entry
+   * holds the summary's whole text, and would only repeat it. Any other
+   * parent, and that of a summary stored more than once, is written on the
+   * entry.
+   */
   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     this.requireBranchMutation('setMergedInto');
     // A load during the merge's call replaces the sources it was given: mark the copy held now.
     const held = this.summaryById(entry.id) ?? entry;
+    const given = listGivesParent(this.readStoredSummaries(), held, mergedIntoId);
     held.mergedInto = mergedIntoId;
-    this.writeStoredSummary(held, 'setMergedInto', 'merge state');
+    if (!given) this.writeStoredSummary(held, 'setMergedInto', 'merge state');
   }
 
   /** Write a summary this instance changed in memory over every stored copy of it. */
@@ -9396,7 +9413,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * held it as the store did (heldAsStoredAt) is alike, and isn't read:
    * nothing has written it since. Only a state some other write moved, or
    * one whose revision this instance doesn't know, is read and compared,
-   * and one found alike keeps its revision for the next compare. The chunk
+   * and one found alike keeps its revision for the next compare. The
+   * summaries are compared with their parents (withParents). The chunk
    * records are compared as the load keeps them (loadedChunkRecords), so a
    * stored record the load leaves out, with no id or no rows, which no
    * write of this instance's puts back, doesn't read as another writer's.
@@ -9421,6 +9439,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /** A stored list as a load takes it up: without a chunk record that has no id or no rows, which it notes (recordsLeftOut). */
   private asLoaded(stateId: string, stored: unknown): unknown {
+    if (stateId === this.summariesStateId) return withParents(stored ?? []);
     if (stateId !== this.chunksStateId) return stored ?? [];
     const records = loadedChunkRecords<ChunkRecord>(stored);
     this.recordsLeftOut = Array.isArray(stored) && stored.length > records.length;
@@ -16597,13 +16616,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       };
       logNewSummaryId = newEntry.id;
 
-      // Append the new merged entry first, then mark sources. Persist each
-      // mergedInto edit individually so chronicle reflects the same shape as
-      // the in-memory mirror. (If the process crashes mid-loop, restart sees
-      // the new entry plus a partial set of marked sources, and the open makes
-      // the new entry the parent of each unmarked one, as the one summary a
-      // level up that lists it, unless another instance's merge lists it too:
-      // see loadPersistedState.)
+      // The new entry is all a merge writes. It lists its sources, and that
+      // makes it their parent in the store (withParents), so a crash leaves
+      // the merge whole or not there at all.
       this.pushSummary(newEntry);
       for (const source of sources) {
         this.setMergedInto(source, newEntry.id);

@@ -30,7 +30,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, existsSync } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
-import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy, PassthroughStrategy } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy, PassthroughStrategy, withParents } from '../src/index.js';
 import type { MessageId, SummaryEntry } from '../src/index.js';
 
 const BASE = './test-retraction-across-instances';
@@ -337,7 +337,7 @@ describe('a retraction through another instance sharing the store', () => {
       const parentIn = (list: ReadonlyArray<{ id: string; mergedInto?: string }>) => sources.map((id) => list.find((s) => s.id === id)?.mergedInto);
       const parent = internals(A).summaries.find((s) => s.level === 2)?.id;
       assert.ok(parent, 'premise: the merge landed');
-      assert.deepEqual(parentIn(stored(store, SUMMARIES)), sources.map(() => parent));
+      assert.deepEqual(parentIn(withParents(stored(store, SUMMARIES))), sources.map(() => parent));
       assert.deepEqual(parentIn(internals(A).summaries), sources.map(() => parent), 'memory holds the marks the store holds');
 
       await linesDuring(async () => {

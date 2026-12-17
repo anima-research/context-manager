@@ -32,7 +32,12 @@ const L1_WITNESSED_MARK = 'predates your own first turn';
 const MERGE_WITNESSED_MARK = 'witnessed through the record you carry';
 const READING_MARK = 'You have just been reading a substantial body of text';
 const READING_MERGE_MARK = 'You have just re-experienced the portions of text you read above';
-const PIN = 30;
+/**
+ * Where the runs below set the pin (pinThroughAMerge). Not a number written
+ * here: a sequence counts every record of the store, so the same number falls
+ * among other messages as soon as the strategy writes more records or fewer.
+ */
+let PIN: number;
 
 const t = (text: string): ContentBlock => ({ type: 'text', text });
 const cleanup = () => {
@@ -116,6 +121,15 @@ function targets(r: Run): Array<{ request: NormalizedRequest; level: number; seq
   }
   assert.equal(traced.size, r.calls.length, 'every request leads back to the summary it produced');
   return out;
+}
+
+/** The sequence at which the second L2's second source begins: one merge lies before it, one on both sides of it, the others after it. */
+function pinThroughAMerge(r: Run): number {
+  const byId = new Map(r.summaries.map((s) => [s.id, s]));
+  const begins = (s: SummaryEntry): number =>
+    s.sourceLevel === 0 ? r.sequenceOf.get(s.sourceIds[0]!)! : begins(byId.get(s.sourceIds[0]!)!);
+  const merges = r.summaries.filter((s) => s.level === 2).sort((a, b) => begins(a) - begins(b));
+  return begins(byId.get(merges[1]!.sourceIds[1]!)!);
 }
 
 /** Drives one compression directly, with the pin set once the store's sequences are known. */
@@ -277,7 +291,7 @@ async function readingMergeRun(inherited: boolean) {
 }
 
 describe('witnessedIdentityReminder', () => {
-  before(cleanup);
+  before(async () => { PIN = pinThroughAMerge(await run({})); });
   after(cleanup);
 
   it('a target wholly before the pin gets the witnessed reminder, and every other target, mixed ones included, gets the live one', async () => {

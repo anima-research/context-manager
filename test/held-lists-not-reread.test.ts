@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JsStore } from '@animalabs/chronicle';
-import { ContextManager, AutobiographicalStrategy, type SummaryEntry } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, withParents, type SummaryEntry } from '../src/index.js';
 
 const SUMMARIES = 'default/autobio:summaries';
 /** A summary only another writer knows. */
@@ -104,12 +104,15 @@ describe('summaries held as the store holds them', () => {
     await take(manager, 8);
     store.setStateJson(SUMMARIES, [FOREIGN, ...stored(store)]);
     await take(manager, 60);
-    const rows = stored(store);
+    const rows = withParents(stored(store));
     assert.equal(new Set(rows.map((row) => row.id)).size, rows.length, 'no row was written over another');
     const merges = rows.filter((row) => row.level > 1 && row.id !== FOREIGN.id);
     assert.ok(merges.length > 0, 'premise: a merge landed');
     for (const merge of merges) {
-      for (const id of merge.sourceIds) assert.equal(rows.find((row) => row.id === id)?.mergedInto, merge.id);
+      for (const id of merge.sourceIds) {
+        assert.equal(rows.find((row) => row.id === id)?.mergedInto, merge.id);
+        assert.equal(stored(store).find((row) => row.id === id)!.mergedInto, undefined, 'the list gives it: nothing is stored on the source');
+      }
     }
   });
 
