@@ -2729,7 +2729,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** What the last adaptive compile priced each middle and tail message at,
    *  as it would send it, 0 for one a raw pin keeps raw: the floor's charge
    *  for the message, which an L1 over it can take off (chunkRelief). */
-  private sentPrices: Map<MessageId, number> | null = null;
+  private sentPrices: { order: ReadonlyMap<MessageId, number>; at: Float64Array } | null = null;
   private compressionFailureSequence = 0;
   /**
    * The lane's runs of failures (CompressionFailureStreak): an L1 chunk's by
@@ -7390,8 +7390,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!prices) return chunk.tokens;
     let tokens = 0;
     for (const message of chunk.messages) {
-      const price = prices.get(message.id);
-      if (price === undefined) return chunk.tokens;
+      const price = prices.at[prices.order.get(message.id) ?? -1];
+      if (price === undefined || Number.isNaN(price)) return chunk.tokens;
       tokens += price;
     }
     return tokens;
@@ -10823,6 +10823,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     keptRaw: (position: number) => boolean,
   ): Set<SummaryId> {
     if (this.acrossMode === 'take') return new Set();
+    // Every summary reaches its messages through an L1 (an open drops one that
+    // doesn't), so where no L1 covers a message a window sends, none crosses.
+    const l1s = this.l1ByMessageIndex();
+    if (!messages.some((m, i) => sentRaw(i) && l1s.has(m.id))) return new Set();
     const position = this.positionIndex(messages);
     const byId = this.summaryIndex();
     const leavesAt = new Map<SummaryId, number[]>();
@@ -17200,7 +17204,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): (chunk: Chunk) => boolean {
     const all = store.getAll();
     const sourceOnly = this.config.compressionSourceOnly === true;
-    const position = new Map(all.map((message, i) => [message.id, i]));
+    const position = this.positionIndex(all);
     const pins = sourceOnly ? [] : [...this.forceRawPinPositions(all)].sort((a, b) => a - b);
     // Built at the first head read, so a count that reads none (source-only,
     // or each chunk holding a tool block itself) scans no holds.
@@ -17624,7 +17628,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Each middle and tail message as this compile would send it: what an L1
     // over it takes off the floor (chunkRelief), 0 where a raw pin keeps it
     // raw. The tail's are kept for the chunks that close as it moves on.
-    const sentPrices = new Map<MessageId, number>();
+    const sentPrices = new Float64Array(messages.length).fill(NaN);
     const salience = this.salienceByPosition(messages);
     for (const [segStart, segEnd] of middleSegments)
     for (let i = segStart; i < segEnd && i < messages.length; i++) {
@@ -17639,7 +17643,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // its summary. The head and recent windows cut a shard as they emit it.
       const tokens = middlePrice(i);
       const bound = pinBounds.size > 0 ? pinBounds.get(i) : undefined;
-      sentPrices.set(msg.id, bound !== undefined && AutobiographicalStrategy.isRawPinBound(bound) ? 0 : tokens);
+      sentPrices[i] = bound !== undefined && AutobiographicalStrategy.isRawPinBound(bound) ? 0 : tokens;
       const ownL1 = ch?.summaryId ?? l1ByMessage.get(msg.id);
       const l1Id = ownL1 !== undefined && across.has(ownL1) ? undefined : ownL1;
       pickerChunks.push({
@@ -17677,7 +17681,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (let i = effectiveRecentStart; i < messages.length; i++) {
       const msg = messages[i];
       const tokens = pse[i] + this.cappedForSend(store, msg, msgCap).extra;
-      sentPrices.set(msg.id, tokens);
+      sentPrices[i] = tokens;
       pickerChunks.push({
         id: msg.id,
         sequence: i,
@@ -17689,7 +17693,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       });
     }
 
-    this.sentPrices = sentPrices;
+    this.sentPrices = { order: this.positionIndex(messages), at: sentPrices };
 
     // ----- 3. Build summaries map and recall-pair tokens -----
     const summariesMap = new Map<SummaryId, SummaryEntry>();
@@ -19788,10 +19792,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     window: { headStart: number; headEnd: number; recentStart: number; msgCap: number },
   ): ContextEntry[] {
     const keptRaw = new Set<string>();
-    const folded = new Set<string>();
+    const position = this.positionIndex(messages);
+    const folded = new Uint8Array(messages.length);
     // A recall unit none of whose messages remain renders nowhere, in the
     // emission as here.
-    const present = new Set(messages.map((m) => m.id));
     const rendered = new Set<string>();
     for (const unit of cache.layout.units) {
       if (unit.kind === 'raw') keptRaw.add(unit.key);
@@ -19799,12 +19803,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const leaves = new Set<string>();
         this.kvUnifiedLeaves(unit.key, leaves, new Set());
         for (const id of leaves) {
-          folded.add(id);
-          if (present.has(id)) rendered.add(unit.key);
+          const at = position.get(id);
+          if (at === undefined) continue;
+          folded[at] = 1;
+          rendered.add(unit.key);
         }
       }
     }
-    const raw = (i: number): boolean => keptRaw.has(messages[i]!.id) || !folded.has(messages[i]!.id);
+    const raw = (i: number): boolean => folded[i] === 0 || keptRaw.has(messages[i]!.id);
     // Each recall unit, under the raw unit before it in the layout ('' for none).
     const recallAfter = new Map<string, string[]>();
     let anchor = '';
