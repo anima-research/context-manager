@@ -9596,7 +9596,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private leftOutAcross = 0;
   private _acrossFallbacks = 0;
 
+  private readonly windowRuns = { once: 0, again: 0 };
+
+  /** With KVU_SUBTREE_DIAG set: how often a select is broken off and run again, and how long each takes. */
   private selectByWindowRule(store: MessageStoreView, select: (dryRun: boolean) => ContextEntry[], dryRun: boolean): ContextEntry[] {
+    if (typeof process === 'undefined' || !process.env?.KVU_SUBTREE_DIAG) return this.selectOnceOrAgain(store, select, dryRun);
+    const started = performance.now(), { again } = this.windowRuns;
+    try {
+      return this.selectOnceOrAgain(store, select, dryRun);
+    } finally {
+      const broken = this.windowRuns.again > again;
+      if (!broken) this.windowRuns.once++;
+      console.error(`[kvu-window] ${broken ? 'again' : 'once'} ${dryRun ? 'dry' : 'live'} total=${(performance.now() - started).toFixed(0)}ms so far once=${this.windowRuns.once} again=${this.windowRuns.again}`);
+    }
+  }
+
+  private selectOnceOrAgain(store: MessageStoreView, select: (dryRun: boolean) => ContextEntry[], dryRun: boolean): ContextEntry[] {
     const run = (mode: 'ask' | 'leave' | 'take', dry: boolean): ContextEntry[] => {
       this.acrossMode = mode;
       try {
@@ -9610,6 +9625,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } catch (err) {
       if (!(err instanceof SummariesAcrossWindows)) throw err;
     }
+    this.windowRuns.again++;
     const leftOut = this.leftOutAcross;
     const restore = this.saveDryRunState(store);
     const dryBefore = this._dryRunSelect;
