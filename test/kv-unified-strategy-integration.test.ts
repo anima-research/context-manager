@@ -6,7 +6,8 @@ import { ContextManager, AutobiographicalStrategy, KnowledgeStrategy, OverBudget
 import type { ContentBlock, NormalizedRequest } from '@animalabs/membrane';
 import type { StrategyContext, SummaryEntry } from '../src/types/strategy.js';
 import type { ContextEntry, StoredMessage } from '../src/types/index.js';
-import type { KvUnifiedReceiptChain } from '../src/adaptive/kv-unified-receipts.js';
+import { JsStore } from '@animalabs/chronicle';
+import { MAX_DECODED_LEAVES, type KvUnifiedReceiptChain } from '../src/adaptive/kv-unified-receipts.js';
 import { ParetoKvUnifiedPolicySolver, type ParetoSolveOptions } from '../src/adaptive/kv-unified-pareto.js';
 import { SparseLabelCeilingError } from '../src/adaptive/kv-unified.js';
 
@@ -174,6 +175,45 @@ test('kv-unified presentation commits only after acceptance and survives restart
   assert.ok(receipts(second).leaves.size > 0);
   reopened.close();
 });
+
+for (const records of ['fewer', 'more']) {
+  test(`a presentation of over two million leaves in a store with ${records} records leaves a store that opens`, async (t) => {
+    const errors: string[] = [];
+    const original = console.error.bind(console);
+    t.mock.method(console, 'error', (...args: unknown[]) => {
+      const line = args.map(String).join(' ');
+      if (line.startsWith('[kv-unified]')) errors.push(line);
+      else original(...args);
+    });
+    if (records === 'more') {
+      const real = JsStore.prototype.currentSequence;
+      t.mock.method(JsStore.prototype, 'currentSequence', function (this: JsStore) { return real.call(this) + 3_000_000; });
+    }
+    const selected = strategy();
+    const manager = await ContextManager.open({ path: STORE, strategy: selected });
+    const present = async (submissionId: string, extra: number): Promise<void> => {
+      manager.addMessage('user', [{ type: 'text', text: `hello ${submissionId}` }]);
+      await manager.compile({ maxTokens: 10_000, reserveForResponse: 0 });
+      const { leaves } = (selected as unknown as { kvUnifiedDraft: { leaves: Map<string, unknown> } }).kvUnifiedDraft;
+      const folded = { repHash: 'summary:made-up', level: 1, lastChangedSeq: 1 };
+      for (let k = 0; k < extra; k++) leaves.set(String(10_000_000 + k), folded);
+      selected.beginKvUnifiedSubmission({ submissionId, requestHash: submissionId, layoutHash: submissionId });
+      selected.reportKvUnifiedAccepted({ submissionId, acceptedAt: 1 });
+    };
+    await present('s1', 0);
+    await present('s2', MAX_DECODED_LEAVES);
+    assert.equal(receipts(selected).head?.submissionId, 's2', 'the acceptance itself goes through');
+    manager.close();
+
+    const reopening = strategy();
+    const reopened = await ContextManager.open({ path: STORE, strategy: reopening });
+    assert.equal(receipts(reopening).head?.submissionId, records === 'more' ? 's2' : 's1');
+    assert.equal(receipts(reopening).leaves.size, records === 'more' ? MAX_DECODED_LEAVES + 2 : 1);
+    assert.equal(errors.length, records === 'more' ? 0 : 1, errors.join('\n'));
+    if (records === 'fewer') assert.match(errors[0], /not stored.*expand to more than 2097152 leaves/);
+    reopened.close();
+  });
+}
 
 test('kv-unified failed submission clears single flight without committing', async () => {
   const selected = strategy();

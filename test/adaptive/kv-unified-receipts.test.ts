@@ -254,6 +254,24 @@ test('decoding validates persisted runs before expanding them', () => {
   bad([{ value: null, ids: ['2', -1] }, { value: leaf('x', 1), ids: ['3'] }], /duplicate leaf id 3/);
 });
 
+test('a receipt is serialized only within the bound it is read back with', () => {
+  const chain = new KvUnifiedReceiptChain();
+  const present = (submissionId: string, ids: string[]) => {
+    chain.begin({ submissionId, requestHash: submissionId, layoutHash: submissionId, leaves: new Map(ids.map((id) => [id, leaf('x', 1)])) });
+    chain.accept(submissionId, 1, null);
+  };
+  present('s1', ['1', '2', '3', '4']);
+  assert.throws(() => chain.serialize(3), /expand to more than 3 leaves/);
+  const stored = JSON.parse(JSON.stringify(chain.serialize(4)));
+  assert.deepEqual([...KvUnifiedReceiptChain.deserialize(stored, 4).leaves.keys()], ['1', '2', '3', '4']);
+  assert.throws(() => KvUnifiedReceiptChain.deserialize(stored, 3), /expand to more than 3 leaves/);
+  // Two leaves stay and two go: the table is small, its change list is not.
+  present('s2', ['1', '2', '5']);
+  present('s3', ['1', '6', '7']);
+  assert.throws(() => chain.serialize(3), /expand to more than 3 leaves/, 'the change list counts too: 2 and 5 removed, 6 and 7 added');
+  assert.equal(KvUnifiedReceiptChain.deserialize(JSON.parse(JSON.stringify(chain.serialize(4))), 4).leaves.size, 3);
+});
+
 test('kv-unified receipt deserialize refuses unknown shapes instead of restoring an empty baseline', () => {
   const bad = (value: unknown, re: RegExp) => assert.throws(() => KvUnifiedReceiptChain.deserialize(value as never), re);
   bad(null, /not an object/);
