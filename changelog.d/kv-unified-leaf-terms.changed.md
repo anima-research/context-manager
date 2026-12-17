@@ -1,4 +1,4 @@
-- A kv-unified solve works out each message's fidelity and continuity factors
-  once and shares them between the hysteresis certificate and the search,
-  instead of up to four times. Selected cuts, scores and requests are
-  unchanged.
+- The kv-unified subtree search and the hysteresis certificate share each
+  message's fidelity and continuity factors, worked out once per solve instead
+  of up to four times. The packed and reference searches still work out their
+  own. Selected cuts, scores and requests are unchanged.

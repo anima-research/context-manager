@@ -144,6 +144,16 @@ test('declines changed representation hashes, mixed summary cuts, and absent/dis
   assert.equal(certifyCarriedLayout(inputs, forest, { ...base, presentation: mixed }), null);
 });
 
+test('a presentation swapped inside the same options object is read again', () => {
+  const inputs = fixture();
+  const forest = new CanonicalSummaryForest(inputs);
+  const options = { maxTokens: 400, presentation: presentation(forest), adoptEpsilon: 2000 };
+  assert.ok(certifyCarriedLayout(inputs, forest, options));
+  options.presentation = { currentSeq: 3, leaves: new Map([...options.presentation.leaves]
+    .map(([id, leaf]) => [id, { ...leaf, repHash: 'raw:stale' }])) };
+  assert.equal(certifyCarriedLayout(inputs, forest, options), null);
+});
+
 test('new raw-only leaves extend the certificate; a foldable extension is enumerated and scored, not declined', () => {
   const inputs = fixture();
   const before = new CanonicalSummaryForest(inputs);

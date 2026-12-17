@@ -52,19 +52,6 @@ interface EvaluatorStructure {
 
 const structures = new WeakMap<object, EvaluatorStructure>();
 
-const evaluators = new WeakMap<object, TerminalPolicyEvaluator>();
-
-/** The evaluator of one solve (`options` is the solve's options object),
- * shared by the certificate and the search. A later solve builds its own, so
- * a caller that mutates its presentation map between solves is seen. */
-export function solveEvaluator(inputs: PickerInputs, forest: CanonicalSummaryForest, options: ExactPolicySolveOptions): TerminalPolicyEvaluator {
-  const known = evaluators.get(options);
-  if (known && known.inputs === inputs && known.forest === forest) return known;
-  const evaluator = new TerminalPolicyEvaluator(inputs, forest, options);
-  evaluators.set(options, evaluator);
-  return evaluator;
-}
-
 interface CompiledAction {
   readonly fidelity: number;
   readonly continuity: number;

@@ -8,7 +8,7 @@ import {
   type CanonicalSummary,
   type MinimumTokenResult,
 } from './kv-unified.js';
-import { solveEvaluator, type FrontierTraceSource } from './kv-unified-terminal.js';
+import type { FrontierTraceSource, TerminalPolicyEvaluator } from './kv-unified-terminal.js';
 import { scoreBoundedCandidates } from './kv-unified-selective.js';
 import {
   ExactKvUnifiedPolicySolver,
@@ -252,12 +252,13 @@ export class SubtreeMemoSolver {
     buffered: boolean,
     private readonly approximationBound: (error: ApproximationEnvelope) => number,
     private readonly knownFeasibility: Extract<MinimumTokenResult, { feasible: true }>,
+    private readonly evaluator: TerminalPolicyEvaluator,
   ) {
     this.policy = normalizePolicy(options.policy);
     this.leaves = forest.orderedLeaves();
     this.leafIds = this.leaves.map((leaf) => leaf.id);
     const n = this.leaves.length;
-    const { previous, fidelity, continuity } = solveEvaluator(inputs, forest, options);
+    const { previous, fidelity, continuity } = evaluator;
     this.fidelityBase = fidelity;
     this.continuityBase = continuity;
     this.previousLevel = new Int32Array(n).fill(-1);
@@ -402,7 +403,7 @@ export class SubtreeMemoSolver {
     }
     options.onProgress?.({ phase: 'propagated', elapsedMs: performance.now() - this.started, states: this.states, labels: labels.length });
 
-    const evaluator = solveEvaluator(this.inputs, forest, options);
+    const { evaluator } = this;
     const terminal: { trace: FrontierTraceSource; tokens: number }[] = [];
     for (const label of labels) {
       const finished = this.emitTail(label);

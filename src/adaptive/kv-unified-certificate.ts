@@ -2,7 +2,7 @@ import type { ChunkId } from './folding-strategy.js';
 import type { PickerInputs } from './picker.js';
 import type { PresentedLeaf } from './kv-unified-policy.js';
 import { CanonicalSummaryForest, type CanonicalLeaf, type CanonicalSummary } from './kv-unified.js';
-import { solveEvaluator } from './kv-unified-terminal.js';
+import { TerminalPolicyEvaluator } from './kv-unified-terminal.js';
 import {
   ExactKvUnifiedPolicySolver,
   budgetPenalty,
@@ -401,11 +401,15 @@ function buildDag(
  * to the existing solver. Internal holes use the canonical select-participants
  * plus expand-holes recurrence. Excessive context/extension graphs and nonzero
  * carried cache churn decline; no eligibility or adoption rule is relaxed.
+ *
+ * `getEvaluator` hands over the solve's evaluator, which the search then uses
+ * too; a call without it builds its own.
  */
 export function certifyCarriedLayout(
   inputs: PickerInputs,
   forest: CanonicalSummaryForest,
   options: ExactPolicySolveOptions,
+  getEvaluator = () => new TerminalPolicyEvaluator(inputs, forest, options),
 ): CertifiedPolicyResult | null {
   const epsilon = options.adoptEpsilon ?? 0;
   if (!options.presentation || !Number.isFinite(epsilon) || epsilon <= 0 ||
@@ -418,7 +422,7 @@ export function certifyCarriedLayout(
   if (leaves.some((leaf) => leaf.summaryIds.length > 256)) return null;
   const n = leaves.length;
   const presentation = options.presentation;
-  const evaluator = solveEvaluator(inputs, forest, options);
+  const evaluator = getEvaluator();
 
   // Accepted level per leaf, or -1 for a leaf appended since the presentation.
   // Old leaves are fixed at their accepted level. New leaves are free:

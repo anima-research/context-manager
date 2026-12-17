@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CanonicalSummaryForest } from '../../src/adaptive/kv-unified.js';
 import { ExactKvUnifiedPolicySolver, type AcceptedPresentationReference } from '../../src/adaptive/kv-unified-policy.js';
-import { TerminalPolicyEvaluator, solveEvaluator, type FrontierTrace } from '../../src/adaptive/kv-unified-terminal.js';
+import { TerminalPolicyEvaluator, type FrontierTrace } from '../../src/adaptive/kv-unified-terminal.js';
 import { ParetoKvUnifiedPolicySolver } from '../../src/adaptive/kv-unified-pareto.js';
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
@@ -434,6 +434,6 @@ test('the presentation is read again for a sibling forest whose appended leaf ha
     ['w', { level: 0, repHash: 'raw:w', lastChangedSeq: 2 }],
   ]);
   const options = { maxTokens: 100, presentation: { currentSeq: 3, leaves: presentation } };
-  assert.equal(solveEvaluator(y, withY, options).previous[1], presentation.get('y'));
-  assert.equal(solveEvaluator(w, withW, options).previous[1], presentation.get('w'));
+  assert.equal(new TerminalPolicyEvaluator(y, withY, options).previous[1], presentation.get('y'));
+  assert.equal(new TerminalPolicyEvaluator(w, withW, options).previous[1], presentation.get('w'));
 });
