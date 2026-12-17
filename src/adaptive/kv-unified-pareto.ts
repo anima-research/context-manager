@@ -167,6 +167,9 @@ export class ParetoKvUnifiedPolicySolver {
       const started = performance.now();
       const certified = certifyCarriedLayout(this.inputs, this.forest, options);
       this.lastCertificateMs = performance.now() - started;
+      if (typeof process !== 'undefined' && process.env?.KVU_SUBTREE_DIAG) {
+        console.error(`[kvu-proof] ${certified ? `held, passes=${certified.certificate.passes}` : 'did not hold'} total=${this.lastCertificateMs.toFixed(0)}ms`);
+      }
       if (certified) return certified;
     }
     if (options.engine !== 'leaf') {
