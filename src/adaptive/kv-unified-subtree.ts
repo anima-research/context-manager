@@ -234,6 +234,7 @@ export class SubtreeMemoSolver {
   lastStats: SubtreeSolveStats = { summariesSolved: 0, summariesReused: 0, peakTemporaryLabels: 0 };
   /** The most labels held at once while composing, before a prune. */
   private temporaries = 0;
+  private readonly pruning: Pruning;
   /** Pools no composition is using: compositions nest. */
   private readonly pools: LabelPool[] = [];
 
@@ -366,6 +367,10 @@ export class SubtreeMemoSolver {
     this.kBucket = Math.max(0, options.continuityBucketSize ?? 0);
     this.fBucket = Math.max(0, options.fidelityBucketSize ?? 0);
     this.ceiling = options.labelCeiling ?? 1_000_000;
+    this.pruning = {
+      maxTokens: options.maxTokens, tBucket: this.tBucket, kBucket: this.kBucket, fBucket: this.fBucket, cacheRelevant: this.cacheRelevant,
+      signature: (label) => frontierSignature(reconstructFrontier(label.trace), this.leafIds),
+    };
     this.tail = tailUnits(inputs).map((unit) => ({
       kind: unit.kind, key: unit.key, tokens: unit.tokens,
       extension: unit.kind === 'raw' && presentation !== undefined && !presentation.leaves.has(unit.key),
@@ -413,7 +418,7 @@ export class SubtreeMemoSolver {
         if (!leaf.externallyAccounted) run.push(leaf.index);
         r++;
       }
-      if (run.length > 0) labels = this.prune(labels.map((label) => this.rawRun(label, run, true)), options.maxTokens);
+      if (run.length > 0) labels = this.prune(labels.map((label) => this.rawRun(label, run, true)));
     }
     options.onProgress?.({ phase: 'propagated', elapsedMs: performance.now() - this.started, states: this.states, labels: labels.length });
 
@@ -501,10 +506,7 @@ export class SubtreeMemoSolver {
    * is any label under a restriction. */
   private combine(incoming: readonly Label[], summary: CanonicalSummary, active: ReadonlySet<number> | undefined, flushLimit: number): Label[] {
     this.expanded += incoming.length;
-    const pool = this.pools.pop() ?? new LabelPool({
-      maxTokens: this.options.maxTokens, tBucket: this.tBucket, kBucket: this.kBucket, fBucket: this.fBucket, cacheRelevant: this.cacheRelevant,
-      cacheKey: (label) => this.cacheKey(label), signature: (label) => this.signature(label),
-    });
+    const pool = this.pools.pop() ?? new LabelPool(this.pruning);
     let broken: readonly Delta[] | null = null;
     for (const label of incoming) {
       if (active) {
@@ -539,7 +541,7 @@ export class SubtreeMemoSolver {
       this.states++;
       this.dominated += before - pool.stored;
       this.count(pool.stored);
-    } else for (const label of this.prune(pool.take(), this.options.maxTokens)) pool.add(label);
+    } else for (const label of this.prune(pool.take())) pool.add(label);
   }
 
   private span(summary: CanonicalSummary): [number, number] {
@@ -741,7 +743,7 @@ export class SubtreeMemoSolver {
       if (holes.length > 0) selected = this.processChildren(selected, summary, new Set(holes), flushLimit);
     }
     const expanded = this.processChildren([start], summary, active, flushLimit);
-    return this.prune([...selected, ...expanded], this.options.maxTokens);
+    return this.prune([...selected, ...expanded]);
   }
 
   private processChildren(incoming: Label[], summary: CanonicalSummary, active: ReadonlySet<number> | undefined, flushLimit: number): Label[] {
@@ -772,7 +774,7 @@ export class SubtreeMemoSolver {
         c++;
       }
       const rawAllowed = run.every((i) => this.leaves[i].allowedLevels.includes(0));
-      expanded = rawAllowed ? this.prune(expanded.map((label) => this.rawRun(label, run, false)), this.options.maxTokens) : [];
+      expanded = rawAllowed ? this.prune(expanded.map((label) => this.rawRun(label, run, false))) : [];
     }
     return expanded;
   }
@@ -871,74 +873,13 @@ export class SubtreeMemoSolver {
 
   // ---- pruning (the DAG engines' grid, on labels measured from any origin) ----
 
-  private keyFor(label: Label): string | number {
-    const t = this.tBucket > 0 ? Math.ceil(label.tokens / this.tBucket) : label.tokens;
-    // An unbucketed dimension is a wildcard, as in the packed engine: the
-    // labels then meet in one group and exact dominance decides between
-    // them, instead of every distinct value keeping its own survivor.
-    const k = this.kBucket > 0 ? Math.floor(label.continuity / this.kBucket) : 'c*';
-    const f = this.fBucket > 0 ? Math.floor(label.fidelity / this.fBucket) : 'f*';
-    return `${this.cacheKey(label)}:${t}:${k}:${f}`;
-  }
-
-  /** What future cache cost depends on: labels that differ in it never stand in for each other. */
-  private cacheKey(label: Label): string {
-    if (!this.cacheRelevant) return '';
-    if (label.cache.intact) {
-      const pending = label.pending.length === 0 ? '' :
-        label.pending.map((emission) => `${emission.sequence}/${emission.kind}/${emission.key}`).join(',');
-      return `i:${label.cache.matchedUnits}:${label.cache.cachedTokens}:${pending}`;
-    }
-    // Once a prefix diverges, future cache cost depends on its last matched
-    // marker, not on how many unmarked units happened to match after it.
-    return `b:${label.cache.cachedUnits}:${label.cache.cachedTokens}`;
-  }
-
-  private signature(label: Label): string {
-    return frontierSignature(reconstructFrontier(label.trace), this.leafIds);
-  }
-
-  private prune(labels: readonly Label[], maxTokens: number): Label[] {
+  private prune(labels: readonly Label[]): Label[] {
     this.states++;
-    const groups = new Map<string | number, Label | Label[]>();
-    for (const label of labels) {
-      if (label.tokens > maxTokens) continue;
-      const key = this.keyFor(label);
-      const current = groups.get(key);
-      if (Array.isArray(current)) current.push(label);
-      else if (current) groups.set(key, [current, label]);
-      else groups.set(key, label);
-    }
-    const result: Label[] = [];
-    const signatures = new Map<Label, string>();
-    const signature = (label: Label): string => {
-      let value = signatures.get(label);
-      if (value === undefined) {
-        value = this.signature(label);
-        signatures.set(label, value);
-      }
-      return value;
-    };
-    const cacheRelevant = this.cacheRelevant;
-    const order = (a: Label, b: Label): number =>
-      a.fidelity - b.fidelity ||
-      a.continuity - b.continuity ||
-      a.tokens - b.tokens ||
-      (cacheRelevant ? b.extension - a.extension : 0) ||
-      signature(a).localeCompare(signature(b));
-    for (const pool of groups.values()) {
-      if (!Array.isArray(pool)) { result.push(pool); continue; }
-      const representatives = this.kBucket > 0 && this.fBucket > 0
-        ? bucketRepresentatives(pool, cacheRelevant, order)
-        : pool.filter((candidate, index) => !pool.some(
-            (other, otherIndex) => otherIndex !== index && dominates(other, candidate, cacheRelevant),
-          ));
-      const covered = coverApproximationPool(pool, representatives, cacheRelevant);
-      this.dominated += pool.length - covered.length;
-      for (const label of covered) result.push(label);
-    }
-    this.count(result.length);
-    return result;
+    const kept = pruneLabels(labels, this.pruning);
+    for (const label of labels) if (!(label.tokens > this.pruning.maxTokens)) this.dominated++;
+    this.dominated -= kept.length;
+    this.count(kept.length);
+    return kept;
   }
 
   private count(kept: number): void {
@@ -950,6 +891,71 @@ export class SubtreeMemoSolver {
       phase: 'propagate', elapsedMs: performance.now() - this.started, states: this.states, labels: kept,
     });
   }
+}
+
+/** What decides which labels stay: the wall, the grid, and the order of labels alike in every number. */
+export interface Pruning {
+  readonly maxTokens: number;
+  readonly tBucket: number;
+  readonly kBucket: number;
+  readonly fBucket: number;
+  readonly cacheRelevant: boolean;
+  readonly signature: (label: Label) => string;
+}
+
+/** What future cache cost depends on: labels that differ in it never stand in for each other. */
+function cacheKey(label: Label): string {
+  if (label.cache.intact) {
+    const pending = label.pending.length === 0 ? '' :
+      label.pending.map((emission) => `${emission.sequence}/${emission.kind}/${emission.key}`).join(',');
+    return `i:${label.cache.matchedUnits}:${label.cache.cachedTokens}:${pending}`;
+  }
+  // Once a prefix diverges, future cache cost depends on its last matched
+  // marker, not on how many unmarked units happened to match after it.
+  return `b:${label.cache.cachedUnits}:${label.cache.cachedTokens}`;
+}
+
+/** The labels within the wall that stay, one group of the grid after the
+ * other. For any grid; `LabelPool.prune` does the same faster for most. */
+export function pruneLabels(labels: readonly Label[], { maxTokens, tBucket, kBucket, fBucket, cacheRelevant, signature }: Pruning): Label[] {
+  const groups = new Map<string, Label | Label[]>();
+  for (const label of labels) {
+    if (label.tokens > maxTokens) continue;
+    const t = tBucket > 0 ? Math.ceil(label.tokens / tBucket) : label.tokens;
+    // An unbucketed dimension is a wildcard, as in the packed engine: the
+    // labels then meet in one group and exact dominance decides between
+    // them, instead of every distinct value keeping its own survivor.
+    const k = kBucket > 0 ? Math.floor(label.continuity / kBucket) : 'c*';
+    const f = fBucket > 0 ? Math.floor(label.fidelity / fBucket) : 'f*';
+    const key = `${cacheRelevant ? cacheKey(label) : ''}:${t}:${k}:${f}`;
+    const current = groups.get(key);
+    if (Array.isArray(current)) current.push(label);
+    else if (current) groups.set(key, [current, label]);
+    else groups.set(key, label);
+  }
+  const signatures = new Map<Label, string>();
+  const signatureOf = (label: Label): string => {
+    let value = signatures.get(label);
+    if (value === undefined) signatures.set(label, value = signature(label));
+    return value;
+  };
+  const order = (a: Label, b: Label): number =>
+    a.fidelity - b.fidelity ||
+    a.continuity - b.continuity ||
+    a.tokens - b.tokens ||
+    (cacheRelevant ? b.extension - a.extension : 0) ||
+    signatureOf(a).localeCompare(signatureOf(b));
+  const result: Label[] = [];
+  for (const pool of groups.values()) {
+    if (!Array.isArray(pool)) { result.push(pool); continue; }
+    const representatives = kBucket > 0 && fBucket > 0
+      ? bucketRepresentatives(pool, cacheRelevant, order)
+      : pool.filter((candidate, index) => !pool.some(
+          (other, otherIndex) => otherIndex !== index && dominates(other, candidate, cacheRelevant),
+        ));
+    for (const label of coverApproximationPool(pool, representatives, cacheRelevant)) result.push(label);
+  }
+  return result;
 }
 
 /** A label's or a delta's numbers in a row: tokens, continuity, fidelity,
@@ -970,8 +976,8 @@ let cells = new Int32Array(1 << 12);
 /** The labels of a composition while they are many: rows of numbers, each
  * with the label and the delta it is composed of. Nearly all of them are
  * pruned, and only what is left in the end becomes objects. `prune` keeps
- * what `bucketRepresentatives` and `coverApproximationPool` keep of the same
- * labels, in the same order and with the same envelopes. */
+ * what `pruneLabels` keeps of the same labels, in the same order and with the
+ * same envelopes. */
 export class LabelPool {
   /** Labels taken in or kept since the last pruning, and those of them within the wall. */
   pushed = 0;
@@ -988,10 +994,7 @@ export class LabelPool {
   private deltas: readonly Delta[] = [];
   private deltaRows = new Float64Array(0);
 
-  constructor(private readonly by: {
-    readonly maxTokens: number; readonly tBucket: number; readonly kBucket: number; readonly fBucket: number; readonly cacheRelevant: boolean;
-    readonly cacheKey: (label: Label) => string; readonly signature: (label: Label) => string;
-  }) {}
+  constructor(private readonly by: Pruning) {}
 
   add(label: Label): void {
     this.pushed++;
@@ -1041,7 +1044,7 @@ export class LabelPool {
   }
 
   private enter(label: Label): number {
-    const key = this.by.cacheKey(label);
+    const key = this.by.cacheRelevant ? cacheKey(label) : '';
     let number = this.classes.get(key);
     if (number === undefined) this.classes.set(key, number = this.classes.size);
     this.classOf.push(number);
@@ -1082,26 +1085,25 @@ export class LabelPool {
     const order = (a: number, b: number): number =>
       rows[a + F] - rows[b + F] || rows[a + K] - rows[b + K] || rows[a + T] - rows[b + T] ||
       (cacheRelevant ? rows[b + X] - rows[a + X] : 0) || (a === b ? 0 : signatureOf(a).localeCompare(signatureOf(b)));
-    // Per group: its cell, and the labels lowest in fidelity, continuity and
-    // tokens and highest in extension.
-    const group = new Int32Array(stored), cellOf: number[] = [], best: number[] = [];
+    const group = new Int32Array(stored), cellOf: number[] = [];
     for (let i = 0, r = 0; i < stored; i++, r += ROW) {
       const cell = ((classOf[source[i]] * tCells + Math.ceil(rows[r + T] / tBucket)) * kCells + Math.floor(rows[r + K] / kBucket)) * fCells + Math.floor(rows[r + F] / fBucket);
-      let g = cells[cell] - 1;
-      if (g < 0) {
-        g = cellOf.push(cell) - 1;
-        cells[cell] = g + 1;
-        best.push(r, r, r, r);
-      } else {
-        const b = 4 * g;
-        if (order(r, best[b]) < 0) best[b] = r;
-        if ((rows[r + K] - rows[best[b + 1] + K] || order(r, best[b + 1])) < 0) best[b + 1] = r;
-        if ((rows[r + T] - rows[best[b + 2] + T] || order(r, best[b + 2])) < 0) best[b + 2] = r;
-        if (cacheRelevant && (rows[best[b + 3] + X] - rows[r + X] || order(r, best[b + 3])) < 0) best[b + 3] = r;
-      }
-      group[i] = g;
+      if (cells[cell] === 0) cells[cell] = cellOf.push(cell);
+      group[i] = cells[cell] - 1;
     }
+    // Every search shares the table, so it is cleared before anything below can throw.
     for (const cell of cellOf) cells[cell] = 0;
+    // Per group, the labels lowest in fidelity, continuity and tokens and
+    // highest in extension. Groups are numbered as they appear.
+    const best: number[] = [];
+    for (let i = 0, r = 0; i < stored; i++, r += ROW) {
+      const b = 4 * group[i];
+      if (b === best.length) { best.push(r, r, r, r); continue; }
+      if (order(r, best[b]) < 0) best[b] = r;
+      if ((rows[r + K] - rows[best[b + 1] + K] || order(r, best[b + 1])) < 0) best[b + 1] = r;
+      if ((rows[r + T] - rows[best[b + 2] + T] || order(r, best[b + 2])) < 0) best[b + 2] = r;
+      if (cacheRelevant && (rows[best[b + 3] + X] - rows[r + X] || order(r, best[b + 3])) < 0) best[b + 3] = r;
+    }
 
     // What stays, each label once, and from where on in it a group's are.
     const kept: number[] = [], first = new Int32Array(cellOf.length + 1);
@@ -1262,7 +1264,7 @@ function dominates(a: Label, b: Label, cacheRelevant: boolean): boolean {
   );
 }
 
-export function bucketRepresentatives(pool: readonly Label[], cacheRelevant: boolean, order: (a: Label, b: Label) => number): Label[] {
+function bucketRepresentatives(pool: readonly Label[], cacheRelevant: boolean, order: (a: Label, b: Label) => number): Label[] {
   let fidelity = pool[0];
   let continuity = pool[0];
   let tokens = pool[0];
@@ -1288,7 +1290,7 @@ export function bucketRepresentatives(pool: readonly Label[], cacheRelevant: boo
  * then can only take with it labels that would have crossed too, and the
  * error it carries for them is never owed. The fewest-tokens
  * representative always qualifies, so every label is covered. */
-export function coverApproximationPool(pool: readonly Label[], representatives: readonly Label[], cacheRelevant: boolean): Label[] {
+function coverApproximationPool(pool: readonly Label[], representatives: readonly Label[], cacheRelevant: boolean): Label[] {
   const envelopes = representatives.map((label) => ({ ...label.approximation }));
   for (const source of pool) {
     let chosen = 0;
