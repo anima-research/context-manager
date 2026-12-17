@@ -227,7 +227,9 @@ export class SubtreeMemoSolver {
   /** Subtree structures for this forest, computed once per summary. */
   private readonly structures = new Map<CanonicalSummary, readonly [number, number]>();
   /** KVU_SUBTREE_DIAG=1: per-level counts of sets computed, their labels,
-   * compositions and time, printed at the end of the solve. */
+   * compositions and time (a level's includes the levels below it), then the
+   * plans in play after each step of the top row with the time it took beside
+   * the sets. Printed at the end of the solve. */
   private readonly diag = typeof process !== 'undefined' && !!process.env?.KVU_SUBTREE_DIAG
     ? new Map<number, { solved: number; reused: number; labels: number; pairs: number; ms: number }>() : null;
   private diagPairs = 0;
@@ -400,11 +402,15 @@ export class SubtreeMemoSolver {
     if (this.inputs.headTokens > 0) labels = [this.emit(labels[0], 'head', 'head', this.inputs.headTokens, false)];
 
     const roots = forest.roots;
+    const topRow: string[] = [];
     for (let r = 0; r < roots.length;) {
       const root = roots[r];
       if (this.buffered && this.cacheRelevant) labels = labels.map((label) => this.flush(label, root.firstSequence));
       if (root.kind === 'summary') {
-        labels = this.combine(labels, forest.summary(root.id)!, undefined, roots[r + 1]?.firstSequence ?? Number.POSITIVE_INFINITY);
+        const summary = forest.summary(root.id)!;
+        const before = performance.now() - (this.diag?.get(summary.level)?.ms ?? 0);
+        labels = this.combine(labels, summary, undefined, roots[r + 1]?.firstSequence ?? Number.POSITIVE_INFINITY);
+        if (this.diag) topRow.push(`${labels.length}/${(performance.now() - (this.diag.get(summary.level)?.ms ?? 0) - before).toFixed(0)}`);
         r++;
         continue;
       }
@@ -448,17 +454,19 @@ export class SubtreeMemoSolver {
     // Selective terminal evaluation as the packed engine does it: exact
     // bounds decide the winner and the floors, and the rest is refined lazily.
     const full = options.terminalEvaluation === 'full';
+    const scoring = performance.now();
     const scored = full
       ? new ExactKvUnifiedPolicySolver(this.inputs, forest).scorePreparedCandidates(
           terminal.map((candidate) => evaluator.candidate(candidate.trace, candidate.tokens)), options, stats, this.cacheRelevant)
       : scoreBoundedCandidates(
           terminal.map((candidate) => evaluator.estimate(candidate.trace, candidate.tokens)), options, stats, this.cacheRelevant, evaluator.orderedLeafIds);
+    const scoredMs = performance.now() - scoring;
     this.lastStats = this.stats;
     this.dropDeparted();
     if (this.diag) {
       const rows = [...this.diag].sort((a, b) => a[0] - b[0]).map(([level, d]) =>
         `L${level}: solved=${d.solved} reused=${d.reused} labels=${d.labels} pairs=${d.pairs} ms=${d.ms.toFixed(0)}`);
-      console.error(`[kvu-subtree] roots=${forest.roots.length} final=${labels.length} total=${(performance.now() - this.started).toFixed(0)}ms\n  ${rows.join('\n  ')}`);
+      console.error(`[kvu-subtree] roots=${forest.roots.length} final=${labels.length} total=${(performance.now() - this.started).toFixed(0)}ms scoring=${scoredMs.toFixed(0)}ms\n  ${rows.join('\n  ')}\n  top row, plans/ms: ${topRow.join(' ')}`);
     }
     if (!scored.feasible) return scored;
     options.onProgress?.({ phase: 'scored', elapsedMs: performance.now() - this.started, states: this.states, labels: terminal.length });
