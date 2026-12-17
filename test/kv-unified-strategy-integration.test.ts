@@ -1,3 +1,4 @@
+import { JsStore } from '@animalabs/chronicle';
 import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -545,7 +546,8 @@ test('kv-unified continuity relaxation is audited, expiring, and fail-closed', (
   }), 1);
 });
 
-test('a non-kv-unified folding strategy supersedes a persisted kv-unified receipt when it presents, not when it loads (#97)', async () => {
+// Where the store can end states (chronicle's endStates), a finished agent's have ended: they read as before, and the store's list leaves them out.
+for (const ended of [false, true]) test(`a non-kv-unified folding strategy supersedes a persisted kv-unified receipt${ended ? ', an ended one too,' : ''} when it presents, not when it loads (#97)`, { skip: ended && !('endStates' in JsStore.prototype) }, async () => {
   const first = strategy();
   const manager = await ContextManager.open({ path: STORE, strategy: first });
   manager.addMessage('user', [{ type: 'text', text: 'presented by kv-unified' }]);
@@ -573,6 +575,12 @@ test('a non-kv-unified folding strategy supersedes a persisted kv-unified receip
   assert.equal(receipts(first).head?.sequence, 1);
   manager.close();
 
+  if (ended) {
+    const store = JsStore.open({ path: STORE }) as JsStore & { endStates(namespace: string): number };
+    const receipt = store.listStates().find((state) => state.id.endsWith('/kvunified:presentation-receipt'))!;
+    assert.ok(store.endStates(receipt.id.slice(0, receipt.id.lastIndexOf('/'))) > 0);
+    store.close();
+  }
   const stableStrategy = () => new AutobiographicalStrategy({
     adaptiveResolution: true,
     foldingStrategy: 'kv-stable',

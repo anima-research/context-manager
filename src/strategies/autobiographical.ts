@@ -4215,9 +4215,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // a non-dry-run compile is presenting as far as this class can tell,
       // and `adaptiveResolution: false` (selectHierarchical writes nothing by
       // design) never supersedes.
-      this.kvUnifiedReceiptSupersedePending =
-        this.store.listStates().some((state) => state.id === this.kvUnifiedReceiptStateId) &&
-        this.store.getStateJson(this.kvUnifiedReceiptStateId) != null;
+      this.kvUnifiedReceiptSupersedePending = this.store.getStateJson(this.kvUnifiedReceiptStateId) != null;
       this.kvUnifiedReceipts = new KvUnifiedReceiptChain();
     }
   }
