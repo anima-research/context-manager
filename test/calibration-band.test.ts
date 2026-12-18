@@ -1472,12 +1472,13 @@ describe('estimator calibration band', () => {
       first.internals.store!.setStateJson(first.internals.calibrationStateId, { multiplier: 0.7, at: 1, pricing: 0 });
       first.cm.close();
       const kept = await openManager(`dry-keep-then-discard-${how}`);
+      assert.equal(storeCalibration(kept.cm), 0.7, 'the open prices by the saved 0.7');
       const priced = await dryRun(kept.cm, how);
       if (how === 'preview') assert.equal(priced, 0.7, 'the preview priced by the kept 0.7');
-      // Nothing the dry load decided is left: neither the strategy's multiplier
-      // nor the one the store prices new messages by, which chunking reads.
+      // The dry select leaves both multipliers as it found them: the strategy
+      // has loaded none yet, and the store prices by the 0.7 of the open.
       assert.equal(kept.internals._calibration, 1, `${how}: the strategy's multiplier is as it was`);
-      assert.equal(storeCalibration(kept.cm), 1, `${how}: the store prices by what it did before`);
+      assert.equal(storeCalibration(kept.cm), 0.7, `${how}: the store prices by what it did before`);
       kept.cm.addMessage('Claude', [SIGNED_THINKING as never, { type: 'text', text: 'and then' }]);
       await kept.cm.compile(BUDGET);
       assert.equal(kept.internals._calibration, 1, `${how}: the real load discarded it`);
