@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ContentBlock } from '@animalabs/membrane';
 import { releaseEditedRawForms } from './raw-forms.js';
 
@@ -111,9 +112,11 @@ export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<numb
  *
  *   - chunk boundaries: the chunker can cut a cycle, leaving a `tool_use`
  *     at the tail of chunk N and its `tool_result` at the head of N+1.
- *     `rebuildChunks` defers closing on a `tool_use` to avoid this, but
- *     can't help when the `tool_use` is the very last message in the
- *     store (no next message to ride along).
+ *     `rebuildChunks` defers closing on a `tool_use`, so a result in the
+ *     next message rides along. The cut still comes between them where
+ *     parallel results are stored one to a message, or where a long reply
+ *     is stored in pieces, whose calls are on the first. A `tool_use` in
+ *     the very last message of the store has no result yet.
  *   - any future call site that builds a request from raw messages without
  *     also handling cycle pairing.
  *
@@ -122,9 +125,16 @@ export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<numb
  * case AND the very-last-message case AND any future not-yet-anticipated
  * source of unpaired blocks. Anything more specific would mislead the
  * debugger reading the compressed conversation later.
+ *
+ * A result with its call before it in `stored`, the store's messages, goes as
+ * text instead of being dropped, or the summarizer would never see it. A call
+ * in one of the `held` messages is given by its id alone: the request leaves
+ * those out.
  */
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],
+  stored: ReadonlyArray<{ id: string; content: ContentBlock[] }> = [],
+  held: ReadonlySet<string> = new Set(),
 ): Array<{ participant: string; content: ContentBlock[] }> {
   const starts: number[] = [];
   const blocks: ContentBlock[] = [];
@@ -138,9 +148,15 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
     paired.add(call);
     paired.add(at);
   });
+  let results: ReturnType<typeof storedResults> | undefined;
   return messages.map((msg, m) => {
-    const trimmed = msg.content.filter((block, b) => (block.type === 'tool_use' || block.type === 'tool_result' ? paired.has(starts[m]! + b) : true));
-    if (trimmed.length === msg.content.length) {
+    let stripped = false;
+    const trimmed = msg.content.flatMap((block, b): ContentBlock[] => {
+      if ((block.type !== 'tool_use' && block.type !== 'tool_result') || paired.has(starts[m]! + b)) return [block];
+      stripped = true;
+      return block.type === 'tool_result' ? lateResultAsText(block, (results ??= storedResults(stored, held))) : [];
+    });
+    if (!stripped) {
       return { participant: msg.participant, content: msg.content };
     }
     return {
@@ -153,4 +169,48 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
         : [{ type: 'text', text: '[tool call omitted]' }],
     };
   });
+}
+
+type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>;
+type ToolResult = Extract<ContentBlock, { type: 'tool_result' }>;
+
+/**
+ * The stored results under their ids, each with the call it answers
+ * (answeredCallIndexes): null where a held message has it, undefined where
+ * none comes before it.
+ */
+function storedResults(stored: ReadonlyArray<{ id: string; content: ContentBlock[] }>, held: ReadonlySet<string>) {
+  const latest = new Map<string, ToolUse | null>();
+  const results = new Map<string, Array<{ result: ToolResult; call: ToolUse | null | undefined }>>();
+  for (const msg of stored) {
+    for (const block of msg.content) {
+      if (block.type === 'tool_use') latest.set(block.id, held.has(msg.id) ? null : block);
+      else if (block.type === 'tool_result') {
+        const sameId = results.get(block.toolUseId) ?? [];
+        sameId.push({ result: block, call: latest.get(block.toolUseId) });
+        results.set(block.toolUseId, sameId);
+      }
+    }
+  }
+  return results;
+}
+
+/** A result sent apart from its call, as text that names the call or gives its id, or nothing where no stored call with its id comes before it. */
+function lateResultAsText(result: ToolResult, stored: ReturnType<typeof storedResults>): ContentBlock[] {
+  const sameId = stored.get(result.toolUseId) ?? [];
+  // The request can hold a copy of the store's block: a clone, or one read before a removal. The stored
+  // results equal to it decide then, or all with its id, and the call is named only if they agree on it.
+  const own = sameId.filter((one) => one.result === result);
+  const equal = own.length > 0 ? own : sameId.filter((one) => isDeepStrictEqual(one.result, result));
+  const calls = [...new Set((equal.length > 0 ? equal : sameId).map((one) => one.call))];
+  if (calls.every((call) => call === undefined)) return [];
+  const call = calls.length === 1 ? calls[0] : null;
+  const named = call ? `${call.name} ${JSON.stringify(call.input)}` : result.toolUseId;
+  const content: ContentBlock[] = typeof result.content === 'string' ? [{ type: 'text', text: result.content }] : result.content;
+  return [
+    { type: 'text', text: `[${result.isError ? 'Error' : 'Result'} from an earlier tool call: ${named}]\n` },
+    // Quoted, so no line of a tool's output can pass for a message. Formatters can refuse other blocks outside a result.
+    ...content.map((block): ContentBlock => block.type === 'image' ? block
+      : { type: 'text', text: block.type === 'text' ? JSON.stringify(block.text) : `[${block.type} not shown]` }),
+  ];
 }
