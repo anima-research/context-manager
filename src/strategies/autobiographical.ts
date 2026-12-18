@@ -22115,13 +22115,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         currentTokens >= this.config.targetChunkTokens &&
         currentChunk.length >= 4;
 
-      // Don't close a chunk on a message containing a tool_use block —
-      // the matching tool_result lives in the immediately-following user
-      // message, and the Anthropic API rejects a request where a tool_use
-      // isn't immediately followed by its tool_result. Defer the close
-      // by one iteration so the result rides along in the same chunk.
-      // The stripUnpairedToolBlocks runtime pass is a safety net for the
-      // rare case where a tool_use is the very last message in the store.
+      // Don't close a chunk on a message containing a tool_use block: the
+      // Anthropic API rejects a request where a tool_use isn't immediately
+      // followed by its tool_result. Defer the close by one iteration so a
+      // result in the next message rides along in the same chunk. Parallel
+      // results stored one to a message, and the results of a long reply
+      // stored in pieces, can still land in a later chunk than their calls:
+      // stripUnpairedToolBlocks sends those as text.
       if (shouldClose && this.lastMessageContainsToolUse(currentChunk)) {
         continue;
       }
@@ -22226,10 +22226,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Returns true if the last message in the chunk-in-progress contains a
-   * `tool_use` block. Used by `rebuildChunks` to defer chunk closure until
-   * the matching `tool_result` (in the immediately-following user message)
-   * is pulled into the same chunk. See `stripUnpairedToolBlocks` for the
-   * runtime safety net.
+   * `tool_use` block. Used by `rebuildChunks` to defer chunk closure, so a
+   * `tool_result` in the next message is pulled into the same chunk. See
+   * `stripUnpairedToolBlocks` for results that land in a later one.
    */
   protected lastMessageContainsToolUse(chunk: StoredMessage[]): boolean {
     const last = chunk[chunk.length - 1];

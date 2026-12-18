@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ContentBlock } from '@animalabs/membrane';
 import { releaseEditedRawForms } from './raw-forms.js';
 
@@ -111,9 +112,11 @@ export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<numb
  *
  *   - chunk boundaries: the chunker can cut a cycle, leaving a `tool_use`
  *     at the tail of chunk N and its `tool_result` at the head of N+1.
- *     `rebuildChunks` defers closing on a `tool_use` to avoid this, but
- *     can't help when the `tool_use` is the very last message in the
- *     store (no next message to ride along).
+ *     `rebuildChunks` defers closing on a `tool_use`, so a result in the
+ *     next message rides along. The cut still comes between them where
+ *     parallel results are stored one to a message, or where a long reply
+ *     is stored in pieces, whose calls are on the first. A `tool_use` in
+ *     the very last message of the store has no result yet.
  *   - any future call site that builds a request from raw messages without
  *     also handling cycle pairing.
  *
@@ -123,10 +126,10 @@ export function answeredCallIndexes(blocks: readonly ContentBlock[]): Array<numb
  * source of unpaired blocks. Anything more specific would mislead the
  * debugger reading the compressed conversation later.
  *
- * A result whose call is in `stored`, the store's messages, goes as text
- * instead of being dropped. A chunk can end between the results of parallel
- * calls, and the summarizer would never see the later ones. A call in one of
- * the `held` messages is given by its id alone: the request leaves those out.
+ * A result with its call before it in `stored`, the store's messages, goes as
+ * text instead of being dropped, or the summarizer would never see it. A call
+ * in one of the `held` messages is given by its id alone: the request leaves
+ * those out.
  */
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],
@@ -145,13 +148,13 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
     paired.add(call);
     paired.add(at);
   });
-  let calls: ReturnType<typeof storedCalls> | undefined;
+  let results: ReturnType<typeof storedResults> | undefined;
   return messages.map((msg, m) => {
     let stripped = false;
     const trimmed = msg.content.flatMap((block, b): ContentBlock[] => {
       if ((block.type !== 'tool_use' && block.type !== 'tool_result') || paired.has(starts[m]! + b)) return [block];
       stripped = true;
-      return block.type === 'tool_result' ? lateResultAsText(block, (calls ??= storedCalls(stored, held))) : [];
+      return block.type === 'tool_result' ? lateResultAsText(block, (results ??= storedResults(stored, held))) : [];
     });
     if (!stripped) {
       return { participant: msg.participant, content: msg.content };
@@ -171,23 +174,37 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
 type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>;
 type ToolResult = Extract<ContentBlock, { type: 'tool_result' }>;
 
-/** The ids of the stored calls, and the call each stored result answers (answeredCallIndexes), unless a held message has it. */
-function storedCalls(stored: ReadonlyArray<{ id: string; content: ContentBlock[] }>, held: ReadonlySet<string>) {
-  const latest = new Map<string, ToolUse | undefined>();
-  const answered = new Map<ToolResult, ToolUse | undefined>();
+/**
+ * The stored results under their ids, each with the call it answers
+ * (answeredCallIndexes): null where a held message has it, undefined where
+ * none comes before it.
+ */
+function storedResults(stored: ReadonlyArray<{ id: string; content: ContentBlock[] }>, held: ReadonlySet<string>) {
+  const latest = new Map<string, ToolUse | null>();
+  const results = new Map<string, Array<{ result: ToolResult; call: ToolUse | null | undefined }>>();
   for (const msg of stored) {
     for (const block of msg.content) {
-      if (block.type === 'tool_use') latest.set(block.id, held.has(msg.id) ? undefined : block);
-      else if (block.type === 'tool_result') answered.set(block, latest.get(block.toolUseId));
+      if (block.type === 'tool_use') latest.set(block.id, held.has(msg.id) ? null : block);
+      else if (block.type === 'tool_result') {
+        const sameId = results.get(block.toolUseId) ?? [];
+        sameId.push({ result: block, call: latest.get(block.toolUseId) });
+        results.set(block.toolUseId, sameId);
+      }
     }
   }
-  return { ids: latest, answered };
+  return results;
 }
 
-/** A result sent apart from its call, as text that names the call or gives its id, or nothing where no stored call has that id. */
-function lateResultAsText(result: ToolResult, calls: ReturnType<typeof storedCalls>): ContentBlock[] {
-  if (!calls.ids.has(result.toolUseId)) return [];
-  const call = calls.answered.get(result);
+/** A result sent apart from its call, as text that names the call or gives its id, or nothing where no stored call with its id comes before it. */
+function lateResultAsText(result: ToolResult, stored: ReturnType<typeof storedResults>): ContentBlock[] {
+  const sameId = stored.get(result.toolUseId) ?? [];
+  // The request can hold a copy of the store's block: a clone, or one read before a removal. The stored
+  // results equal to it decide then, or all with its id, and the call is named only if they agree on it.
+  const own = sameId.filter((one) => one.result === result);
+  const equal = own.length > 0 ? own : sameId.filter((one) => isDeepStrictEqual(one.result, result));
+  const calls = [...new Set((equal.length > 0 ? equal : sameId).map((one) => one.call))];
+  if (calls.every((call) => call === undefined)) return [];
+  const call = calls.length === 1 ? calls[0] : null;
   const named = call ? `${call.name} ${JSON.stringify(call.input)}` : result.toolUseId;
   const content: ContentBlock[] = typeof result.content === 'string' ? [{ type: 'text', text: result.content }] : result.content;
   return [

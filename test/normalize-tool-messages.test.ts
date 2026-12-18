@@ -237,13 +237,30 @@ describe('stripUnpairedToolBlocks', () => {
     ]);
   });
 
-  it('names the nearest call before a late result, whatever reuses its id later, and gives the id alone when every such call comes after it', () => {
+  describe('a late result whose id is used again', () => {
     const call = (n: number) => ({ type: 'tool_use', id: 'A', name: 'fn', input: { n } }) as ContentBlock;
     const late = r('A');
-    const label = (...stored: ContentBlock[]) => stripUnpairedToolBlocks(
-      [{ participant: 'user', content: [late] }], stored.map((block, i) => ({ id: `${i}`, content: [block] })))[0]!.content[0];
-    assert.deepEqual(label(call(1), call(2), late, call(3), r('A')), t('[Result from an earlier tool call: fn {"n":2}]\n'));
-    assert.deepEqual(label(late, call(1)), t('[Result from an earlier tool call: A]\n'));
+    const other = { ...late, content: 'another' } as ContentBlock;
+    const label = (sent: ContentBlock, ...stored: ContentBlock[]) => stripUnpairedToolBlocks(
+      [{ participant: 'user', content: [sent] }], stored.map((block, i) => ({ id: `${i}`, content: [block] })))[0]!.content[0];
+    const names = (n: number) => t(`[Result from an earlier tool call: fn {"n":${n}}]\n`);
+
+    it('names the nearest call before it, whatever reuses its id later', () => {
+      assert.deepEqual(label(late, call(1), call(2), late, call(3), r('A')), names(2));
+    });
+
+    it('is dropped when no call comes before it, with or without a later one', () => {
+      assert.deepEqual(label(late, late), t('[tool call omitted]'));
+      assert.deepEqual(label(late, late, call(1), other), t('[tool call omitted]'));
+    });
+
+    it('names its call from a copy of the result, and gives the id alone where equal results answer different calls', () => {
+      const copy = structuredClone(late);
+      assert.deepEqual(label(copy, call(1), late, call(2), other), names(1));
+      assert.deepEqual(label(copy, call(1), other), names(1), 'a changed copy, by the only result with its id');
+      assert.deepEqual(label(copy, late, call(1), other), t('[tool call omitted]'));
+      assert.deepEqual(label(copy, call(1), late, call(2), r('A')), t('[Result from an earlier tool call: A]\n'));
+    });
   });
 
   it('replaces empty content with a placeholder text block', () => {

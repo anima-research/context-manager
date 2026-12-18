@@ -24,7 +24,8 @@ const result = (id: string, content: string | ContentBlock[], extra = {}) => ({ 
 async function compress(
   Strategy: typeof AutobiographicalStrategy,
   options: AutobiographicalOptions = {},
-  { refuse, turnAfterFirst = false, reply, held = 0 }: { refuse?: (sent: string) => boolean; turnAfterFirst?: boolean; reply?: string; held?: number } = {},
+  { refuse, onFirst, turnAfterFirst = false, reply, held = 0 }:
+    { refuse?: (sent: string) => boolean; onFirst?: (manager: ContextManager) => void; turnAfterFirst?: boolean; reply?: string; held?: number } = {},
 ) {
   clean();
   const answered: string[] = [];
@@ -32,6 +33,7 @@ async function compress(
     complete: async (request: NormalizedRequest) => {
       const sent = request.messages.flatMap((m) => m.content)
         .map((b) => (b.type === 'text' ? b.text : JSON.stringify(b))).join('\n');
+      if (answered.length === 0) onFirst?.(manager);
       if (refuse?.(sent)) return { stopReason: 'refusal', content: [], usage: { inputTokens: 1, outputTokens: 0 } };
       answered.push(sent);
       return { stopReason: 'end_turn', content: [text(`memory ${answered.length}.`)], usage: { inputTokens: 1, outputTokens: 1 } };
@@ -101,6 +103,24 @@ describe('a tool result that lands in a later chunk than its call', () => {
       { turnAfterFirst: true, refuse: (sent) => new Set(sent.match(/(turn|result)-\d+/g)).size > 1 },
     );
     assert.ok(!parted, 'premise: one chunk holds every result');
+    assert.deepEqual(reached(answered), RESULTS);
+  });
+
+  it('reaches the source-only fallback, which sends copies of the messages', async () => {
+    let refused = 0;
+    const { answered, parted } = await compress(
+      AutobiographicalStrategy, { compressionSourceOnlyFallback: true }, { refuse: (sent) => sent.includes('Recall memory') && ++refused > 0 });
+    assert.ok(parted, 'premise: a chunk ends between the calls and a result');
+    assert.ok(refused > 0, 'premise: requests with recalled memories are refused');
+    assert.deepEqual(reached(answered), RESULTS);
+  });
+
+  it('reaches the summarizer when messages are removed during the run, and the store reads the rest anew', async () => {
+    const { answered, parted } = await compress(AutobiographicalStrategy, {}, { onFirst: (manager) => {
+      const last = manager.getAllMessages().at(-1)!.id;
+      manager.removeMessages(last, last);
+    } });
+    assert.ok(parted, 'premise: a chunk ends between the calls and a result');
     assert.deepEqual(reached(answered), RESULTS);
   });
 
