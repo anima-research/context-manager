@@ -19199,17 +19199,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.applyCalibration();
   }
 
-  /** Priced at 1, a store that saved a multiplier below 1 would close chunks
-   *  inside its recent window at the open, for good. A saved multiplier above 1
-   *  only shortens the window, and the first compile may still drop it, so it
-   *  waits for that compile. */
+  /** The store still prices by what the branch before this one applied, or by
+   *  1 in a new process. Priced above the multiplier this branch saved, the
+   *  rebuild would close chunks inside the recent window, for good. Priced
+   *  below it the window is only longer, so one above 1 waits for the first
+   *  compile. */
   private priceOpenAtSavedMultiplier(store: MessageStoreView): void {
     if (!this.config.adaptiveResolution || !store.getTokenCalibration) return;
     const restore = this.saveDryRunState(store);
     this.loadCalibration(store, { dryRun: true });
     const saved = this._calibration;
     restore();
-    if (saved < 1) store.setTokenCalibration?.(saved);
+    store.setTokenCalibration?.(Math.min(saved, 1));
   }
 
   /** The fallback for a provisional multiplier above 1 whose compile was

@@ -259,6 +259,27 @@ describe('a reopen at a saved multiplier', () => {
     await manager.close();
   });
 
+  for (const saved of [1, 1.2]) {
+    it(`a switch from a branch at 1.45 to one that saved ${saved} closes no chunk over a recent message`, async () => {
+      const { open, first, owned, recentStart } = await laidAt(1);
+      const main = first.manager.currentBranch().name;
+      await first.manager.fork('other');
+      first.strategy.saveMultiplier(saved);
+      await first.manager.switchBranch(main);
+      first.strategy.saveMultiplier(1.45);
+      await first.manager.close();
+
+      const { manager, strategy, ctx } = await open();
+      await manager.compile(BUDGET);
+      assert.strictEqual(ctx.messageStore.getTokenCalibration!(), 1.45, 'premise: the store prices at 1.45 before the switch');
+      await manager.switchBranch('other');
+      assert.strictEqual(ctx.messageStore.getTokenCalibration!(), 1);
+      assert.deepStrictEqual(strategy.owned(), owned, 'no chunk closed over a recent message');
+      assert.strictEqual(strategy.edges(ctx).recentStart, recentStart, 'the window starts where it did');
+      await manager.close();
+    });
+  }
+
   it('a store whose recent messages an earlier open chunked keeps those chunks, and its window fills up again', async () => {
     const { open, first, owned, recentStart } = await laidAt(0.6);
     await first.manager.close();
