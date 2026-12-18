@@ -9597,17 +9597,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private _acrossFallbacks = 0;
 
   private readonly windowRuns = { once: 0, again: 0 };
+  /** The message the recent window begins with where that is inside a text stored in parts, else ''. Compared, never printed. */
+  private windowEdge: string | undefined;
+  private lastWindowEdge: string | undefined;
 
   /** With KVU_SUBTREE_DIAG set: how often a select is broken off and run again, and how long each takes. */
   private selectByWindowRule(store: MessageStoreView, select: (dryRun: boolean) => ContextEntry[], dryRun: boolean): ContextEntry[] {
     if (typeof process === 'undefined' || !process.env?.KVU_SUBTREE_DIAG) return this.selectOnceOrAgain(store, select, dryRun);
     const started = performance.now(), { again } = this.windowRuns;
+    this.windowEdge = undefined;
     try {
       return this.selectOnceOrAgain(store, select, dryRun);
     } finally {
       const broken = this.windowRuns.again > again;
       if (!broken) this.windowRuns.once++;
-      console.error(`[kvu-window] ${broken ? 'again' : 'once'} ${dryRun ? 'dry' : 'live'} total=${(performance.now() - started).toFixed(0)}ms so far once=${this.windowRuns.once} again=${this.windowRuns.again}`);
+      const at = this.windowEdge as string | undefined;
+      let edge = '';
+      if (!dryRun && at !== undefined) {
+        const moved = this.lastWindowEdge === undefined ? 'first request' : at === this.lastWindowEdge ? 'no' : 'yes';
+        edge = ` | begins inside a text in parts: ${at ? 'yes' : 'no'}, moved: ${moved}`;
+        this.lastWindowEdge = at;
+      }
+      console.error(`[kvu-window] ${broken ? 'again' : 'once'} ${dryRun ? 'dry' : 'live'} total=${(performance.now() - started).toFixed(0)}ms so far once=${this.windowRuns.once} again=${this.windowRuns.again}${edge}`);
     }
   }
 
@@ -15191,6 +15202,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       headTokens += tokens;
     }
     const effectiveRecentStart = Math.max(recentStart, headEnd);
+    if (typeof process !== 'undefined' && process.env?.KVU_SUBTREE_DIAG) {
+      const inside = effectiveRecentStart < messages.length && bodyStart((k) => messages[k], effectiveRecentStart) < effectiveRecentStart;
+      this.windowEdge = inside ? messages[effectiveRecentStart]!.id : '';
+    }
     // System changes stay raw wherever they are (resolvedPinBounds), and
     // nothing a refusal can name shrinks them: the ones outside the head and
     // the tail are sent raw in the middle, beside what compression folds.
