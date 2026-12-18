@@ -13,11 +13,12 @@ const SUMMARIES = 'default/autobio:summaries';
 /** A summary only another writer knows. */
 const FOREIGN = { id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 8, sourceIds: ['gone'], sourceRange: { first: 'gone', last: 'gone' }, created: 1 };
 
-/** While `refuse` is set, every request is kept as text and refused. */
+/** Answers in a later job, as a real call does. While `refuse` is set, every request is kept as text and refused. */
 function model() {
   const state = { refuse: false, refused: [] as string[] };
   const complete = async (request: { messages: unknown }) => {
     if (state.refuse) state.refused.push(JSON.stringify(request.messages));
+    await new Promise(setImmediate);
     return {
       content: state.refuse ? [] : [{ type: 'text', text: 'A summary of what happened.' }],
       stopReason: state.refuse ? 'refusal' : 'end_turn', usage: { inputTokens: 80, outputTokens: 20 },
@@ -38,10 +39,12 @@ class Counted extends AutobiographicalStrategy {
   }
 }
 
-async function open(t: TestContext, mergeThreshold: number, { membrane } = model()): Promise<{ manager: ContextManager; store: JsStore; strategy: Counted }> {
+async function open(
+  t: TestContext, mergeThreshold: number, { membrane } = model(), fallbacks = 3,
+): Promise<{ manager: ContextManager; store: JsStore; strategy: Counted }> {
   const dir = mkdtempSync(join(tmpdir(), 'cm-held-lists-'));
   const strategy = new Counted({
-    compressionModel: 'test-compression-model', hierarchical: true, mergeThreshold, targetChunkTokens: 100,
+    compressionModel: 'test-compression-model', hierarchical: true, mergeThreshold, targetChunkTokens: 100, compressionRefusalCurveFallbacks: fallbacks,
     headWindowTokens: 0, recentWindowTokens: 0, l1HoldbackChunks: 0, minChunkCharsForLLM: 0, autoTickOnNewMessage: false,
   });
   const manager = await ContextManager.open({ path: join(dir, 'store'), strategy, membrane });
@@ -62,6 +65,18 @@ async function take(manager: ContextManager, n: number): Promise<void> {
   }
   for (let i = 0; i < 300 && !manager.isReady(); i++) await manager.tick();
   assert.ok(manager.isReady(), `premise: the queue drained (${manager.getPendingWork()?.description})`);
+}
+
+/** Add 8 messages and let the compressions they make due be refused. The requests among them that show a merged summary are recall variants. */
+async function refused(manager: ContextManager, strategy: Counted, calls: ReturnType<typeof model>): Promise<{ variants: string[]; compressions: number }> {
+  calls.refuse = true;
+  for (let i = 0; i < 8; i++) manager.addMessage('User', [{ type: 'text', text: `later ${i}: ${'one more considered sentence. '.repeat(8)}` }]);
+  for (let i = 0; i < 4; i++) await manager.tick();
+  const merged = strategy.held().filter((summary) => summary.mergedInto).map((summary) => `Recall memory ${summary.id}.`);
+  const variants = calls.refused.filter((sent) => merged.some((header) => sent.includes(header)));
+  const compressions = calls.refused.length - variants.length;
+  assert.ok(compressions > 0, 'premise: a compression was refused');
+  return { variants, compressions };
 }
 
 const stored = (store: JsStore): SummaryEntry[] => JSON.parse(store.getState(SUMMARIES)!.toString('utf8')) as SummaryEntry[];
@@ -116,15 +131,40 @@ describe('summaries held as the store holds them', () => {
       const leaves = strategy.held().filter((summary) => summary.level === 1 && summary.mergedInto);
       assert.ok(leaves.length > 0, 'premise: a merge landed');
       if (changed) for (const leaf of leaves) leaf.content = 'never written';
-      calls.refuse = true;
-      for (let i = 0; i < 8; i++) manager.addMessage('User', [{ type: 'text', text: `later ${i}: ${'one more considered sentence. '.repeat(8)}` }]);
-      for (let i = 0; i < 4; i++) await manager.tick();
-      assert.ok(calls.refused.length > 0, 'premise: a compression was refused');
-      const merged = strategy.held().filter((summary) => summary.mergedInto).map((summary) => `Recall memory ${summary.id}.`);
-      assert.equal(calls.refused.some((sent) => merged.some((header) => sent.includes(header))), !changed);
+      const { variants } = await refused(manager, strategy, calls);
+      assert.equal(variants.length > 0, !changed);
       assert.ok(!calls.refused.some((sent) => sent.includes('never written')));
     });
   }
+
+  it('a refused compression reads the stored list once for all its recall variants', async (t) => {
+    const calls = model();
+    const { manager, strategy } = await open(t, 3, calls);
+    await take(manager, 60);
+    strategy.reads = 0;
+    const { variants, compressions } = await refused(manager, strategy, calls);
+    assert.ok(variants.length > compressions, `premise: more variants (${variants.length}) than compressions (${compressions})`);
+    assert.ok(strategy.reads <= compressions, `${strategy.reads} reads for ${compressions} refused compressions`);
+  });
+
+  it('a recall variant the store does not hold leaves its turn to the next one, and is named once', async (t) => {
+    const calls = model();
+    const { manager, strategy } = await open(t, 3, calls, 1);
+    await take(manager, 60);
+    const at = new Map(manager.getAllMessages().map((message, i) => [message.id, i]));
+    const parents = strategy.held().filter((summary) => summary.level > 1 && !summary.mergedInto)
+      .sort((a, b) => at.get(b.sourceRange.last)! - at.get(a.sourceRange.last)!);
+    assert.ok(parents.length > 1, 'premise: two parents a variant can open');
+    const [newest, next] = parents;
+    for (const child of strategy.held()) if (newest!.sourceIds.includes(child.id)) child.content = 'never written';
+    const lines: string[] = [];
+    for (const method of ['warn', 'error'] as const) t.mock.method(console, method, (...args: unknown[]) => { lines.push(args.join(' ')); });
+    const { variants } = await refused(manager, strategy, calls);
+    assert.ok(variants.some((sent) => next!.sourceIds.some((id) => sent.includes(`Recall memory ${id}.`))), "the next parent's variant was sent");
+    const named = lines.filter((line) => line.includes('recall variant'));
+    assert.equal(named.length, 1, named.join('\n'));
+    assert.ok(named[0]!.includes(`[${newest!.id}]`), named[0]);
+  });
 
   it('the shared copy of one store is not another store\'s', async (t) => {
     const { manager, store, strategy } = await open(t, 1000);
