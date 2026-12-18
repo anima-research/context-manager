@@ -7,7 +7,7 @@ import { ParetoKvUnifiedPolicySolver } from '../../src/adaptive/kv-unified-paret
 import { SummaryTree } from '../../src/adaptive/summary-tree.js';
 import { renderLayout } from '../../src/adaptive/render-offsets.js';
 import type { PickerInputs } from '../../src/adaptive/picker.js';
-import { MockChronicle, buildChronicleWithChain } from './harness.js';
+import { MockChronicle, buildChronicleWithChain, seededPolicyFixture } from './harness.js';
 
 function traceFor(frontier: ReadonlyMap<string, number>): FrontierTrace | null {
   let trace: FrontierTrace | null = null;
