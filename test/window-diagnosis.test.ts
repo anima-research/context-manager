@@ -12,7 +12,7 @@ after(() => { cleanup(); delete process.env.KVU_SUBTREE_DIAG; });
 it('a long text leaves the recent window part by part, and each step is told once', async (t) => {
   const lines: string[] = [];
   t.mock.method(console, 'error', (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
-  const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, targetChunkTokens: 100, headWindowTokens: 0, recentWindowTokens: 600 });
+  const strategy = new AutobiographicalStrategy({ adaptiveResolution: true, targetChunkTokens: 100, headWindowTokens: 0, recentWindowTokens: 800 });
   const manager = await ContextManager.open({ path: STORE, strategy });
   const add = (participant: string, text: string) => manager.addMessage(participant, [{ type: 'text', text }]);
   add('user', 'before');
