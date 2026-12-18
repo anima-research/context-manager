@@ -5022,13 +5022,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return canonical;
   }
 
-  /** Whether the store itself holds a recall variant's parent, and every summary under it, as the variant was built from. */
-  private recallVariantStored({ parent, children }: RecallCurveVariant, position: ReadonlyMap<string, number>): boolean {
+  /**
+   * The recall variants whose parent, and every summary under it, the store itself holds as the variant was built from.
+   * One read for all of them, before the first is sent: a model call ends the job, and with it the shared copy.
+   */
+  private storedRecallVariants(variants: RecallCurveVariant[], position: ReadonlyMap<string, number>): RecallCurveVariant[] {
     const stored = this.persistedCanonicalSummariesById();
-    return [parent, ...children].every((node) => {
+    const isStored = ({ parent, children }: RecallCurveVariant) => [parent, ...children].every((node) => {
       const held = stored.get(node.id);
       return held !== undefined && this.sameAuthoredSummary(node, held);
     }) && this.recallCurveLeafIds(parent, stored, position) !== null;
+    const passed = variants.filter(isStored);
+    if (passed.length < variants.length) {
+      this.heldAsStoredAt.delete(this.summariesStateId); // so the next compression builds from the store
+      const failed = variants.filter((variant) => !passed.includes(variant)).map((variant) => variant.parent.id);
+      this.diag.warn(
+        `[autobiographical] recall variants of [${failed.join(', ')}] not sent: the store doesn't hold their summaries as memory did`,
+      );
+    }
+    return passed;
   }
 
   private compressionFailedAttemptTrace(
@@ -5346,7 +5358,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // not trust a merely in-memory node, even though production pushSummary()
     // normally appends synchronously before it enters the local mirror. Every
     // compression builds them, before its first call, so the store itself is
-    // read only when one is about to be sent (recallVariantStored).
+    // read only once that call's answer needs them (storedRecallVariants).
     const byId = this.persistedCanonicalSummariesById(this.readStoredSummaries());
     const position = new Map(allMessages.map((message, index) => [message.id, index]));
     const orderedParents = keptSummaries
@@ -13955,9 +13967,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           ? 'provider_error'
           : canonicalStopReason === 'refusal' ? 'refusal' : 'incomplete';
         const canonicalProviderInputTokens = progressCanonicalInputTokens;
+        // A rejection sends none. The family below keeps every variant, so its progress is still found.
         fallbackPlan = this.compressionRefusalPlan(
           request,
-          variants,
+          canonicalRejection || fallbackPlan.length === 0 ? variants : this.storedRecallVariants(variants, messagePosition),
           canonicalProviderInputTokens,
         );
         quarantineRecord = this.compressionRefusalQuarantineRecord(
@@ -14167,7 +14180,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             }, this.ns, quarantineRecord.chunkSourceHash);
             continue;
           }
-          if (!this.recallVariantStored(variant, messagePosition)) continue;
           const result = await ladderStep(curveLabel, variant.requestHash, () => runAttempt(
             variant.request,
             curveLabel,
