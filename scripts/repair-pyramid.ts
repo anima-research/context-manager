@@ -42,6 +42,7 @@
 
 import { JsStore } from '@animalabs/chronicle';
 import { selectKeeperL1s } from '../src/strategies/keeper-selection.js';
+import { withParents } from '../src/strategies/summary-parents.js';
 
 interface SummaryEntry {
   id: string;
@@ -96,7 +97,7 @@ const RESOLUTIONS = `${namespace}/autobio:resolutions`;
 const store = JsStore.open({ path: storePath });
 
 // ---- load, mirroring loadPersistedState (empty filter + id dedupe) ----
-const rawSums = store.getStateJson(SUMS);
+const rawSums = withParents(store.getStateJson(SUMS));
 const loaded: SummaryEntry[] = (Array.isArray(rawSums) ? rawSums : []).filter(
   (s: SummaryEntry | null) => s && typeof s.content === 'string' && s.content.trim().length > 0,
 );

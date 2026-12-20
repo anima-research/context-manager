@@ -3,6 +3,7 @@
  * every source must still exist, be unparented, and be absent from the queue. */
 
 import { JsStore } from '@animalabs/chronicle';
+import { withParents } from '../src/strategies/summary-parents.js';
 
 interface SummaryEntry {
   id: string;
@@ -34,7 +35,7 @@ const queueState = `${namespace}/autobio:mergeQueue`;
 const summariesState = `${namespace}/autobio:summaries`;
 const rawQuarantine = store.getStateJson(quarantineState);
 const rawQueue = store.getStateJson(queueState);
-const rawSummaries = store.getStateJson(summariesState);
+const rawSummaries = withParents(store.getStateJson(summariesState));
 if (!Array.isArray(rawQuarantine) || !Array.isArray(rawQueue) || !Array.isArray(rawSummaries)) {
   console.error('FATAL: expected quarantine, queue, and summaries arrays');
   store.close();
