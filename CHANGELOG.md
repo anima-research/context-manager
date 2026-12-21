@@ -12,6 +12,58 @@ Releases up to and including 0.6.2 predate this file; for their contents see
 
 ## Unreleased
 
+## 0.30.2 — 2026-12-21
+
+### Changed
+
+- **Hosts:** context-manager accepts `@animalabs/chronicle`
+  `^0.6.0 || ^0.7.0 || ^0.8.0 || ^0.9.0` (was `^0.6.0 || ^0.7.0 || ^0.8.0`),
+  so a host whose own chronicle is 0.9.0 shares it with context-manager, where
+  before context-manager installed its own 0.8 beside it. A lockfile's 0.6,
+  0.7 or 0.8 is still admitted. A host with no chronicle of its own now gets
+  0.9.0 on a fresh install, where it got 0.8. chronicle 0.9.0's store opens
+  both ways with older releases. Its breaking changes reach the history
+  queries (`queryStateIndexRange`, `queryStateIndexEq`,
+  `getStateIndexValueCounts`): they now throw where the log can't be read,
+  and a range query with a NaN bound is an error. context-manager's handling
+  of a `null` answer (register the field again, ask once more) is unchanged.
+  The full notes are in
+  [chronicle 0.9.0's release](https://github.com/anima-research/chronicle/releases/tag/v0.9.0).
+
+- The kv-unified receipt (format 3) no longer rewrites the whole leaf table on
+  every accepted call: the table moves to `<ns>/kvunified:presentation-leaf-base`,
+  written at compaction and when a chain has no base there yet. Formats 1 and 2
+  still load. If another instance on the namespace has replaced a receipt's
+  base, the store reopens with a fresh chain and logs an error. To go
+  back to a release without this, stop the host and set
+  `<ns>/kvunified:presentation-receipt` to null in every namespace on every
+  branch. Otherwise releases from 0.14.0 refuse the receipt at load, and earlier
+  ones load it as an empty leaf table. Clearing does not reach history: a
+  rollback or a child agent that starts from an earlier point meets the format-3
+  receipt again, with the same result.
+
+- `getCompressionDebt` (asked on every `/healthz`) no longer rescans every
+  chunk for the held-back edge while the chunk list and store order are
+  unchanged, and one compression shares a single read of the persisted
+  summary list per slot head (`findExactL1`,
+  `persistedCanonicalSummariesById`) instead of re-reading it whole.
+
+### Fixed
+
+- **Under `foldingStrategy: 'kv-stable'`, the shape prior now measures age in lengths of the attended tail alone, as `docs/kv-stable-context-control.md` describes it.** It used to count the head and every chunk pinned raw as well. So a store with a head window outside the tail, or with pins kept raw outside it, gave some of its other chunks shallower soft fold-depth caps than the same store with those chunks locked raw instead. Such stores can now plan differently wherever the shape prior binds.
+
+- `kv-unified`: a compile whose subtree search meets many exact ties no longer
+  builds a text and a map over the whole history for each tied label, which
+  could take tens of seconds and gigabytes on a long history (#541). The cuts
+  chosen are the same.
+
+- Pressure relief no longer drops a merge group that includes a summary
+  carried up a level by `carryStrandedSummaries`. kv-unified now prices such
+  a member over the summary it carries, at the carry's level, and requests
+  the merge under the group's own ids. `latentDemand.standsFor` is the new
+  option the host uses to supply that mapping. A group whose member the
+  planner can't find is still dropped.
+
 ## 0.30.1 — 2026-12-14
 
 ### Changed
