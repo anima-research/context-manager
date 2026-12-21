@@ -88,6 +88,7 @@ import { renderLayout, type RenderLayout } from '../adaptive/render-offsets.js';
 import { describeFoldDiff, formatFoldDiff, type FoldDiff, type RequestDivergence } from '../adaptive/fold-diff.js';
 import {
   KvUnifiedReceiptChain,
+  MAX_DECODED_LEAVES,
   type SerializedReceiptChain,
 } from '../adaptive/kv-unified-receipts.js';
 import type { CacheRenderRecord, PresentedLeaf, ProviderCacheReference } from '../adaptive/kv-unified-policy.js';
@@ -4183,7 +4184,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (!options.keepKvUnifiedPresentation) {
         const receiptState = this.store.getStateJson(this.kvUnifiedReceiptStateId);
         this.kvUnifiedReceipts = receiptState && typeof receiptState === 'object'
-          ? KvUnifiedReceiptChain.deserialize(receiptState as unknown as SerializedReceiptChain)
+          ? KvUnifiedReceiptChain.deserialize(receiptState as unknown as SerializedReceiptChain, this.receiptLeafLimit())
           : new KvUnifiedReceiptChain();
         this.kvUnifiedDraft = null;
         this.kvUnifiedPendingDraft = null;
@@ -18803,9 +18804,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** Write the receipt chain snapshot (one entry per leaf: 75k entries, ~5 MB
-   *  of JSON on a long history). */
+   *  of JSON on a long history). One that a load would refuse is not written:
+   *  the store would not open again. The last stored one stays, and the turn
+   *  goes on. */
   private persistKvUnifiedReceipts(): void {
-    this.writeStateJson(this.kvUnifiedReceiptStateId, this.kvUnifiedReceipts.serialize());
+    let receipts: SerializedReceiptChain;
+    try {
+      receipts = this.kvUnifiedReceipts.serialize(this.receiptLeafLimit());
+    } catch (error) {
+      this.diag.error(
+        `[kv-unified] the accepted presentation is not stored, because the store would not open again with it ` +
+          `(the last stored one stays): ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    this.writeStateJson(this.kvUnifiedReceiptStateId, receipts);
+  }
+
+  /** The most leaves a stored receipt may hold. A leaf is a message, and every
+   *  message took a store record of its own, so the branch's sequence is never
+   *  below their number, removed ones included. Damaged run codes still expand
+   *  no further than the store is long. */
+  private receiptLeafLimit(): number {
+    return Math.max(MAX_DECODED_LEAVES, this.store?.currentSequence() ?? 0);
   }
 
   /** JSON state write through the byte setter. Handing the native store a

@@ -65,10 +65,10 @@ export interface LeafRun {
   ids: Array<ChunkId | number>;
 }
 
-/** Upper bound on the leaves one persisted table (or change list) may expand
- * to, checked from the gap codes BEFORE any expansion so a corrupt `-n`
- * cannot allocate without limit. Two orders of magnitude above the longest
- * session seen (23k leaves after six weeks). */
+/** The leaves one persisted table (or change list) may always expand to,
+ * checked from the gap codes BEFORE any expansion so a corrupt `-n` cannot
+ * allocate without limit. A caller whose store holds more records than this
+ * passes that number instead: a long history has one leaf per message. */
 export const MAX_DECODED_LEAVES = 2_097_152;
 
 export interface SerializedReceiptHead extends Omit<PresentationReceipt, 'changes'> {
@@ -126,7 +126,7 @@ export class KvUnifiedReceiptChain {
    * receipt that silently restored as an empty leaf table would make the
    * next presentation measure continuity against nothing and treat every
    * leaf as changed (#97), which is worse than a loud failure at load. */
-  static deserialize(value: SerializedReceiptChain): KvUnifiedReceiptChain {
+  static deserialize(value: SerializedReceiptChain, maxLeaves: number = MAX_DECODED_LEAVES): KvUnifiedReceiptChain {
     if (!isRecord(value)) {
       throw new Error('kv-unified receipt: persisted value is not an object');
     }
@@ -136,15 +136,15 @@ export class KvUnifiedReceiptChain {
         throw new Error('kv-unified receipt: format 2 without a leafRuns array');
       }
       chain = new KvUnifiedReceiptChain({
-        head: value.head == null ? null : deserializeHead(value.head),
-        leaves: decodeLeafTable(value.leafRuns),
+        head: value.head == null ? null : deserializeHead(value.head, maxLeaves),
+        leaves: decodeLeafTable(value.leafRuns, maxLeaves),
         cache: value.cache ?? null,
         wireReceipt: value.wireReceipt ?? null,
       });
     } else if (Array.isArray((value as SerializedReceiptChainV1).leaves)) {
       const legacy = value as SerializedReceiptChainV1;
       chain = new KvUnifiedReceiptChain({
-        head: legacy.head == null ? null : legacyHead(legacy.head),
+        head: legacy.head == null ? null : legacyHead(legacy.head, maxLeaves),
         leaves: new Map(legacy.leaves),
         cache: legacy.cache ?? null,
         wireReceipt: legacy.wireReceipt ?? null,
@@ -248,11 +248,17 @@ export class KvUnifiedReceiptChain {
     };
   }
 
-  serialize(): SerializedReceiptChainV2 {
+  /** The persisted form. Throws where `deserialize` with the same
+   * `maxLeaves` would: a receipt that can't be read back is not to be stored. */
+  serialize(maxLeaves: number = MAX_DECODED_LEAVES): SerializedReceiptChainV2 {
+    const head = this.headValue ? serializeHead(this.headValue) : null;
+    const leafRuns = encodeLeafRuns(this.leavesValue);
+    if (head) checkLeafRuns(head.changeRuns, maxLeaves);
+    checkLeafRuns(leafRuns, maxLeaves);
     return {
       format: 2,
-      head: this.headValue ? serializeHead(this.headValue) : null,
-      leafRuns: encodeLeafRuns(this.leavesValue),
+      head,
+      leafRuns,
       cache: this.cacheValue,
       settledSubmissionIds: [...this.settled].slice(-SETTLED_RETAINED),
       wireReceipt: this.wireReceiptValue,
@@ -408,21 +414,13 @@ export function encodeLeafRuns(
   return runs;
 }
 
-/** Inverse of `encodeLeafRuns`: the entries in their original order.
- *
- * The input is persisted state, so it is validated as untrusted before any
- * expansion: run shapes and leaf values, gap tokens (non-zero safe
- * integers that keep every reconstructed id a safe integer, never before a
- * literal), the total expanded count (`MAX_DECODED_LEAVES`), and leaf id
- * uniqueness. A malformed stream throws instead of restoring a table that
- * repeats or drops ids. */
-export function decodeLeafRuns(
-  runs: readonly LeafRun[],
-  maxLeaves: number = MAX_DECODED_LEAVES,
-): Array<[ChunkId, PresentedLeaf | null]> {
+/** Validates runs as untrusted, without expanding them: run shapes and leaf
+ * values, gap tokens (non-zero safe integers that keep every reconstructed id
+ * a safe integer, never before a literal) and the total expanded count.
+ * Returns each run's value. */
+function checkLeafRuns(runs: readonly LeafRun[], maxLeaves: number): Array<PresentedLeaf | RawLeafRun | null> {
   if (!Array.isArray(runs)) throw new Error('kv-unified receipt: leaf runs are not an array');
   const overLimit = () => new Error(`kv-unified receipt: leaf runs expand to more than ${maxLeaves} leaves`);
-  // Pass 1: validate every token and count the expansion without performing it.
   let total = 0;
   const values: Array<PresentedLeaf | RawLeafRun | null> = [];
   runs.forEach((run, r) => {
@@ -452,7 +450,19 @@ export function decodeLeafRuns(
       if (total > maxLeaves) throw overLimit();
     }
   });
-  // Pass 2: expand.
+  return values;
+}
+
+/** Inverse of `encodeLeafRuns`: the entries in their original order.
+ *
+ * The input is persisted state, so `checkLeafRuns` validates it before any
+ * expansion, and leaf ids must be unique. A malformed stream throws instead
+ * of restoring a table that repeats or drops ids. */
+export function decodeLeafRuns(
+  runs: readonly LeafRun[],
+  maxLeaves: number = MAX_DECODED_LEAVES,
+): Array<[ChunkId, PresentedLeaf | null]> {
+  const values = checkLeafRuns(runs, maxLeaves);
   const out: Array<[ChunkId, PresentedLeaf | null]> = [];
   const seen = new Set<ChunkId>();
   const push = (id: ChunkId, value: PresentedLeaf | RawLeafRun | null): void => {
@@ -486,9 +496,9 @@ export function decodeLeafRuns(
   return out;
 }
 
-function decodeLeafTable(runs: readonly LeafRun[]): Map<ChunkId, PresentedLeaf> {
+function decodeLeafTable(runs: readonly LeafRun[], maxLeaves: number): Map<ChunkId, PresentedLeaf> {
   const leaves = new Map<ChunkId, PresentedLeaf>();
-  for (const [id, value] of decodeLeafRuns(runs)) {
+  for (const [id, value] of decodeLeafRuns(runs, maxLeaves)) {
     if (value === null) throw new Error(`kv-unified receipt: null leaf ${id} in the leaf table`);
     leaves.set(id, value);
   }
@@ -506,13 +516,13 @@ function serializeHead(head: PresentationReceipt): SerializedReceiptHead {
  * that format-2 head (`changeRuns`, no `changes`) in the legacy shape; the next
  * upgrade then failed in `serializeHead` on `changes.map` (#164). Decode that
  * head; any other head without a `changes` array is malformed. */
-function legacyHead(head: unknown): PresentationReceipt {
+function legacyHead(head: unknown, maxLeaves: number): PresentationReceipt {
   if (isRecord(head) && Array.isArray(head.changes)) return head as unknown as PresentationReceipt;
-  if (isRecord(head) && Array.isArray(head.changeRuns)) return deserializeHead(head as unknown as SerializedReceiptHead);
+  if (isRecord(head) && Array.isArray(head.changeRuns)) return deserializeHead(head as unknown as SerializedReceiptHead, maxLeaves);
   throw new Error('kv-unified receipt: malformed head receipt');
 }
 
-function deserializeHead(head: SerializedReceiptHead): PresentationReceipt {
+function deserializeHead(head: SerializedReceiptHead, maxLeaves: number): PresentationReceipt {
   if (
     !isRecord(head) ||
     !isNonNegativeInt(head.sequence) ||
@@ -527,5 +537,5 @@ function deserializeHead(head: SerializedReceiptHead): PresentationReceipt {
     throw new Error('kv-unified receipt: malformed head receipt');
   }
   const { changeRuns, ...rest } = head;
-  return { ...rest, changes: decodeLeafRuns(changeRuns).map(([leafId, value]) => ({ leafId, value })) };
+  return { ...rest, changes: decodeLeafRuns(changeRuns, maxLeaves).map(([leafId, value]) => ({ leafId, value })) };
 }
