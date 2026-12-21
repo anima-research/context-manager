@@ -19342,8 +19342,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Place message-level `cache_control` breakpoints across the final ordered
-   * entries. `kv-unified` owns all four provider slots and uses rendered-token
-   * thirds of non-tail history plus the tail end. Other strategies retain the
+   * entries. `kv-unified` owns four slots and protects the recent summaries
+   * and the previous endpoint on appends. Other strategies retain the
    * legacy three-slot contract: first slot, measured stable-prefix boundary,
    * and end. Their first slot is the end of the deep band (`deepBandEnd`)
    * when the compile emitted one, else the last head message.
@@ -19431,9 +19431,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const n = entries.length;
     if (n === 0) return null;
 
-    // Measured stable prefix: first index where this compile's entry bytes
-    // diverge from the previous compile's. Measured for every strategy, since
-    // the fold diff reports it; kv-unified places its markers without it.
+    // The first difference drives both marker placement and the fold diff.
     const keys = entries.map(
       (e) => `${e.participant}\0${JSON.stringify(e.content)}`,
     );
@@ -19460,13 +19458,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const historyEnd = firstTail - 1; // last non-tail entry
 
     if (this.config.foldingStrategy === 'kv-unified') {
-      // CM owns all four slots of a compile's own request in kv-unified
-      // mode. Place three history
-      // breakpoints at the nearest legal rendered-token boundaries to
-      // 33%/66%/100%, plus one at the end of the tail. There is deliberately
-      // no separate early/system marker: every history prefix already
-      // includes tools, system, and the raw head on the provider wire.
-      //
       // A marker can go only where an entry ends a solved layout unit, since
       // reconcileKvUnifiedMarkerIndices records it as that unit's boundary.
       // The layout renders the head as one unit, so an entry that ends on a
@@ -19489,7 +19480,39 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return !(last !== undefined && headMessageIds.has(last) && index < lastHeadEntry);
       };
       const marks = new Set<number>();
-      if (historyEnd >= 0) {
+      for (let i = n - 1; i >= 0; i--) {
+        if (isBoundary(i)) { marks.add(i); break; }
+      }
+
+      // Raw middle messages can follow the last recall. Replacing those
+      // on a fold invalidates the marker just before the recent window.
+      // Only answers end recall units. Questions have refs but no layout
+      // key, and raw shard runs have a layout key but no summary refs.
+      const history: number[] = [];
+      const answers: number[] = [];
+      for (let i = 0; i <= historyEnd; i++) {
+        if (!isBoundary(i)) continue;
+        history.push(i);
+        const entry = entries[i]!;
+        if (entry.summaries?.some(s => s.id === entry.cacheLayoutKey)) answers.push(i);
+      }
+      const group = this.config.mergeThreshold ?? 6;
+      if (group >= 2 && answers.length > group) {
+        // An added recall preserves the last answer. A merge of the
+        // newest group preserves the answer immediately before it.
+        marks.add(answers.at(-1)!);
+        marks.add(answers.at(-1 - group)!);
+        // On a pure append, re-mark the old end: the new one can be
+        // beyond the provider's backward lookup window. A growing head
+        // can make the old end an interior point of a single layout unit.
+        if (prev && firstDiff === prev.length && firstDiff > 0 && firstDiff < n && isBoundary(firstDiff - 1)) {
+          marks.add(firstDiff - 1);
+        }
+      }
+
+      // Keep the old thirds for short histories. For longer histories,
+      // spend any spare slot on a fallback for a deeper change.
+      if (marks.size < 4 && history.length > 0) {
         const cumulative: number[] = [0];
         for (let i = 0; i <= historyEnd; i++) {
           cumulative.push(
@@ -19497,13 +19520,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             Math.max(1, this.estimateTokens(entries[i]?.content ?? [])),
           );
         }
-        const legalBoundaries = entries
-          .slice(0, historyEnd + 1)
-          .flatMap((_, index) => (isBoundary(index) ? [index] : []));
         const nearestBoundary = (fraction: number): number => {
           const target = cumulative[cumulative.length - 1]! * fraction;
-          let best = legalBoundaries[0]!;
-          for (const index of legalBoundaries.slice(1)) {
+          let best = history[0]!;
+          for (const index of history.slice(1)) {
             if (
               Math.abs(cumulative[index + 1]! - target) <
               Math.abs(cumulative[best + 1]! - target)
@@ -19511,21 +19531,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
           return best;
         };
-        if (legalBoundaries.length > 0) {
-          marks.add(nearestBoundary(1 / 3));
-          marks.add(nearestBoundary(2 / 3));
-          marks.add(legalBoundaries.at(-1)!);
-        }
+        marks.add(nearestBoundary(2 / 3));
+        if (marks.size < 4) marks.add(history.at(-1)!);
+        if (marks.size < 4) marks.add(nearestBoundary(1 / 3));
       }
-      let tailEnd = -1;
-      for (let index = entries.length - 1; index >= 0; index--) {
-        const entry = entries[index]!;
-        if (entry.cacheLayoutKey || entry.sourceMessageId || entry.sourceMessageIds?.at(-1)) {
-          tailEnd = index;
-          break;
-        }
-      }
-      if (tailEnd >= 0) marks.add(tailEnd);
       if (marks.size > 4) {
         throw new Error(
           `placeCacheMarkers: ${marks.size} caller-owned markers exceed Anthropic's limit of 4`,
