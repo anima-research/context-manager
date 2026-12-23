@@ -101,8 +101,8 @@ class Edges extends AutobiographicalStrategy {
   lastEstimate(): number {
     return (this as unknown as { _lastCompileEstimate: number })._lastCompileEstimate;
   }
-  set(key: 'headWindowTokens' | 'recentWindowTokens', tokens: number): void {
-    (this as unknown as { config: Record<string, number> }).config[key] = tokens;
+  set(key: 'headWindowTokens' | 'recentWindowTokens' | 'mergeThreshold', value: number): void {
+    (this as unknown as { config: Record<string, number> }).config[key] = value;
   }
   seedL1(id: string, sourceIds: string[]): void {
     this.summaries.push({
@@ -288,6 +288,58 @@ describe('a summary wholly inside a window, on the hierarchical select', () => {
     for (const maxTokens of [4000, 1_000_000]) assert.deepStrictEqual(await twice(maxTokens), [], `at ${maxTokens}, no message is sent both raw and inside a summary`);
     assert.strictEqual(strategy.getStats().acrossFallbacks, 0);
     await manager.close();
+  });
+});
+
+describe('latent demand, where a select leaves out a merged summary over a window edge', () => {
+  // The first message of the first L2 is in the head window, so the select
+  // leaves out that L2 and the L1 over the message, and lists the L2's other
+  // three L1s without a parent. With a threshold of 3 they would make a merge.
+  async function whatIfs(messages: number): Promise<{ unmerged: number; solves: number }> {
+    const path = `${STORE}-${process.pid}-${stores++}`;
+    made.push(path);
+    let calls = 0;
+    const membrane = {
+      complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: `[summary ${++calls}] brief` }], usage: { input_tokens: 100, output_tokens: 10 } }),
+    };
+    const strategy = new Edges({
+      compressionModel: 'test-compression-model',
+      targetChunkTokens: 80,
+      headWindowTokens: 0,
+      recentWindowTokens: 0,
+      mergeThreshold: 4,
+      autoTickOnNewMessage: false,
+      ...SELECTS['kv-unified'],
+    } as never);
+    const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
+    const ctx = contextOf(manager);
+    for (let i = 0; i < messages; i++) manager.addMessage(i % 2 ? 'agent' : 'user', text(`event ${i} ` + 'substantive words about real happenings '.repeat(8)));
+    await drain(manager);
+    const l1s = strategy.summaryLevels().filter((s) => s.level === 1);
+    const parent = l1s[0]!.mergedInto;
+    assert.ok(parent, 'premise: the first L1 is merged');
+    assert.strictEqual(l1s.filter((s) => s.mergedInto === parent).length, 4, 'premise: three more L1s share its parent');
+
+    strategy.set('headWindowTokens', ctx.messageStore.estimateTokens(ctx.messageStore.getAll()[0]!));
+    strategy.set('mergeThreshold', 3);
+    await manager.compile({ maxTokens: 100_000, reserveForResponse: 0 });
+    assert.strictEqual(strategy.leftOut, 2, 'premise: the select leaves out the first L1 and its parent');
+    assert.strictEqual(strategy.getStats().acrossFallbacks, 0, 'premise: the compile fits without them');
+    const solver = (strategy as unknown as { _lastKvUnified: { timings: { demandSolves: number } } })._lastKvUnified;
+    await manager.close();
+    return { unmerged: l1s.filter((s) => s.mergedInto === undefined).length, solves: solver.timings.demandSolves };
+  }
+
+  it('kv-unified: solves no what-if over sources that are merged already', async () => {
+    const { unmerged, solves } = await whatIfs(52);
+    assert.ok(unmerged < 3, `premise: no three L1s are unmerged (${unmerged} are)`);
+    assert.strictEqual(solves, 0);
+  });
+
+  it('kv-unified: still solves one over sources that are not', async () => {
+    const { unmerged, solves } = await whatIfs(64);
+    assert.strictEqual(unmerged, 3, 'premise: three L1s are unmerged');
+    assert.strictEqual(solves, 1);
   });
 });
 

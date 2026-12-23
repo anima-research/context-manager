@@ -20244,7 +20244,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // the host's current runs already enforce topology and source
           // holds, so a formerly invalid group can clear an authorization record
           // in enqueueMerge. Provider-failure records still veto the group.
+          // A select that leaves out a merged summary over a window edge
+          // lists that summary's sources without a parent (summariesNotAcross),
+          // so the solver can't tell they are merged; the queue would skip
+          // their merge on every compile.
           blocked: (sourceIds, fromHostPressureGroups) => {
+            if (sourceIds.some((id) => {
+              const source = this.summaryById(id);
+              return source !== undefined && !!getSummaryParentId(source);
+            })) return true;
             const record = this.mergeQuarantine.get(sha256Json(sourceIds));
             return record !== undefined && !(fromHostPressureGroups && isMergeAuthorizationRefusal(record.lastOutcome));
           },
