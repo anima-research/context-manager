@@ -12738,7 +12738,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // (rebuildChunks tries to avoid this, but covers only the most common
       // case). The API rejects any tool_use that isn't immediately followed
       // by its tool_result, and any tool_result that doesn't follow a use.
-      const cleaned = stripUnpairedToolBlocks(collapsed);
+      const cleaned = stripUnpairedToolBlocks(collapsed, allMessages, quarantinedIds);
 
       return { llmMessages, sourceOnlyStartIndex, customOpening, cleaned, headCoveredSkipped };
     };
@@ -12772,7 +12772,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // system prompt, tools and output reserve. Images are priced at the
     // store's estimate in both, though the request's inline image cap can
     // replace some with placeholders. The raw's charge against the recall
-    // budget also counts a pinned tool block whose partner isn't in the
+    // budget also counts a pinned tool call whose result isn't in the
     // request, which the request drops; the request's own price, of
     // built.cleaned, doesn't. So the gate errs toward recall. The request is
     // priced with the longer of the lines a retry appends to the instruction
@@ -12926,6 +12926,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (sourceOnlyFallbackMessages) {
       const sourceOnlyCleaned = stripUnpairedToolBlocks(
         this.collapseConsecutiveMessages(splitMixedToolMessages(sourceOnlyFallbackMessages)),
+        allMessages,
+        quarantinedIds,
       );
       const sourceOnlyFallbackWireMessages = sourceOnlyCleaned
         .map(m => ({ participant: m.participant, content: stripEmptyTextBlocks(m.content) }))
@@ -14418,7 +14420,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               ...subset.map((m) => ({ participant: m.participant, content: compressionInputContent(m.content) })),
               { participant: 'Context Manager', content: [{ type: 'text', text: this.applyIdentityReminder(this.getCompressionInstruction(chunk, target), this.chunkIsWitnessed(chunk)) }] as ContentBlock[] },
             ];
-            const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)));
+            const cleaned = stripUnpairedToolBlocks(this.collapseConsecutiveMessages(splitMixedToolMessages(msgs)), allMessages, quarantinedIds);
             // runAttempt prepares this request before dispatch and trace hashing.
             return {
               ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),
@@ -16206,7 +16208,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // target, or the raw middle, follows the last ladder answer.
     const split = splitMixedToolMessages(this.separateRecallAnswers(llmMessages));
     const collapsed = this.collapseConsecutiveMessages(split);
-    const cleaned = stripUnpairedToolBlocks(collapsed);
+    const cleaned = stripUnpairedToolBlocks(collapsed, allMessages, quarantinedIds);
 
     // Final wire-shape messages. Sanitize: strip empty text blocks and drop
     // any message left with no content (empty text reaches the API as a 400
@@ -22144,13 +22146,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         currentTokens >= this.config.targetChunkTokens &&
         currentChunk.length >= 4;
 
-      // Don't close a chunk on a message containing a tool_use block —
-      // the matching tool_result lives in the immediately-following user
-      // message, and the Anthropic API rejects a request where a tool_use
-      // isn't immediately followed by its tool_result. Defer the close
-      // by one iteration so the result rides along in the same chunk.
-      // The stripUnpairedToolBlocks runtime pass is a safety net for the
-      // rare case where a tool_use is the very last message in the store.
+      // Don't close a chunk on a message containing a tool_use block: the
+      // Anthropic API rejects a request where a tool_use isn't immediately
+      // followed by its tool_result. Defer the close by one iteration so a
+      // result in the next message rides along in the same chunk. Parallel
+      // results stored one to a message, and the results of a long reply
+      // stored in pieces, can still land in a later chunk than their calls:
+      // stripUnpairedToolBlocks sends those as text.
       if (shouldClose && this.lastMessageContainsToolUse(currentChunk)) {
         continue;
       }
@@ -22255,10 +22257,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Returns true if the last message in the chunk-in-progress contains a
-   * `tool_use` block. Used by `rebuildChunks` to defer chunk closure until
-   * the matching `tool_result` (in the immediately-following user message)
-   * is pulled into the same chunk. See `stripUnpairedToolBlocks` for the
-   * runtime safety net.
+   * `tool_use` block. Used by `rebuildChunks` to defer chunk closure, so a
+   * `tool_result` in the next message is pulled into the same chunk. See
+   * `stripUnpairedToolBlocks` for results that land in a later one.
    */
   protected lastMessageContainsToolUse(chunk: StoredMessage[]): boolean {
     const last = chunk[chunk.length - 1];
