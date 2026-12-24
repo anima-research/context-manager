@@ -1,4 +1,6 @@
-- `kv-unified` now marks the latest recall answer and the answer one merge
-  group before it. On a pure append it also marks the previous endpoint
-  when that boundary survives. Histories with at most one merge group
-  retain the previous placement. The four-marker limit is unchanged.
+- For histories with more than `mergeThreshold` recall answers,
+  `kv-unified` now marks the latest answer and the prefix before a pending
+  merge. Long appends can reuse the last accepted endpoint, even after a
+  restart. Short histories keep their previous placement and the limit
+  remains four markers. Moving a marker can change XML text block splits
+  and the cache costs used to choose a later layout.

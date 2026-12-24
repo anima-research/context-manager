@@ -311,12 +311,12 @@ describe('kv-unified cache reuse across compiles', () => {
     assert.ok(merged.marks.includes('combined'));
   });
 
-  it('keeps the previous endpoint on an append beyond the provider lookup window', () => {
+  it('keeps the history fallback when the previous compile was never submitted', () => {
     const compile = place();
     compile(history, 8);
     const append = compile(history, 50);
     assert.equal(append.changed, 33);
-    assert.deepEqual(append.marks, ['F', 'L', 't7', 't49']);
+    assert.deepEqual(append.marks, ['F', 'H', 'L', 't49']);
     const edited = compile(history, 100, true);
     assert.equal(edited.changed, 25);
     assert.ok(!edited.marks.includes('t49'), 'the edited prefix is not reusable');

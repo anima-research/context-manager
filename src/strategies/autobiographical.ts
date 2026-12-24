@@ -18397,7 +18397,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // single head marker the cache hit is ~2%; well-placed breakpoints take the
     // real strategy to ~50% (docs/kv-stable-context-control.md — marker
     // placement is the dominant KV lever).
-    const firstChanged = this.placeCacheMarkers(merged, headMessageIds, tailMessageIds);
+    const firstChanged = this.placeCacheMarkers(
+      merged, headMessageIds, tailMessageIds, opts?.kvUnifiedImmutablePrefixHash,
+    );
     // A dry run made no draft of its own (see the draft's creation), so the
     // draft here is the last real compile's, which a dry layout must not
     // re-mark.
@@ -19340,13 +19342,95 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return end;
   }
 
+  /** The answer before the first visible source of the next queued merge.
+   * A source can be a carry or an ancestor of several rendered answers.
+   * Before a merge queues, use the planner's groups on the visible roots,
+   * lowest level first. Reuse the listing index, without walking the archive
+   * or running merge authorization during marker placement. */
+  private kvUnifiedMergeBoundary(
+    entries: readonly ContextEntry[], answers: readonly number[], threshold: number,
+  ): number | undefined {
+    const firstAnswer = new Map<SummaryId, number>();
+    const levels = new Map<number, SummaryEntry[]>();
+    for (let i = 0; i < answers.length; i++) {
+      let root = this.summaryById(entries[answers[i]!]!.cacheLayoutKey!);
+      if (!root) continue;
+      for (let parent = getSummaryParentId(root); parent; parent = getSummaryParentId(root)) {
+        const above = this.summaryById(parent);
+        if (!above || above.level <= root.level) break;
+        root = above;
+      }
+      if (firstAnswer.has(root.id) || getSummaryParentId(root)) continue;
+      firstAnswer.set(root.id, i);
+      const roots = levels.get(root.level);
+      if (roots) roots.push(root);
+      else levels.set(root.level, [root]);
+    }
+    for (const merge of this.mergeQueue) {
+      let first = Infinity;
+      for (const id of merge.sourceIds) first = Math.min(first, firstAnswer.get(id) ?? Infinity);
+      if (first !== Infinity) return answers[first - 1];
+    }
+    if (!this._storeOrderSource) return undefined;
+    let input: StoreRunsInput<SummaryEntry> | undefined;
+    for (const [level, roots] of [...levels].sort(([a], [b]) => a - b)) {
+      if (roots.length < threshold) continue;
+      input ??= this.mergeRunsInput(this._storeOrder);
+      const newest = runsAtLevel(input, level, roots).runs.at(-1);
+      const first = newest && runGroups(newest, threshold)[0]?.[0];
+      if (first) return answers[firstAnswer.get(first.id)! - 1];
+    }
+    return undefined;
+  }
+
+  /** A native breakpoint looks back 20 positions including itself.
+   * Count content blocks, with consecutive tool uses or results each
+   * counting as one run. Formatting and host injections can change the
+   * final distance. Only a long append needs another marker at its start. */
+  private kvUnifiedAppendBoundary(
+    entries: readonly ContextEntry[], end: number, immutablePrefixHash: string | undefined,
+  ): number | undefined {
+    const cache = this.kvUnifiedReceipts.cache;
+    if (!immutablePrefixHash || cache?.immutablePrefixHash !== immutablePrefixHash) return undefined;
+    const prefixes = cache.render?.prefixes;
+    if (!Array.isArray(prefixes) || prefixes.length !== cache.markers.length) return undefined;
+    const accepted = prefixes.at(-1);
+    if (typeof accepted?.through !== 'string' || typeof accepted.hash !== 'string') return undefined;
+
+    const lookback = 20;
+    let distance = 0;
+    let previous: ContentBlock['type'] | undefined;
+    for (let i = end; i >= 0; i--) {
+      const entry = entries[i]!;
+      if (this.kvUnifiedIdentity(entry) === accepted.through) {
+        if (distance < lookback) return undefined;
+        // An edit or a fold can leave the old endpoint in place while
+        // changing the prefix. Check the actual emitted entries.
+        const [prefix] = this.kvUnifiedPrefixHashes(entries.slice(0, i + 1), (e) => e === entry);
+        return prefix?.hash === accepted.hash ? i : undefined;
+      }
+      for (let j = entry.content.length - 1; j >= 0 && distance < lookback; j--) {
+        const block = entry.content[j]!;
+        if (block.type === 'text' && !block.text) continue;
+        if (block.type === 'system_change') {
+          distance += (block.addSystem?.length ?? 0) + (block.defineTools?.length ?? 0) + (block.removeTools?.length ?? 0);
+        } else if (block.type !== previous || (block.type !== 'tool_use' && block.type !== 'tool_result')) {
+          distance++;
+        }
+        previous = block.type;
+      }
+    }
+    return undefined;
+  }
+
   /**
    * Place message-level `cache_control` breakpoints across the final ordered
-   * entries. `kv-unified` owns four slots and protects the recent summaries
-   * and the previous endpoint on appends. Other strategies retain the
-   * legacy three-slot contract: first slot, measured stable-prefix boundary,
-   * and end. Their first slot is the end of the deep band (`deepBandEnd`)
-   * when the compile emitted one, else the last head message.
+   * entries. `kv-unified` owns four slots and protects the latest recall,
+   * the prefix before a merge and the accepted endpoint on long appends.
+   * Other strategies retain the legacy three-slot contract: first slot,
+   * measured stable-prefix boundary, and end. Their first slot is the end
+   * of the deep band (`deepBandEnd`) when the compile emitted one, else
+   * the last head message.
    *
    * The trade on membrane's native formatter: native puts a cache marker on
    * the system block only when ZERO message markers arrive. So there the
@@ -19426,12 +19510,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     entries: ContextEntry[],
     headMessageIds: ReadonlySet<MessageId>,
     tailMessageIds: ReadonlySet<MessageId>,
+    immutablePrefixHash?: string,
   ): number | null {
     for (const e of entries) if (e.cacheMarker) e.cacheMarker = false;
     const n = entries.length;
     if (n === 0) return null;
 
-    // The first difference drives both marker placement and the fold diff.
+    // The fold diff compares compiles. Only an accepted submission can
+    // advance the cache reference used for kv-unified appends.
     const keys = entries.map(
       (e) => `${e.participant}\0${JSON.stringify(e.content)}`,
     );
@@ -19480,9 +19566,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         return !(last !== undefined && headMessageIds.has(last) && index < lastHeadEntry);
       };
       const marks = new Set<number>();
-      for (let i = n - 1; i >= 0; i--) {
-        if (isBoundary(i)) { marks.add(i); break; }
-      }
+      let end = n - 1;
+      while (end >= 0 && !isBoundary(end)) end--;
+      if (end >= 0) marks.add(end);
 
       // Raw middle messages can follow the last recall. Replacing those
       // on a fold invalidates the marker just before the recent window.
@@ -19497,22 +19583,40 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (entry.summaries?.some(s => s.id === entry.cacheLayoutKey)) answers.push(i);
       }
       const group = this.config.mergeThreshold ?? 6;
+      let mergeBoundary: number | undefined;
       if (group >= 2 && answers.length > group) {
-        // An added recall preserves the last answer. A merge of the
-        // newest group preserves the answer immediately before it.
+        mergeBoundary = this.kvUnifiedMergeBoundary(entries, answers, group);
         marks.add(answers.at(-1)!);
-        marks.add(answers.at(-1 - group)!);
-        // On a pure append, re-mark the old end: the new one can be
-        // beyond the provider's backward lookup window. A growing head
-        // can make the old end an interior point of a single layout unit.
-        if (prev && firstDiff === prev.length && firstDiff > 0 && firstDiff < n && isBoundary(firstDiff - 1)) {
-          marks.add(firstDiff - 1);
+        const oldEnd = this.kvUnifiedAppendBoundary(entries, end, immutablePrefixHash);
+        if (oldEnd !== undefined && isBoundary(oldEnd)) marks.add(oldEnd);
+        if (mergeBoundary !== undefined) {
+          marks.add(mergeBoundary);
+        } else {
+          // Without a known group, a new recall moves the estimate. Keep
+          // the accepted first split if it still precedes that estimate:
+          // moving it would change even the first XML conversation block.
+          const estimate = answers.at(-1 - group)!;
+          const cache = this.kvUnifiedSolveCache;
+          const first = cache?.markers[0];
+          const unit = first && cache?.immutablePrefixHash === immutablePrefixHash
+            ? cache.layout.units[first.unitIndex - 1] : undefined;
+          if (unit?.kind === 'recall') {
+            const previous = answers.find(i => entries[i]!.cacheLayoutKey === unit.key);
+            if (previous !== undefined && previous < estimate) marks.add(previous);
+          }
+          if (marks.size < 4) marks.add(estimate);
         }
       }
 
-      // Keep the old thirds for short histories. For longer histories,
-      // spend any spare slot on a fallback for a deeper change.
-      if (marks.size < 4 && history.length > 0) {
+      // XML packs the text between markers into one block. When we know
+      // the pending merge, keep its boundary and the latest answer as the
+      // first two splits across short and long appends. Use a spare slot
+      // after them for any raw history that follows the latest answer.
+      if (mergeBoundary !== undefined && marks.size < 4) {
+        marks.add(history.at(-1)!);
+      } else if (marks.size < 4 && history.length > 0) {
+        // Keep thirds for short histories and a deeper fallback when the
+        // merge boundary is only a positional estimate.
         const cumulative: number[] = [0];
         for (let i = 0; i <= historyEnd; i++) {
           cumulative.push(
