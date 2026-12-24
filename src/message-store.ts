@@ -374,6 +374,8 @@ export interface TokenEstimatorOptions {
  */
 export class MessageStore {
   private blobManager: BlobManager;
+  /** A derived store reads through its parent's blob manager (deriveOnto). */
+  private readonly sharesBlobs: boolean;
   /** Messages whose malformed content a read has already logged (wellFormedContent). */
   private malformedLogged = new Set<string>();
   private listeners: Set<MessageStoreListener> = new Set();
@@ -402,6 +404,7 @@ export class MessageStore {
   ) {
     this.tokenEstimator = options.estimator ?? defaultTokenEstimator;
     const seed = options.seed;
+    this.sharesBlobs = seed !== undefined;
     // A derived store's diagnostics name the namespace it shares with its parent.
     const namespace = seed ? seed.namespace : options.namespace;
     this.log = namespace ? namespaceDiagnostics(() => namespace) : console;
@@ -436,6 +439,14 @@ export class MessageStore {
     recordBaselineRevision(store, this.stateId);
     this.rebuildIndex();
     this.registerHistoryIndexes();
+  }
+
+  /**
+   * @internal For its manager's close: lets go of the media it read. A derived
+   * store leaves its parent's, which the parent would have to read again.
+   */
+  releaseMedia(): void {
+    if (!this.sharesBlobs) this.blobManager.release();
   }
 
   /**

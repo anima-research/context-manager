@@ -390,6 +390,11 @@ export class ContextLog {
     return all[index] ?? null;
   }
 
+  /** @internal For its manager's close: lets go of the media it read. */
+  releaseMedia(): void {
+    this.blobManager.release();
+  }
+
   private internalToEntry(internal: ContextEntryInternal): ContextEntry {
     return {
       index: internal.index,

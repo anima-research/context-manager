@@ -1127,7 +1127,7 @@ describe('a reference loaded from the store', () => {
     let { strategy, manager } = first;
     try {
       add(manager, c.first);
-      const one = await compile(manager);
+      const one = structuredClone(await compile(manager)); // read after its store's close
       accept(strategy, one);
       const ref = reference(strategy)!;
       await manager.close();
@@ -1188,7 +1188,7 @@ describe('a reference loaded from the store', () => {
       let { strategy, manager } = first;
       try {
         add(manager, m.first);
-        const one = await compile(manager);
+        const one = structuredClone(await compile(manager)); // read after its store's close
         accept(strategy, one);
         const { store, kvUnifiedReceiptStateId: id } = internals(strategy);
         const persisted = store.getStateJson(id) as { cache: { render?: { prefixes: unknown[] } } };
