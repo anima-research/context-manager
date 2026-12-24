@@ -1,5 +1,4 @@
-- kv-unified: latent demand no longer simulates merges of summaries that are
-  merged already. Where a select leaves out a merged summary over a window
-  edge, that summary's sources looked unmerged to the solver, and a compile
-  within its budget solved the whole forest again for a merge the queue would
-  never build, on every turn.
+- With `kv-unified`, a summary that crosses a window edge could make its
+  sources look unmerged and trigger an extra solve on every turn. Latent
+  demand now skips groups whose sources all have stored parents. Mixed
+  groups can still trigger a merge of their unmerged neighbours.

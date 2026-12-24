@@ -20244,12 +20244,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // the host's current runs already enforce topology and source
           // holds, so a formerly invalid group can clear an authorization record
           // in enqueueMerge. Provider-failure records still veto the group.
-          // A select that leaves out a merged summary over a window edge
-          // lists that summary's sources without a parent (summariesNotAcross),
-          // so the solver can't tell they are merged; the queue would skip
-          // their merge on every compile.
           blocked: (sourceIds, fromHostPressureGroups) => {
-            if (sourceIds.some((id) => {
+            // summariesNotAcross hides parents that cross a window edge.
+            // Skip a range only if every source already has a stored parent.
+            // In a mixed range, enqueueMergeForRange can still merge the
+            // unparented neighbours, even below the usual threshold.
+            if (sourceIds.every((id) => {
               const source = this.summaryById(id);
               return source !== undefined && !!getSummaryParentId(source);
             })) return true;
