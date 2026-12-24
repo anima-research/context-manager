@@ -20245,6 +20245,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           // holds, so a formerly invalid group can clear an authorization record
           // in enqueueMerge. Provider-failure records still veto the group.
           blocked: (sourceIds, fromHostPressureGroups) => {
+            // summariesNotAcross hides parents that cross a window edge.
+            // Skip a range only if every source already has a stored parent.
+            // In a mixed range, enqueueMergeForRange can still merge the
+            // unparented neighbours, even below the usual threshold.
+            if (sourceIds.every((id) => {
+              const source = this.summaryById(id);
+              return source !== undefined && !!getSummaryParentId(source);
+            })) return true;
             const record = this.mergeQuarantine.get(sha256Json(sourceIds));
             return record !== undefined && !(fromHostPressureGroups && isMergeAuthorizationRefusal(record.lastOutcome));
           },
