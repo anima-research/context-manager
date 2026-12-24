@@ -172,7 +172,8 @@ export interface StrategyContext {
   tools?: ToolDefinition[];
   /**
    * The agent's live system prompt, as last supplied by the host (set on
-   * every activation via ContextManager.setSystemPrompt). Memory-writing
+   * every activation via ContextManager.setSystemPrompt, or
+   * replaceSystemPrompt, which can clear it). Memory-writing
    * requests serve it as their own system prompt: on hosts whose identity
    * and conduct live in system voice, a summarizer that never sees it is a
    * different agent from the one whose memory it writes, and merges
