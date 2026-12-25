@@ -1172,7 +1172,7 @@ export interface IngressChunkResult {
 export interface ResettableStrategy extends ContextStrategy {
   /** Reset the head window to start from a new message ID. */
   resetHeadWindow(newStartId: string | null): void;
-  /** Generate a transition summary from the current head window + summaries. */
+  /** Generate a transition summary from the current head window + summaries; empty, with no call made, where a refused merge's summaries are left out of it and nothing remains. */
   generateTransitionSummary(ctx: StrategyContext): Promise<string>;
 }
 
@@ -2423,6 +2423,19 @@ export interface AutobiographicalConfig {
    * persisted counter on the merge-queue entry; when the counter reaches
    * this limit the merge is dequeued into the durable merge quarantine
    * (never silently retried in a loop, never canonized). Default: 5.
+   *
+   * While the quarantine holds a group (its merge could be retried as it
+   * stands), its summaries stay in the agent's context as they are, and
+   * merges form around them. Where the model or its provider refused the
+   * merge for its content, on any attempt, later requests that compress a
+   * chunk, merge, or write a transition summary leave the summaries out, so
+   * what was refused isn't sent again as history: neither their text, nor
+   * the summaries and messages they were written from, which a pin doesn't
+   * bring back either. The request says nothing of the gap; the compression
+   * log's entry for a chunk's or merge's call names the summaries
+   * (`excluded_summary_ids`). Each is sent again once it merges or the
+   * record is cleared (`clearMergeQuarantine`). A merge that only failed
+   * otherwise leaves its summaries in the requests.
    */
   mergeAttemptLimit?: number;
   /**
@@ -2438,7 +2451,9 @@ export interface AutobiographicalConfig {
    * merge only with an unmerged summary of its level beside it, and one
    * with none beside it stays at its level. Sources of a merge quarantined
    * after provider failures are held the same way while its group could be
-   * retried as it stands. Use for summaries awaiting review.
+   * retried as it stands, and where they were refused for their content
+   * later compression requests leave them out too (`mergeAttemptLimit`); an
+   * operator's hold leaves a summary in them. Use for summaries awaiting review.
    */
   mergeHoldSummaryIds?: string[];
   /**

@@ -9,7 +9,7 @@ Target: `@animalabs/context-manager`, primarily `AutobiographicalStrategy.compre
 Autobiographical L1 compression constructs an as-of memory-write request from:
 
 1. the raw identity head;
-2. the current unmerged authored-memory frontier as Context Manager recall pairs;
+2. the current unmerged authored-memory frontier as Context Manager recall pairs, less what a quarantine holds (see What later requests leave out);
 3. uncovered raw middle;
 4. the compression marker;
 5. the raw target chunk;
@@ -339,6 +339,50 @@ When a family exhausts:
     a ledger edited by hand or damaged holds one; the projection leaves it
     out and names it by its key, where it has one.
 - emit one ops alert for the exhausted key, not one per maintenance tick.
+
+### What later requests leave out
+
+What the model refused would be refused again as another request's history, so
+the requests that compress a chunk, merge, or write a transition summary read
+one exclusion set (`requestExclusions`), built once per request:
+
+- the messages of each chunk the compression quarantine holds;
+- each unmerged summary of a merge-quarantine record whose merge was refused
+  for its content on any attempt (`contentRefused`), with the summaries under
+  it and the messages under those: a merge's first attempt sends its sources
+  one level deeper, so a refusal can be about what is under them.
+
+Refused means a refusal by the model, or a policy block or safety error of its
+provider. An error, a timeout, an overload, an answer cut off or empty and a
+request too long say nothing about the text, so the summaries of a merge that
+only failed so stay in the requests. A record an older version wrote has no
+`contentRefused` and is read by its last outcome alone.
+
+Being refused and being mergeable are two questions. A record whose group can't
+merge as it stands, as when a message under it is deleted, holds nothing out of
+merges, but its summaries stay out of the requests until each has merged (a
+carry is no merge) or is gone, or the record is cleared; the sweep keeps the
+record until then.
+
+An exclusion wins over a pin, and what a held summary covers stays covered, so
+its messages don't return raw. A merge's own sources, and a chunk's own
+messages, are never left out of its request, an operator's export of a
+quarantined group included. The agent's own context doesn't read the set: it keeps the
+held chunk raw and the refused summary as it is. The summarizer isn't told of the
+gap, as it isn't told of the oldest recall pairs the recall budget drops: a
+note there could end up in the memory it writes. The compression log names the
+summaries left out (`excluded_summary_ids`) in the entry of a chunk's or
+merge's call; a transition summary has no entry there. One this leaves
+nothing to summarize isn't asked for, and is empty.
+
+A summary an operator holds (`mergeHoldSummaryIds`) was not refused, so it
+stays in the requests, and so do the sources of a merge stopped for its
+topology or lineage, unless the model had refused it before.
+
+A chunk quarantined because its request carried a refused summary has a request
+of another shape once the record stands, so it is tried again, within the
+shape cap. A merge an earlier release quarantined for that reason stays
+quarantined until `clearMergeQuarantine`.
 
 State IDs:
 
