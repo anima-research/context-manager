@@ -2423,7 +2423,9 @@ export interface AutobiographicalConfig {
    * persisted counter on the merge-queue entry; when the counter reaches
    * this limit the merge is dequeued into the durable merge quarantine
    * (never silently retried in a loop, never canonized). A provider's policy
-   * block ends the attempts sooner (`compressionFallbackModel`). Default: 5.
+   * block ends the attempts sooner (`compressionFallbackModel`). With
+   * `compressionMergeSplitFallback`, a group refused at the limit is tried in
+   * smaller parts as well. Default: 5.
    *
    * Once an attempt was refused for its content, the last one is sent for the
    * sources alone: no head window, no recalled history, the summaries as they
@@ -2575,6 +2577,49 @@ export interface AutobiographicalConfig {
   compressionMergeSourceOnly?: boolean;
   /** Use target-only merge request only on the final persisted merge attempt, also where no attempt was refused (`mergeAttemptLimit` has it so after a refusal). Default false. */
   compressionMergeSourceOnlyFallback?: boolean;
+  /**
+   * Split rung for merges, as `compressionSplitFallback` is for chunks: try a
+   * group the summarizer refused in smaller parts, so that what it accepts
+   * merges and only the rest stays quarantined. Default false.
+   *
+   * It starts once a group's `mergeAttemptLimit` attempts, and the turn of
+   * `compressionFallbackModel`, where it has one, end without a merge, if a
+   * refusal decides it (below). `compressionModel` is asked for the group
+   * alone, where it hasn't refused that yet (as with a limit of 1, a first
+   * refusal on the last attempt, or an attempt alone that was cut off; see
+   * `mergeAttemptLimit`); then for its two halves, and so on down to three
+   * summaries, tried as the first two and then as the last two. Each try is a merge of its own, sent
+   * without history over the summaries themselves, and one refusal decides
+   * it. With `adaptiveResolution` it lets one waiting chunk go first, then
+   * runs, however little it would free; it waits for none where merges go
+   * first anyway (`maxSpeculativeL1s`), and a planned drain keeps its order.
+   *
+   * The group's quarantine record stands from the start, one for each half
+   * once it is halved, so whatever becomes of a try, the summaries that
+   * haven't merged stay quarantined, and out of later requests once the group
+   * was refused alone (`mergeAttemptLimit`). What is left in the end: two summaries refused
+   * together, three refused both ways, or the one whose neighbours merged
+   * without it. Clearing that last one's record queues no merge: it puts the
+   * summary back among the merge candidates and into the requests, so change
+   * its text (`editSummaryText`) or the model first. Clearing a record whose
+   * parts still wait drops them, and its whole group is tried again with all
+   * its attempts, if it can still merge as it stands.
+   *
+   * Only a refusal narrows. If the last attempt on `compressionModel` is
+   * refused, the group is narrowed however `compressionFallbackModel`'s turn
+   * then fails. If it ends otherwise (an error, an answer cut off or empty),
+   * only a refusal by the fallback model narrows the group; without one it is
+   * quarantined whole. A safety error on that attempt counts as a refusal only
+   * if the fallback model then had its turn. A policy block of either model
+   * quarantines the group whole. A try that fails otherwise than by a refusal
+   * ends the narrowing of its group.
+   *
+   * The price is refused content sent again: for a group of six, up to 6 more refused calls after its attempts, or 7 where it had
+   * still to be asked alone. A group quarantined
+   * before this is set is narrowed only once `clearMergeQuarantine` queues it
+   * again.
+   */
+  compressionMergeSplitFallback?: boolean;
   /** Token target for each summary at any level (default: 2000) */
   summaryTargetTokens?: number;
   /** Token budget for L3 summaries in select() (default: 30000) */
@@ -2739,7 +2784,8 @@ export interface AutobiographicalConfig {
    * of its answer (`responseContent`), which a memory is otherwise replayed
    * with: the agent's model and the compression model can't be given
    * reasoning another model signed. `provenance.model` on the entry names
-   * this model. If it refuses too, the split rung and quarantine
+   * this model. If it refuses too, the split rung
+   * (`compressionMergeSplitFallback` for a merge) and quarantine
    * follow as before. They follow at once, with no pause of the compression
    * lane, where a failed call says this model is held for longer than the
    * lane's backoff ceiling of 10 minutes, or with no end (a provider's stated

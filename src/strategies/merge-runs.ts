@@ -498,7 +498,7 @@ export function isMergeAuthorizationRefusal(outcome: string | undefined): outcom
 }
 
 export function mergeRecordHoldsIn<S extends RunSummary>(
-  record: { level: number; sourceIds: readonly string[]; lastOutcome?: string },
+  record: { level: number; sourceIds: readonly string[]; lastOutcome?: string; narrowed?: boolean },
   byId: (id: string) => S | undefined,
   parentOf: (s: S) => string | null | undefined,
   position: ReadonlyMap<string, number>,
@@ -508,10 +508,19 @@ export function mergeRecordHoldsIn<S extends RunSummary>(
   const sources: S[] = [];
   for (const id of record.sourceIds ?? []) {
     const s = byId(id);
-    if (!s || parentOf(s) != null) return false;
-    sources.push(s);
+    if (s && parentOf(s) == null) sources.push(s);
+    else if (!s || !record.narrowed) return false;
   }
-  return problem(record.level, sources, position) === null;
+  if (record.narrowed && sources.length === 1) return sources[0]!.level === record.level - 1;
+  return sources.length === (record.sourceIds ?? []).length && problem(record.level, sources, position) === null;
+}
+
+/** The merges to try for `run` after the model refused the one over `tried`; none is left where the list is empty. */
+export function narrowRefusedRun(run: readonly string[], tried: readonly string[]): Array<{ sourceIds: string[]; run: string[] }> {
+  const half = Math.ceil(run.length / 2);
+  if (run.length > 3) return [run.slice(0, half), run.slice(half)].map((sourceIds) => ({ sourceIds, run: sourceIds }));
+  if (run.length < 3 || tried[0] !== run[0]) return [];
+  return [{ sourceIds: tried.length === 3 ? run.slice(0, 2) : run.slice(1), run: [...run] }];
 }
 
 interface Rung<S> extends RunSummary {

@@ -387,6 +387,71 @@ An attempt that is not sent, as when a restart takes away the model it was to
 go to, marks nothing either.
 On the fallback model the attempts, the last one included, go on as above.
 
+### Narrowing a refused merge
+
+A merge's retries shrink its request, not its group, so one summary the model
+refuses keeps the whole group unmerged. With `compressionMergeSplitFallback`
+on (off by default), a group is tried in parts once a refusal decides it, as said below
+(`recordMergeRejection`, `narrowRefusedRun`):
+
+1. The group alone, where it wasn't refused so yet (see Asking for a refused
+   merge alone): as with a limit of 1, a first refusal on the last attempt, or
+   an attempt alone that was cut off. Else its attempts were that step.
+2. Four summaries or more: two halves, each a merge of its own, and each
+   narrowed in turn if refused.
+3. Three: the first two, and if those are refused, the last two.
+4. Two: no smaller merge exists, so they stay quarantined.
+
+The group's quarantine record is written when narrowing starts, marked
+`narrowed`; halves get a record each in its place. Each try is a merge-queue
+entry that names its record (`refusedRun`), and the record is written before
+the entry. So a try that never runs, as when the process stops between the two
+writes, an operator holds a summary of it, or another version opens the store,
+leaves the group quarantined with nothing more to do. A record doesn't hold
+the sources of its own try out of merges, but later requests leave the whole
+group out as soon as it was refused alone. When a pair merges, the record holds the third
+summary, the last one left; it goes once none is left. Where one of the pair
+is gone instead of merged, the record holds nothing out of merges, and only
+keeps what is left out of later requests.
+
+A record goes only when those that take its place list every summary of it that
+is still unmerged. While a pair waits, a host can delete a message under the
+third summary: the three can't merge as they stand then, so a pair refused, or
+ended otherwise, is quarantined as a pair, and the group's record stays beside
+it to keep the third out of later requests.
+
+`clearMergeQuarantine` on a record whose tries wait drops them and queues the
+whole group, if it can still merge as it stands, with a fresh budget, history
+included: left in the queue, a try
+would be decided by one refusal, and the group quarantined again.
+
+A try is sent without history and shows the summaries themselves. One refusal
+decides it; another rejection counts toward `mergeAttemptLimit` as usual, then
+ends the narrowing of its group. With `adaptiveResolution` it gives the lane to
+one L1, then goes first whatever it frees: by relief alone, a small part could
+wait as long as chunks keep arriving, with every merge queued behind it. Where
+merges go before chunks anyway, at the speculative cap, it doesn't wait for an
+L1, and a planned drain keeps its own order.
+
+Three summaries refused both ways are held together, though the middle one
+alone would explain it: let go, an outer one that is refused too could stand
+alone, travel in every later request, and have no merge left to find it in. So
+the model's answers let a summary out of a refused group only in a merge it
+accepts, and a group none of whose parts it accepts ends in a bounded number
+of calls: at most 6 past its attempts for a group of six, 7 where the group
+had still to be asked alone.
+
+Only a refusal narrows. A group whose last attempt the compression model
+refused is narrowed however the fallback model's rung then fails. One whose
+last attempt ended otherwise (an error, an answer cut off or empty) is narrowed
+only if the fallback model then refuses it, and else quarantined whole. A
+safety error on that attempt counts as a refusal only if the fallback model
+then had its turn. A provider's policy block, of the group on either model or
+of a try, narrows nothing, and neither does a try that fails otherwise than by a
+refusal. The tries go to the
+compression model; one a policy block ends there has its attempts on the
+fallback model, where one is set, as any blocked merge does.
+
 ### What later requests leave out
 
 What the model refused would be refused again as another request's history, so

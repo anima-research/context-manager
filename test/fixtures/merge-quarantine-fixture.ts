@@ -38,7 +38,7 @@ export const FOLDING_MODES: ReadonlyArray<readonly [name: string, config: Record
 
 export interface Probe extends AutobiographicalStrategy {
   readonly all: SummaryEntry[];
-  readonly queue: Array<{ level: number; sourceIds: string[] }>;
+  readonly queue: Array<{ level: number; sourceIds: string[]; attempts?: number; refusedRun?: string }>;
   readonly waiting: number;
   chunkList(): Chunk[];
   heldIds(): string[];
@@ -57,7 +57,7 @@ export type ProbeClass = new (config: never) => Probe;
 function probe<T extends new (...args: any[]) => AutobiographicalStrategy>(Strategy: T) {
   return class extends Strategy {
     get all(): SummaryEntry[] { return this.summaries; }
-    get queue(): Array<{ level: number; sourceIds: string[] }> { return this.mergeQueue; }
+    get queue(): Array<{ level: number; sourceIds: string[]; attempts?: number; refusedRun?: string }> { return this.mergeQueue; }
     get waiting(): number { return this.compressionQueue.length; }
     chunkList(): Chunk[] { return this.chunks; }
     heldIds(): string[] { return [...this.mergeHeldSourceIds()].sort(); }
@@ -141,11 +141,23 @@ export class Fixture {
     readonly sent: Sent[], readonly state: ReturnType<typeof summarizer>['state'],
   ) {}
 
-  static async open(path: string, config: Record<string, unknown> = {}, Strategy: ProbeClass = Autobiographical): Promise<Fixture> {
+  static async open(
+    path: string, config: Record<string, unknown> = {}, Strategy: ProbeClass = Autobiographical,
+    host: Pick<Parameters<typeof ContextManager.open>[0], 'viewFilter'> = {},
+  ): Promise<Fixture> {
     const strategy = new Strategy({ ...CONFIG, ...config } as never);
     const { membrane, sent, state } = summarizer();
-    const { result: manager } = await quietly(() => ContextManager.open({ path, strategy, membrane }));
+    const { result: manager } = await quietly(() => ContextManager.open({ path, strategy, membrane, ...host }));
     return new Fixture(path, strategy, manager, sent, state);
+  }
+
+  static async beside(other: Fixture, config: Record<string, unknown> = {}): Promise<Fixture> {
+    const strategy = new Autobiographical({ ...CONFIG, ...config } as never);
+    const { membrane, sent, state } = summarizer();
+    const { result: manager } = await quietly(() => ContextManager.open({ store: other.manager.getStore(), strategy, membrane }));
+    const fx = new Fixture(other.path, strategy, manager, sent, state);
+    fx.added = other.added;
+    return fx;
   }
 
   static async grown(name: string, config: Record<string, unknown> = {}, Strategy: ProbeClass = Autobiographical, messages = 24): Promise<Fixture> {

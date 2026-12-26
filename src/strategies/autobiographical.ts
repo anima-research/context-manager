@@ -48,7 +48,7 @@ import type {
 import { DEFAULT_AUTOBIOGRAPHICAL_CONFIG } from '../types/index.js';
 import { getSummaryParentId, NoFoldPlanToPreviewError } from '../types/strategy.js';
 import {
-  adjacentRuns, carriesAtLevel, carriesItsSource, frontierEnds, holesBeside, isMergeAuthorizationRefusal, mergeGroupProblem, mergeLeafLineageProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf,
+  adjacentRuns, carriesAtLevel, carriesItsSource, frontierEnds, holesBeside, isMergeAuthorizationRefusal, mergeGroupProblem, mergeLeafLineageProblem, mergeRecordHoldsIn, mergeRunsByLevel, narrowRefusedRun, placeOf,
   projectLadder, queuedMergeRuns, runGroups, runsAtLevel, strandedIn,
   type LadderStep, type LevelRuns, type MergeAuthorizationOutcome, type MergeRun, type PendingFill, type RunHole, type StoreRunsInput,
 } from './merge-runs.js';
@@ -1328,6 +1328,12 @@ interface MergeQuarantineRecord {
   lastRefusalCategory?: string;
   /** The sources were refused with nothing else in the request, on any attempt (recordMergeRejection). */
   refusedAlone?: boolean;
+  /**
+   * The group is a refused one being tried in parts (`refusedRun` on their
+   * queue entries), or was: the last source left when the others have merged
+   * stays held (mergeRecordHoldsIn).
+   */
+  narrowed?: boolean;
   quarantinedAt: number;
 }
 
@@ -2606,7 +2612,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // Hierarchical state
   protected summaries: SummaryEntry[] = [];
   protected summaryIdCounter = 0;
-  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; fallbackModel?: boolean; blockedModel?: string }> = [];
+  protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string }> = [];
 
   private readonly mergesAskedAlone = new WeakSet<object>();
 
@@ -7361,10 +7367,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * counted, or a call that failed, which mergeFailureOrder records) gives
    * the lane to one L1, then competes by relief again: each failure costs
    * one L1's turn, not the rest of the backlog, and mergeAttemptLimit still
-   * bounds a merge that keeps failing. The rule leaves the usual order to a
-   * merge tick would drop or defer without a call (a held source, a hold,
-   * the host's tools), and under a drain (landsAsPlanned). The speculative
-   * cap, checked before this, runs the merge whatever its failures.
+   * bounds a merge that keeps failing. A part of a refused group (refusedRun)
+   * gives it to one L1 too, then goes first whatever it takes off: few parts
+   * decide a group, and every merge queued behind them waits. The rule leaves
+   * the usual order to a merge tick would drop or defer without a call (a held
+   * source, a hold, the host's tools), and under a drain (landsAsPlanned). The
+   * speculative cap, checked before this, runs the merge whatever its failures.
    */
   private mergeTakesTurnByRelief(chunk: Chunk | undefined, store: MessageStoreView, tools: readonly unknown[] | undefined): boolean {
     if (!chunk || !this.config.adaptiveResolution || !this.config.hierarchical || this.landsAsPlanned()) return false;
@@ -7377,21 +7385,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (held.size > 0 && head.sourceIds.some((id) => held.has(id))) return false;
     const failedAt = this.mergeFailureOrder.get(key);
     const attempts = head.attempts ?? 0;
-    if (attempts > 0 || failedAt !== undefined) {
+    if (attempts > 0 || failedAt !== undefined || head.refusedRun !== undefined) {
       const mark = `${key}:${attempts}:${failedAt ?? ''}`;
       if (this.reliefYield?.mark !== mark) {
         this.reliefYield = { mark, l1Attempts: this.l1Attempts };
         this.diag.warn(
           `[autobiographical] L${head.level} merge gives the lane to one L1 after ` +
-            (failedAt !== undefined ? 'its call failed' : `attempt ${attempts} was rejected`) +
-            ', then competes by relief again',
+            (failedAt !== undefined ? 'its call failed' : attempts > 0 ? `attempt ${attempts} was rejected` : 'its group was refused') +
+            (head.refusedRun !== undefined ? ', then goes first' : ', then competes by relief again'),
         );
         return false;
       }
       if (this.l1Attempts === this.reliefYield.l1Attempts) return false;
     }
     const mergeRelief = this.mergeRelief(head);
-    return mergeRelief !== null && mergeRelief > this.chunkRelief(chunk);
+    return mergeRelief !== null && (head.refusedRun !== undefined || mergeRelief > this.chunkRelief(chunk));
   }
 
   /** Tokens an L1 of `chunk` would take off the floor: its messages as the
@@ -7941,16 +7949,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * pyramid for 16 days (322 L1s never attempted, zero merge calls).
    * `position` is the merge position index, when the caller has one.
    * `exceptRecord` is the key of a merge-quarantine record left out: the one
-   * whose own group an operator runs by hand (externalWork).
+   * whose own group an operator runs by hand (externalWork). A record
+   * doesn't hold the sources of a queued part of its group (refusedRun).
    */
   protected mergeHeldSourceIds(position?: ReadonlyMap<MessageId, number>, exceptRecord?: string): Set<string> {
     this.refreshMergeQuarantine();
     const ids = new Set<string>(this.config.mergeHoldSummaryIds ?? []);
     if (this.mergeQuarantine.size === 0) return ids;
     const order = position ?? this.mergePositionIndex();
+    const tried = new Set(this.mergeQueue.flatMap((merge) => merge.refusedRun === undefined ? [] : merge.sourceIds));
     for (const record of this.mergeQuarantine.values()) {
       if (record.key === exceptRecord || !this.mergeRecordHolds(record, order)) continue;
-      for (const id of record.sourceIds) ids.add(id);
+      for (const id of record.sourceIds) {
+        const source = this.summaryById(id);
+        if (source && !getSummaryParentId(source) && !tried.has(id)) ids.add(id);
+      }
     }
     return ids;
   }
@@ -7960,7 +7973,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * merge failed at the provider (refused, answered unusably or kept failing;
    * not an authorization refusal), and its group could be retried as it stands,
    * every source present and unparented and the group still a valid merge in
-   * store order (mergeTopologyProblem). An authorization refusal is not a provider
+   * store order (mergeTopologyProblem). Of a `narrowed` group, the last source
+   * left unmerged is held too. An authorization refusal is not a provider
    * failure, so its sources can merge in valid groups. A group that can't
    * be retried as it stands holds nothing either: a source gone or parented
    * (which the sweep, when it runs, deletes), its messages deleted, or a
@@ -8691,10 +8705,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * terminal-disposition gate. The attempt counter lives ON the persisted
    * queue entry, so restarts don't reset the policy. At the limit, the merge
    * moves from the queue into the durable quarantine — never a retry loop,
-   * never silent loss.
+   * never silent loss. With compressionMergeSplitFallback a refused group's
+   * record is written there too, and its parts are queued before it rests.
    */
   protected recordMergeRejection(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; fallbackModel?: boolean; blockedModel?: string },
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string },
     rejection: MergeDispositionRejection,
   ): void {
     this.requireBranchMutation('recordMergeRejection');
@@ -8731,7 +8746,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // attempt the policy counts, the run's end, or a quarantine.
     // A long hold of the fallback model ends its attempts too, whether the
     // entry reached it by the refusal rung or a block (which reset attempts).
-    if (updated.attempts >= limit || blocked || rejection.fallbackHeld === true) {
+    if (updated.attempts >= limit || blocked || rejection.fallbackHeld === true || (updated.refusedRun !== undefined && rejection.outcome === 'refusal')) {
       const fallback = this.config.compressionFallbackModel;
       // The compression model was blocked and the fallback model is another:
       // the entry starts its attempts again on the fallback model, and the
@@ -8752,19 +8767,32 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Fallback-model rung (compressionFallbackModel): every attempt the
       // compression model made was refused, so the entry gets one more, which
       // executeMerge sends as the first attempt's request with only the model
-      // changed. Whatever rejects that one quarantines the group. The last
-      // attempt, sent for the sources alone, may have failed otherwise.
-      if (!blocked && fallback && !updated.fallbackModel && !updated.hadNonRefusal) {
+      // changed. Whatever rejects that one quarantines or narrows the group.
+      // The last attempt, sent for the sources alone, may have failed otherwise.
+      if (!blocked && fallback && !updated.fallbackModel && !updated.hadNonRefusal && updated.refusedRun === undefined) {
         updated.fallbackModel = true;
         this.writeMergeQueue(queue.map((item, i) => i === at ? updated : item));
         this.store?.sync();
         return;
       }
+      this.refreshMergeQuarantine();
+      const prior = this.mergeQuarantine.get(updated.refusedRun ?? '');
+      const run = prior && this.mergeRecordHolds(prior, this.mergePositionIndex()) ? prior.sourceIds : updated.sourceIds;
+      const refused = !blocked && !updated.blockedModel && (rejection.outcome === 'refusal' || (updated.fallbackModel === true && (updated.refusedAlone === true || merge.lastOutcome === 'refusal')));
+      if (refused && this.config.compressionMergeSplitFallback === true) {
+        const next = updated.refusedAlone ? narrowRefusedRun(run, updated.sourceIds) : [{ sourceIds: run, run }];
+        if (next.length > 0) {
+          this.queueRefusedParts(queue, at, updated, next.map((part) => ({
+            sourceIds: part.sourceIds, record: { ...this.mergeRecord({ ...updated, sourceIds: part.run }, rejection, limit), narrowed: true },
+          })));
+          return;
+        }
+      }
       this.writeMergeQueue(queue.filter((_, i) => i !== at));
       if (this.landsAsPlanned()) this.mergePicksDeferred = true;
       // The blocked model, as executeMerge chose it for the entry.
       if (blocked) this.diag.warn(`[autobiographical] L${updated.level} merge blocked by provider policy (cyber_policy) for ${updated.fallbackModel ? fallback ?? this.config.compressionModel : this.config.compressionModel}`);
-      this.quarantineMerge(updated, rejection, limit);
+      this.quarantineMerge({ ...updated, sourceIds: run }, rejection, limit);
       this.store?.sync();
       return;
     }
@@ -8792,17 +8820,57 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.persistMergeQuarantine();
   }
 
-  /** Move an exhausted merge into the durable quarantine and receipt it. */
-  protected quarantineMerge(
-    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; refusedAlone?: boolean },
+  /**
+   * The record of the refused group `merge` was a part of goes once `next`,
+   * the records that take its place, list every summary of it still unmerged.
+   * Until then it stays beside them: where its group can't merge as it stands
+   * (mergeRecordHolds), they list the part alone, and it is what keeps the
+   * others out of later requests.
+   */
+  private replaceRefusedRun(merge: { refusedRun?: string }, next: readonly MergeQuarantineRecord[]): void {
+    const listed = new Set(next.flatMap((record) => record.sourceIds));
+    const prior = this.mergeQuarantine.get(merge.refusedRun ?? '');
+    if (prior?.sourceIds.every((id) => listed.has(id) || !unmergedForm(id, (at) => this.summaryById(at)))) this.mergeQuarantine.delete(prior.key);
+  }
+
+  /**
+   * Put the parts of a refused group in the place of its entry, each with the
+   * record that quarantines the group it was cut from. The records are written
+   * first, so a part that never runs leaves its group quarantined.
+   */
+  private queueRefusedParts(
+    queue: typeof this.mergeQueue, at: number, merge: (typeof this.mergeQueue)[number],
+    parts: ReadonlyArray<{ sourceIds: string[]; record: MergeQuarantineRecord }>,
+  ): void {
+    this.replaceRefusedRun(merge, parts.map(({ record }) => record));
+    for (const { record } of parts) this.mergeQuarantine.set(record.key, record);
+    this.persistMergeQuarantine();
+    this.writeMergeQueue(queue.flatMap((item, i) => i !== at ? [item] : parts.map(({ sourceIds, record }) =>
+      ({ level: merge.level, sourceIds, ...(record.refusedAlone ? { refusedAlone: true } : {}), refusedRun: record.key }))));
+    this.store?.sync();
+    const held = parts.flatMap(({ sourceIds, record }) => record.sourceIds.filter((id) => !sourceIds.includes(id)));
+    this.diag.warn(
+      `[autobiographical] L${merge.level} merge over ${merge.sourceIds.length} summaries refused: trying ` +
+        `${parts.map(({ sourceIds }) => `[${sourceIds.join(', ')}]`).join(' and ')} without history` +
+        (held.length > 0 ? `; ${held.join(', ')} stays quarantined if that lands` : ''),
+    );
+    logCompressionCall({
+      event: 'merge:narrowed',
+      operation: `merge_l${merge.level}`,
+      metadata: { level: merge.level, source_ids: merge.sourceIds, next: parts.map(({ sourceIds }) => sourceIds), held },
+    }, this.ns);
+  }
+
+  private mergeRecord(
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; refusedAlone?: boolean; refusedRun?: string },
     rejection: MergeDispositionRejection,
     limit: number,
-  ): void {
-    const record: MergeQuarantineRecord = {
+  ): MergeQuarantineRecord {
+    return {
       key: sha256Json(merge.sourceIds),
       level: merge.level,
       sourceIds: merge.sourceIds,
-      attempts: merge.attempts ?? limit,
+      attempts: (this.mergeQuarantine.get(merge.refusedRun ?? '')?.attempts ?? 0) + (merge.attempts ?? limit),
       lastOutcome: rejection.outcome,
       ...(rejection.stopReason !== undefined ? { lastStopReason: rejection.stopReason } : {}),
       ...(rejection.errorType !== undefined ? { lastErrorType: rejection.errorType } : {}),
@@ -8811,7 +8879,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       ...(merge.refusedAlone ? { refusedAlone: true } : {}),
       quarantinedAt: Date.now(),
     };
+  }
+
+  /** Move an exhausted merge into the durable quarantine and receipt it. */
+  protected quarantineMerge(
+    merge: { level: SummaryLevel; sourceIds: string[]; attempts?: number; refusedAlone?: boolean; refusedRun?: string },
+    rejection: MergeDispositionRejection,
+    limit: number,
+  ): void {
     this.refreshMergeQuarantine();
+    const record = this.mergeRecord(merge, rejection, limit);
+    this.replaceRefusedRun(merge, [record]);
     const previous = this.mergeQuarantine.get(record.key);
     if (previous && !isMergeAuthorizationRefusal(previous.lastOutcome)) {
       if (record.refusedAlone) this.markRefusedAlone(record.sourceIds);
@@ -8859,9 +8937,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * record held out of merges is queued again as it stands, in store order (a
    * record an older version wrote can list its sources in another order, and
    * executeMerge takes the order it's given), at the queue's tail with a fresh
-   * attempt budget, unless one of its sources is still held
-   * (an operator hold, or another record holding it) or already queued:
-   * threshold selection alone might not offer it (a group short of the
+   * attempt budget, unless one of its sources has merged, is still held
+   * (an operator hold, or another record holding it) or already queued. A part
+   * of the group that waits (compressionMergeSplitFallback) leaves the queue
+   * first: one refusal would decide it, and quarantine the group again.
+   * Threshold selection alone might not offer the group (one short of the
    * threshold, alone at its level). Then the `checkMergeThreshold` pass
    * offers everything else. The merges formed around the group while it was
    * held stay: it merges into one summary, which stays below its neighbours'
@@ -8875,7 +8955,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       : [...this.mergeQuarantine.values()];
     if (cleared.length === 0) return;
     const position = this.mergePositionIndex();
-    const retry = cleared.filter((record) => this.mergeRecordHolds(record, position));
+    const retry = cleared.filter((record) => mergeRecordStands(record, (id) => this.summaryById(id)) && this.mergeRecordHolds(record, position));
+    const keys = new Set(cleared.map((record) => record.key));
+    const queue = this.reconcileMergeQueue();
+    const kept = queue.filter((merge) => !keys.has(merge.refusedRun ?? ''));
+    if (kept.length < queue.length) this.writeMergeQueue(kept);
     for (const record of cleared) this.mergeQuarantine.delete(record.key);
     this.persistMergeQuarantine();
     this.diag.warn(`[merge-quarantine] cleared ${key ? `key=${key.slice(0, 12)}` : 'ALL records'} — merges eligible for re-enqueue`);
@@ -8931,9 +9015,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Repeating klaxon for merge quarantine, mirroring the chunk-quarantine
    * klaxon: it sounds while any record stands, each one an unmerged group to
    * inspect, and counts the records that hold their sources out of merges
-   * (mergeRecordHolds), whose sources no summary above spans while merges
-   * form around them — debt, not a resting state. Uses the same interval
-   * config; `quarantineAlarmIntervalMs: 0` disables.
+   * (mergeRecordHolds), while merges form around them — debt, not a resting
+   * state. A group whose parts still wait their turn asks for no operator
+   * (compressionMergeSplitFallback). Uses the same interval config;
+   * `quarantineAlarmIntervalMs: 0` disables.
    */
   protected soundMergeQuarantineAlarmIfNeeded(): void {
     const interval = this.config.quarantineAlarmIntervalMs ?? 15 * 60_000;
@@ -8955,13 +9040,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.mergeQuarantineAlarmLastAt = now;
     const keys = [...this.mergeQuarantine.keys()].map((k) => k.slice(0, 12)).join(',');
     const position = this.mergePositionIndex();
-    const holding = [...this.mergeQuarantine.values()].filter((record) => this.mergeRecordHolds(record, position)).length;
+    const waiting = new Set(this.mergeQueue.map((merge) => merge.refusedRun));
+    const tried = [...this.mergeQuarantine.keys()].filter((key) => waiting.has(key)).length;
+    const holding = [...this.mergeQuarantine.values()].filter((record) => !waiting.has(record.key) && this.mergeRecordHolds(record, position)).length;
     const refused = [...this.mergeQuarantine.values()].filter((record) => record.refusedAlone === true).length;
     this.diag.error(
       `[merge-quarantine] ⚠️ ${this.mergeQuarantine.size} merge(s) quarantined; ${holding} of them ` +
-        `hold their sources out of merges, and no summary above spans those` +
-        `${refused > 0 ? `; later compression requests leave out the sources of ${refused}, refused for their content` : ''}. Operator action ` +
-        `required (inspect llm-calls receipts; clearMergeQuarantine retries a held group). keys=${keys}`,
+        `hold their sources out of merges (those not merged yet)` +
+        `${refused > 0 ? `; later compression requests leave out the sources of ${refused}, refused for their content` : ''}` +
+        `${tried > 0 ? `; ${tried} still being tried in parts` : ''}. ` +
+        `${tried < this.mergeQuarantine.size ? 'Operator action required (inspect llm-calls receipts; clearMergeQuarantine retries a held group, and frees a summary held alone). ' : ''}` +
+        `keys=${keys}`,
     );
   }
 
@@ -10313,6 +10402,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               (mergeFallbackModel ? `, written by the fallback model ${mergeFallbackModel}` : '') +
               (mergeTurn ? `, ahead of queued L1 work (${mergeTurn})` : ''),
           );
+          if (merge.refusedRun !== undefined) this.sweepPaidOffMergeQuarantine();
         }
       } catch (error) {
         // Withdrawn by the host, or its call cancelled by the host: no
@@ -11158,10 +11248,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // quarantine until the sweep removes it, as every record does.
       let topologyRefusals = 0;
       let mergeQuarantinesForEscalation = 0;
+      const position = this.mergePositionIndex();
+      const waiting = new Set(this.mergeQueue.map((merge) => merge.refusedRun));
       for (const record of this.mergeQuarantine.values()) {
         if (record.lastOutcome === 'topology_violation' && mergeRecordStands(record, (id) => this.summaryById(id))) topologyRefusals++;
-        const leftover = record.refusedAlone === true && !mergeRecordStands(record, (id) => this.summaryById(id));
-        if (record.lastOutcome !== 'lineage_unverifiable' && !leftover) mergeQuarantinesForEscalation++;
+        const leftover = record.refusedAlone === true && !mergeRecordStands(record, (id) => this.summaryById(id)) && !this.mergeRecordHolds(record, position);
+        if (record.lastOutcome !== 'lineage_unverifiable' && !leftover && !waiting.has(record.key)) mergeQuarantinesForEscalation++;
       }
       const mints = this.summaries
         .map((s) => s.created)
@@ -15868,7 +15960,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const mergeAttemptLimit = Math.max(1, this.config.mergeAttemptLimit ?? 5);
     const queued = this.mergeQueue[0]?.sourceIds === sourceIds ? this.mergeQueue[0] : undefined;
     const lastTry = queued !== undefined && normalLadder && this.refusedMergeAsksAlone(queued);
-    const mergeSourceOnly = this.config.compressionMergeSourceOnly === true || lastTry ||
+    const narrowed = queued?.refusedRun !== undefined;
+    const mergeSourceOnly = this.config.compressionMergeSourceOnly === true || lastTry || narrowed ||
       (this.config.compressionMergeSourceOnlyFallback === true &&
         mergeAttempts >= mergeAttemptLimit - 1);
 
@@ -16119,7 +16212,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // First attempts stay byte-identical (KV/behavior stability); bounded
     // fidelity loss only on the degraded retry, and the summaries shown are
     // the agent's own words, so nothing is falsified.
-    const refusalFallback = lastTry || (
+    const refusalFallback = lastTry || narrowed || (
       normalLadder &&
       this.mergeQueue[0]?.sourceIds === sourceIds &&
       (this.mergeQueue[0]?.attempts ?? 0) > 0 &&
@@ -16715,7 +16808,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * chunk is such a chunk.
    *
    * The next merge into a level, the first of: the group of the oldest
-   * merge-quarantine record at that level that holds its sources
+   * merge-quarantine record at that level that holds all its sources
    * (mergeRecordHolds), in store order, as clearMergeQuarantine would queue
    * it; the first queued merge into that level that executeMerge would
    * still run; the group the merge check would queue now
@@ -16750,7 +16843,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.refreshMergeQuarantine();
     const position = this.mergePositionIndex();
     const record = [...this.mergeQuarantine.values()]
-      .filter((r) => r.level === level && this.mergeRecordHolds(r, position))
+      .filter((r) => r.level === level && mergeRecordStands(r, (id) => this.summaryById(id)) && this.mergeRecordHolds(r, position))
       .sort((a, b) => a.quarantinedAt - b.quarantinedAt)[0];
     const held = this.mergeHeldSourceIds(position);
     const runnable = (ids: readonly string[]): SummaryEntry[] | null => {
