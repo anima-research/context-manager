@@ -46,14 +46,15 @@ class Probe extends AutobiographicalStrategy {
 
 class QuarantineProbe extends Probe {
   protected override checkMergeThreshold(): void {}
-  seedQuarantine(sourceIds: string[], lastOutcome = 'incomplete'): void {
+  seedQuarantine(sourceIds: string[], fields: { refusedAlone?: boolean } = {}): void {
     (this as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set('q', {
       key: 'q',
       level: 2,
       sourceIds,
       attempts: 5,
       quarantinedAt: 1,
-      lastOutcome,
+      lastOutcome: 'refusal',
+      ...fields,
     });
   }
   sweep(): void { this.sweepPaidOffMergeQuarantine(); }
@@ -188,11 +189,11 @@ test('partially paid quarantine is stale and swept', () => {
   assert.equal(p.quarantineSize(), 0);
 });
 
-test('a record of refused content stays while a source of it is unmerged, and goes with the last', () => {
+test('a record of sources refused alone stays while a source of it is unmerged, and goes with the last', () => {
   const p = new QuarantineProbe({ adaptiveResolution: true, autoTickOnNewMessage: false });
   const b = summary('b', 11, 20);
   p.setSummaries([{ ...summary('a', 0, 10), mergedInto: 'L3-paid' }, b]);
-  p.seedQuarantine(['a', 'b'], 'refusal');
+  p.seedQuarantine(['a', 'b'], { refusedAlone: true });
 
   p.sweep();
   assert.equal(p.quarantineSize(), 1);

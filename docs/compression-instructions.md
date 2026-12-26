@@ -186,8 +186,8 @@ provider acceptance, or improved compression quality. No real-provider
 qualification is implied. Existing retry additions (such as no-tools/plain
 prose instructions), request ceilings, and output caps still apply. The
 “Attribution discipline” suffix also follows custom merge text whenever
-`compressionMergeSourceOnly` (or its source-only fallback) applies, not just
-on refusal retries. Templates can increase input size; target token placeholders
+`compressionMergeSourceOnly` (or its source-only fallback) applies, and on the
+last attempt at a refused merge. Templates can increase input size; target token placeholders
 are not output validators.
 
 ## Proposed host recipe (requires companion wiring)

@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { ContentBlock } from '@animalabs/membrane';
+import { ContextManager } from '../src/index.js';
 import type { SummaryEntry } from '../src/types/index.js';
 import {
-  Autobiographical, FOLDING_MODES, Fixture, Knowledge, POLICY_BLOCK, answer, assertCarried, assertLeftOut, dir, failure, first, label, quietly, textOf, type Sent,
+  Autobiographical, CONFIG, FOLDING_MODES, Fixture, Knowledge, POLICY_BLOCK, answer, assertCarried, assertLeftOut, dir, failure, first, label, quietly, textOf, type Sent,
 } from './fixtures/merge-quarantine-fixture.js';
 
 describe('a summary a merge-quarantine record holds, and the requests after it', () => {
@@ -186,7 +187,7 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
       const named = (operation: string): unknown[] => calls.filter((entry) => entry.operation === operation).map((entry) => entry.metadata!.excluded_summary_ids);
       const ids = held.map((s) => s.id);
       assert.deepEqual(named('compress_l1'), [...l1s.map(() => undefined), ids], 'only the chunk after the record names them');
-      assert.deepEqual(named('merge_l2'), [undefined, ids], 'and only the merge after it');
+      assert.deepEqual(named('merge_l2'), [undefined, undefined, ids], 'and only the merge after it');
     } finally {
       if (previous === undefined) delete process.env.CONTEXT_MANAGER_COMPRESSION_LOG;
       else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
@@ -244,15 +245,19 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     });
   }
 
+  const REFUSAL = (): unknown => answer('refusal');
+  const SAFETY = (): Error => failure({ type: 'safety', httpStatus: 400, retryable: false });
+  const FALLBACK = { mergeAttemptLimit: 2, compressionFallbackModel: 'other-model' };
+
   for (const [what, config, responses] of [
-    ['a refusal, then an answer cut off', {}, [() => answer('refusal'), CUT_SHORT]],
-    ['a refusal, then a failure of the fallback model', { mergeAttemptLimit: 1, compressionFallbackModel: 'other-model' }, [() => answer('refusal'), TOO_LONG]],
-    ["a provider's policy block, then a failure of the fallback model", { mergeAttemptLimit: 1, compressionFallbackModel: 'other-model' }, [POLICY_BLOCK, TOO_LONG]],
-    ["a provider's safety error, then an answer cut off", {}, [() => failure({ type: 'safety', httpStatus: 400, retryable: false }), CUT_SHORT]],
+    ['a refusal, and a refusal of its sources alone', {}, [REFUSAL, REFUSAL]],
+    ['a refusal of its sources alone, then a failure of the fallback model', FALLBACK, [REFUSAL, REFUSAL, TOO_LONG]],
+    ["a provider's policy block, then the fallback model's refusals", FALLBACK, [POLICY_BLOCK, REFUSAL, REFUSAL]],
+    ["a refusal, then a provider's policy block of its sources alone", {}, [REFUSAL, POLICY_BLOCK]],
+    ["a provider's safety error, on its sources alone too", {}, [SAFETY, SAFETY]],
   ] as const) {
     it(`a merge that met ${what} is remembered as refused, after a reopen too`, async () => {
-      const { fx, l1s, group, said } = await endedBy(`refused-once-${what.replace(/\W+/g, '-')}`, config, [...responses]);
-      assert.notEqual(fx.strategy.records()[0]!.lastOutcome, 'refusal', 'premise: the last outcome is no refusal');
+      const { fx, l1s, group, said } = await endedBy(`refused-alone-${what.replace(/\W+/g, '-')}`, config, [...responses]);
       assert.equal(said, true, 'the quarantine line says what is left out');
       const again = await reopened(fx);
       const request = await again.nextChunkRequest();
@@ -262,14 +267,114 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     });
   }
 
-  it('a record without the mark, as an older version wrote it, tells of its last attempt alone', async () => {
-    const { fx, l1s, group } = await endedBy('unmarked', {}, [() => answer('refusal'), CUT_SHORT]);
-    const [{ contentRefused, ...older }] = fx.strategy.records() as [Record<string, unknown>];
-    assert.equal(contentRefused, true, 'premise: this version marks it');
-    fx.strategy.persistQuarantine([older]);
-    assertCarried(await fx.nextChunkRequest(), l1s, "after a cut-off answer, the chunk's request");
-    fx.strategy.persistQuarantine([{ ...older, lastOutcome: 'provider_error', lastErrorType: 'safety' }]);
-    assertLeftOut(fx, await fx.nextChunkRequest(), group, "after a safety error, the chunk's request");
+  for (const [what, config, responses] of [
+    ['a refusal, then an answer cut off for its sources alone', {}, [REFUSAL, CUT_SHORT]],
+    ['a refusal, then a request too long with its sources alone', {}, [REFUSAL, TOO_LONG]],
+    ["a safety error, then an answer cut off for its sources alone", {}, [SAFETY, CUT_SHORT]],
+    ['a refusal on its last attempt only', {}, [CUT_SHORT, REFUSAL]],
+    ['a refusal on the one attempt it has', {}, [REFUSAL]],
+    ["a provider's policy block, with no other model to ask", { mergeAttemptLimit: 5 }, [POLICY_BLOCK]],
+    ["a provider's policy block, then a failure of the fallback model", { ...FALLBACK, mergeAttemptLimit: 1 }, [POLICY_BLOCK, TOO_LONG]],
+  ] as const) {
+    it(`a merge that met ${what} was never refused for its sources alone: every later request recalls its summaries`, async () => {
+      const { fx, l1s, said } = await endedBy(`unproven-${what.replace(/\W+/g, '-')}`, config, [...responses]);
+      assert.equal(said, false, 'the quarantine line claims nothing is left out');
+      const again = await reopened(fx);
+      assertCarried(await again.nextChunkRequest(), l1s, "the chunk's request");
+      await again.close();
+    });
+  }
+
+  for (const [where, config] of [['the recalled history', {}], ['the head window', { headWindowTokens: 100 }]] as const) {
+    it(`a trigger in ${where} costs no merge its group: the last attempt lands, and nothing is left out`, async () => {
+      const fx = await Fixture.grown(`outside-${where.replace(/\W+/g, '-')}`, { ...config, mergeAttemptLimit: 5 }, Autobiographical, 40);
+      const l1s = fx.inOrder(1);
+      if (where === 'the recalled history') await fx.merge(2, l1s.slice(0, 2));
+      const [recalled] = fx.inOrder(2);
+      const trigger = recalled ? first(recalled) : label(fx.ctx.messageStore.getAll()[0]!.content);
+      fx.state.refuse = (request) => request.text.includes(trigger);
+      const groups = (recalled ? [2, 4, 6] : [0, 2, 4]).map((at) => l1s.slice(at, at + 2));
+      for (const group of groups) {
+        const before = fx.sent.length;
+        fx.strategy.queueMerge(2, group.map((s) => s.id));
+        await fx.ticks(5);
+        const sent = fx.sent.slice(before);
+        assert.deepEqual(sent.map((request) => request.text.includes(trigger)), [true, true, true, true, false], 'five attempts, the last without what stands before the group');
+        assertCarried(sent[4]!, group, 'the last attempt');
+      }
+      assert.deepEqual(fx.inOrder(2).slice(recalled ? 1 : 0).map((s) => s.sourceIds), groups.map((group) => group.map((s) => s.id)), 'each group merged');
+      assert.deepEqual(fx.strategy.records(), []);
+      assert.deepEqual(fx.strategy.requestLeavesOut(), []);
+      await fx.close();
+    });
+  }
+
+  it('a blocked merge whose last attempt is never sent, its fallback model gone after a restart, leaves nothing out', async () => {
+    const written = await Fixture.grown('never-sent', FALLBACK);
+    const l1s = written.inOrder(1);
+    const group = l1s.slice(1, 3);
+    written.state.respond = (request) => request.kind !== 'merge' ? undefined : request.model === 'same-model' ? POLICY_BLOCK() : REFUSAL();
+    written.strategy.queueMerge(2, group.map((s) => s.id));
+    await written.ticks(2);
+    assert.deepEqual(written.sent.filter((request) => request.kind === 'merge').map((request) => request.model), ['same-model', 'other-model']);
+    assert.equal(written.strategy.queue.length, 1, 'premise: the attempt for its sources alone is still to come');
+    const fx = await reopened(written, { mergeAttemptLimit: 2 });
+    const before = fx.sent.length;
+    await fx.ticks(1);
+    assert.equal(fx.sent.length, before, 'premise: the blocked model is not asked again');
+    assert.deepEqual(fx.strategy.records().map((r) => [r.sourceIds, r.refusedAlone]), [[group.map((s) => s.id), undefined]]);
+    assert.deepEqual(fx.strategy.requestLeavesOut(), []);
+    assertCarried(await fx.nextChunkRequest(), l1s, "the chunk's request");
+    await fx.close();
+  });
+
+  it('a group with nothing before it is refused alone on its second attempt, and its later attempts stay as they were', async () => {
+    const fx = await Fixture.grown('nothing-before', { mergeAttemptLimit: 4 });
+    const group = fx.inOrder(1).slice(0, 2);
+    fx.state.refuse = (request) => request.kind === 'merge';
+    fx.strategy.queueMerge(2, group.map((s) => s.id));
+    await fx.ticks(5);
+    const merges = fx.sent.filter((request) => request.kind === 'merge');
+    assert.equal(merges.length, 4);
+    assert.equal(merges[3]!.text, merges[1]!.text);
+    assert.equal(fx.strategy.records()[0]!.refusedAlone, true);
+    await fx.close();
+  });
+
+  it('the fallback model has its turn where the compression model refused each attempt but the last, cut off for the sources alone', async () => {
+    const fx = await Fixture.grown('fallback-turn', FALLBACK);
+    const group = fx.inOrder(1).slice(1, 3);
+    const left = [REFUSAL, CUT_SHORT];
+    fx.state.respond = (request) => request.kind === 'merge' ? left.shift()?.() : undefined;
+    fx.strategy.queueMerge(2, group.map((s) => s.id));
+    await fx.ticks(3);
+    assert.deepEqual(fx.sent.filter((request) => request.kind === 'merge').map((request) => request.model), ['same-model', 'same-model', 'other-model']);
+    assert.deepEqual(fx.inOrder(2).map((s) => s.sourceIds), [group.map((s) => s.id)]);
+    await fx.close();
+  });
+
+  it('a refusal of the sources alone counts though another instance quarantined the group meanwhile for a failure', async () => {
+    const fx = await Fixture.grown('siblings');
+    const group = fx.inOrder(1).slice(1, 3);
+    let release!: (response: unknown) => void;
+    const responses: unknown[] = [REFUSAL(), new Promise((resolve) => { release = resolve; }), CUT_SHORT()];
+    fx.state.respond = (request) => request.kind === 'merge' ? responses.shift() : undefined;
+    fx.strategy.queueMerge(2, group.map((s) => s.id));
+    await fx.ticks(1);
+    const sibling = new Autobiographical({ ...CONFIG } as never);
+    const membrane = (fx.manager as unknown as { membrane: never }).membrane;
+    const { result: manager } = await quietly(() => ContextManager.open({ store: fx.manager.getStore(), strategy: sibling, membrane }));
+    await quietly(async () => {
+      const pending = fx.strategy.tick(fx.ctx);
+      while (responses.length > 1) await new Promise((resolve) => setImmediate(resolve));
+      await sibling.tick((manager as unknown as { createStrategyContext(): never }).createStrategyContext());
+      assert.deepEqual(sibling.records().map((r) => [r.lastOutcome, r.refusedAlone]), [['incomplete', undefined]], 'premise: the other instance quarantined it, not as refused');
+      release(REFUSAL());
+      await pending;
+    });
+    assert.deepEqual(fx.strategy.getMergeQuarantineStatus().records.map((r) => [r.lastOutcome, r.refusedAlone]), [['incomplete', true]]);
+    assert.deepEqual(sibling.requestLeavesOut().sort(), group.map((s) => s.id).sort(), 'and the other instance reads it');
+    await manager.close();
     await fx.close();
   });
 
@@ -366,7 +471,7 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     const ids = (summaries: SummaryEntry[]): string[] => summaries.map((s) => s.id);
     await fx.refusedMerge(2, l1s.slice(1, 3));
     const [record] = fx.strategy.records();
-    const { contentRefused: _mark, ...unmarked } = record!;
+    const { refusedAlone: _mark, ...unmarked } = record!;
     fx.strategy.persistQuarantine([{ ...unmarked, lastOutcome: 'topology_violation', lastStopReason: undefined }]);
     assert.deepEqual(fx.strategy.heldIds(), [], 'premise: an authorization refusal holds nothing');
     assertCarried(await fx.nextChunkRequest(), l1s, "the chunk's request");
@@ -383,24 +488,26 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     await fx.close();
   });
 
-  it('a record as an older version wrote it leaves its group out after a reopen, and a clear brings the group back', async () => {
+  it('a record an older version wrote leaves nothing out, whatever its last attempt, until a clear has the group refused alone', async () => {
     const written = await Fixture.grown('older-record');
     const l1s = written.inOrder(1);
     const held = l1s.slice(1, 3);
     await written.refusedMerge(2, held);
-    const [{ key, level, sourceIds, attempts, lastOutcome, quarantinedAt }] = written.strategy.records() as [Record<string, unknown>];
-    written.strategy.persistQuarantine([{ key, level, sourceIds, attempts, lastOutcome, quarantinedAt }]);
-    const added = written.added;
-    await written.close();
-
-    const fx = await Fixture.open(written.path);
-    fx.added = added;
-    assertLeftOut(fx, await fx.nextChunkRequest(), held, 'after a reopen, the chunk\'s request');
+    const [{ refusedAlone, ...older }] = written.strategy.records() as [Record<string, unknown>];
+    assert.equal(refusedAlone, true, 'premise: this version marks it');
+    written.strategy.persistQuarantine([older]);
+    const fx = await reopened(written);
+    assertCarried(await fx.nextChunkRequest(), l1s, "after a reopen, the chunk's request");
+    fx.strategy.persistQuarantine([{ ...older, lastOutcome: 'provider_error', lastErrorType: 'safety' }]);
+    assertCarried(await fx.nextChunkRequest(), l1s, "after a safety error, the chunk's request");
+    fx.strategy.persistQuarantine([{ ...older, contentRefused: true }]);
+    assertCarried(await fx.nextChunkRequest(), l1s, "with the mark d2132145 set for any refusal, the chunk's request");
 
     fx.state.refuse = (request) => request.kind === 'merge';
-    await quietly(() => fx.strategy.clearMergeQuarantine(String(key)));
-    assert.deepEqual(fx.strategy.queue.map((m) => m.sourceIds), [sourceIds], 'premise: the clear queues the group again');
-    assertCarried(await fx.nextChunkRequest(), l1s, 'after the clear, the chunk\'s request');
+    await quietly(() => fx.strategy.clearMergeQuarantine(String(older.key)));
+    assert.deepEqual(fx.strategy.queue.map((m) => m.sourceIds), [older.sourceIds], 'premise: the clear queues the group again');
+    for (let i = 0; i < 6 && fx.strategy.queue.length > 0; i++) await fx.ticks(1);
+    assertLeftOut(fx, await fx.nextChunkRequest(), held, "once refused alone, the chunk's request");
     await fx.close();
   });
 

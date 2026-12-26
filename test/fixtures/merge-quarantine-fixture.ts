@@ -12,9 +12,9 @@ import type { MessageStoreView, StrategyContext, SummaryEntry } from '../../src/
 export const dir = mkdtempSync(join(tmpdir(), 'held-summary-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const CONFIG = {
+export const CONFIG = {
   compressionModel: 'same-model', targetChunkTokens: 100, recentWindowTokens: 0, headWindowTokens: 0,
-  autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99, mergeAttemptLimit: 1, hierarchical: true,
+  autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99, mergeAttemptLimit: 2, hierarchical: true,
   l1HoldbackChunks: 0, compressionRefusalCurveFallbacks: 0, quarantineAlarmIntervalMs: 0,
 };
 
@@ -194,6 +194,7 @@ export class Fixture {
     const refuse = this.state.refuse;
     this.state.refuse = (request) => request.kind === 'merge';
     await this.merge(level, sources);
+    await this.ticks(1);
     this.state.refuse = refuse;
     assert.deepEqual(this.strategy.records().slice(before).map((r) => r.sourceIds), [sources.map((s) => s.id)], 'premise: the refused merge is quarantined');
     const held = new Set(this.strategy.heldIds());
