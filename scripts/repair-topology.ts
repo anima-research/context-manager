@@ -144,7 +144,7 @@ const resolutions = (storedResolutions != null && typeof storedResolutions === '
 // one, which reads the shared `messages` slot whatever --messages-state
 // names, so it audits the slot planned here only where that is `messages`.
 const messages = new WindowIndex(store, namespace, console).listing(stateArray<StoredMessage>(messagesState)) as Array<{ id: string }>;
-const mergeQueue = stateArray<{ level: number; sourceIds: string[] }>(`${namespace}/autobio:mergeQueue`);
+const mergeQueue = stateArray<NonNullable<RepairInputs['mergeQueue']>[number]>(`${namespace}/autobio:mergeQueue`);
 const mergeQuarantine = stateArray<NonNullable<RepairInputs['mergeQuarantine']>[number]>(`${namespace}/autobio:merge-quarantine`);
 const quarantine = compressionQuarantineHolds(
   store.getStateJson(`${namespace}/autobio:compression-refusal-quarantine-events`),
