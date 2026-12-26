@@ -328,6 +328,31 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     await fx.close();
   });
 
+  it('a merged summary the model refuses in recalled history stays the first a refused chunk expands, however many merge after it', async () => {
+    const fx = await Fixture.grown('rescue', { compressionRefusalCurveFallbacks: 1 }, Autobiographical, 40);
+    const l1s = fx.inOrder(1);
+    await fx.merge(2, l1s.slice(0, 2));
+    const [trigger] = fx.inOrder(2);
+    fx.state.refuse = (request) => request.text.includes(first(trigger!));
+    const landed = async (): Promise<SummaryEntry> => {
+      const before = fx.sent.length;
+      const chunks = fx.strategy.all.filter((s) => s.level === 1).length;
+      await fx.grow(4);
+      assert.deepEqual(fx.sent.slice(before).map((request) => request.text.includes(first(trigger!))), [true, false], 'refused once, then accepted');
+      const written = fx.strategy.all.filter((s) => s.level === 1);
+      assert.equal(written.length, chunks + 1);
+      return written.at(-1)!;
+    };
+    assert.equal((await landed()).provenance?.expandedRecallId, trigger!.id);
+    for (const at of [2, 4]) {
+      fx.strategy.queueMerge(2, l1s.slice(at, at + 2).map((s) => s.id));
+      await fx.ticks(2);
+    }
+    assert.equal(fx.inOrder(2).length, 3, 'premise: newer merges landed');
+    assert.equal((await landed()).provenance?.expandedRecallId, trigger!.id);
+    await fx.close();
+  });
+
   it('a group with nothing before it is refused alone on its second attempt, and its later attempts stay as they were', async () => {
     const fx = await Fixture.grown('nothing-before', { mergeAttemptLimit: 4 });
     const group = fx.inOrder(1).slice(0, 2);

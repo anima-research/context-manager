@@ -5358,10 +5358,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // normally appends synchronously before it enters the local mirror.
     const byId = this.persistedCanonicalSummariesById();
     const position = new Map(allMessages.map((message, index) => [message.id, index]));
+    const lastExpanded = this.summaries.filter((summary) => summary.provenance?.expandedRecallId !== undefined).at(-1)?.provenance?.expandedRecallId;
     const orderedParents = keptSummaries
       .map((summary) => byId.get(summary.id))
       .filter((summary): summary is SummaryEntry => !!summary && summary.level > 1)
       .sort((a, b) => {
+        if (a.id !== b.id && (a.id === lastExpanded || b.id === lastExpanded)) return a.id === lastExpanded ? -1 : 1;
         const aNewest = position.get(a.sourceRange.last) ?? -1;
         const bNewest = position.get(b.sourceRange.last) ?? -1;
         if (aNewest !== bNewest) return bNewest - aNewest;
@@ -15021,6 +15023,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                   requestHash: successfulTrace.requestHash,
                   // The fallback model, where its rung wrote the memory.
                   model: successfulTrace.model ?? model,
+                  ...(successfulTrace.expandedParentId !== undefined ? { expandedRecallId: successfulTrace.expandedParentId } : {}),
                 },
               }
             : {}),

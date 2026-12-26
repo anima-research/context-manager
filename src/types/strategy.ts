@@ -3252,6 +3252,12 @@ export interface SummaryEntry {
      */
     requestHash: string;
     /**
+     * The merged summary a recall variant showed as its children, where the
+     * request was refused with it and accepted so. The next refused chunk's
+     * first variant expands it again.
+     */
+    expandedRecallId?: string;
+    /**
      * The model that authored this summary: the compression model, or
      * `compressionFallbackModel` where the fallback-model rung wrote it.
      */

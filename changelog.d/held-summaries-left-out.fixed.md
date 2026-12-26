@@ -28,6 +28,10 @@
     or was gone.
   - Where this leaves a transition summary nothing to summarize,
     `generateTransitionSummary()` makes no call and returns an empty string.
+- A chunk refused with its history first retries with the merged summary
+  shown as its children that got an earlier chunk past a refusal
+  (`provenance.expandedRecallId`), and then with the newest ones, as before.
+  Otherwise such a summary was out of reach once three newer ones had merged.
 - The summaries are left out once their own merge is quarantined. Until
   then later chunks still recall them. Without `compressionSourceOnlyFallback`
   or `compressionSourceOnly`, those chunks can all be refused and quarantined before

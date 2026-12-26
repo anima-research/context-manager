@@ -72,9 +72,15 @@ From canonical `keptSummaries`, select entries satisfying:
 
 Order candidates deterministically:
 
-1. newest source range first;
-2. then higher level first;
-3. then stable summary ID ordering.
+1. first the one whose expansion the newest memory written by a variant needed
+   (`provenance.expandedRecallId`);
+2. then newest source range first;
+3. then higher level first;
+4. then stable summary ID ordering.
+
+The first rule keeps a merged summary the model refuses within reach of the
+bounded curve once more than `compressionRefusalCurveFallbacks` newer ones
+have merged after it.
 
 This ordering would have tested `L3-458` early in the Mythos incident.
 
