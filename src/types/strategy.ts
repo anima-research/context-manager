@@ -1172,7 +1172,7 @@ export interface IngressChunkResult {
 export interface ResettableStrategy extends ContextStrategy {
   /** Reset the head window to start from a new message ID. */
   resetHeadWindow(newStartId: string | null): void;
-  /** Generate a transition summary from the current head window + summaries. */
+  /** Generate a transition summary from the current head window + summaries; throws, with no call made, where a refused merge's summaries are left out of it and nothing remains. */
   generateTransitionSummary(ctx: StrategyContext): Promise<string>;
 }
 
@@ -2422,7 +2422,27 @@ export interface AutobiographicalConfig {
    * `end_turn` + nonempty text). Each rejected attempt increments a
    * persisted counter on the merge-queue entry; when the counter reaches
    * this limit the merge is dequeued into the durable merge quarantine
-   * (never silently retried in a loop, never canonized). Default: 5.
+   * (never silently retried in a loop, never canonized). A provider's policy
+   * block ends the attempts sooner (`compressionFallbackModel`). Default: 5.
+   *
+   * Once an attempt was refused for its content, the last one is sent for the
+   * sources alone: no head window, no recalled history, the summaries as they
+   * are. A group refused for what stood before it merges there. With a limit
+   * of 1 there is no such attempt.
+   *
+   * While the quarantine holds a group (its merge could be retried as it
+   * stands), its summaries stay in the agent's context as they are, and
+   * merges form around them. Where the model or its provider refused the
+   * sources alone, on any attempt, later requests that compress a
+   * chunk, merge, or write a transition summary leave the summaries out, so
+   * what was refused isn't sent again as history: neither their text, nor
+   * the summaries and messages they were written from, which a pin doesn't
+   * bring back either. The request says nothing of the gap; the compression
+   * log's entry for a chunk's or merge's call names the summaries
+   * (`excluded_summary_ids`). Each is sent again once it merges or the
+   * record is cleared (`clearMergeQuarantine`). A merge that only failed
+   * otherwise, or was refused only with history in its request, leaves its
+   * summaries in the requests.
    */
   mergeAttemptLimit?: number;
   /**
@@ -2438,7 +2458,9 @@ export interface AutobiographicalConfig {
    * merge only with an unmerged summary of its level beside it, and one
    * with none beside it stays at its level. Sources of a merge quarantined
    * after provider failures are held the same way while its group could be
-   * retried as it stands. Use for summaries awaiting review.
+   * retried as it stands, and where they were refused alone
+   * later compression requests leave them out too (`mergeAttemptLimit`); an
+   * operator's hold leaves a summary in them. Use for summaries awaiting review.
    */
   mergeHoldSummaryIds?: string[];
   /**
@@ -2551,7 +2573,7 @@ export interface AutobiographicalConfig {
   auditOnly?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */
   compressionMergeSourceOnly?: boolean;
-  /** Use target-only merge request only on the final persisted merge attempt. Default false. */
+  /** Use target-only merge request only on the final persisted merge attempt, also where no attempt was refused (`mergeAttemptLimit` has it so after a refusal). Default false. */
   compressionMergeSourceOnlyFallback?: boolean;
   /** Token target for each summary at any level (default: 2000) */
   summaryTargetTokens?: number;
@@ -2710,7 +2732,8 @@ export interface AutobiographicalConfig {
    * its model changed, once the compression model has refused on every rung
    * that keeps it writing the memory in full. It runs before the split rung
    * and before quarantine, for an L1 and for a merge (after the merge's last
-   * attempt), and only when every answer so far was a refusal: a provider
+   * attempt), and only when every answer so far was a refusal (of a merge's
+   * last attempt, sent for its sources alone, any failure): a provider
    * error, a truncated or empty generation, or an overload is handled as
    * before. Its memory is stored as text alone, without the reasoning blocks
    * of its answer (`responseContent`), which a memory is otherwise replayed
@@ -3228,6 +3251,12 @@ export interface SummaryEntry {
      * hash keys, because they are what the model actually read.
      */
     requestHash: string;
+    /**
+     * The merged summary a recall variant showed as its children, where the
+     * request was refused with it and accepted so. The next refused chunk's
+     * first variant expands it again.
+     */
+    expandedRecallId?: string;
     /**
      * The model that authored this summary: the compression model, or
      * `compressionFallbackModel` where the fallback-model rung wrote it.

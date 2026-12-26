@@ -9,7 +9,7 @@ Target: `@animalabs/context-manager`, primarily `AutobiographicalStrategy.compre
 Autobiographical L1 compression constructs an as-of memory-write request from:
 
 1. the raw identity head;
-2. the current unmerged authored-memory frontier as Context Manager recall pairs;
+2. the current unmerged authored-memory frontier as Context Manager recall pairs, less what a quarantine holds (see What later requests leave out);
 3. uncovered raw middle;
 4. the compression marker;
 5. the raw target chunk;
@@ -72,9 +72,15 @@ From canonical `keptSummaries`, select entries satisfying:
 
 Order candidates deterministically:
 
-1. newest source range first;
-2. then higher level first;
-3. then stable summary ID ordering.
+1. first the one whose expansion the newest memory written by a variant needed
+   (`provenance.expandedRecallId`);
+2. then newest source range first;
+3. then higher level first;
+4. then stable summary ID ordering.
+
+The first rule keeps a merged summary the model refuses within reach of the
+bounded curve once more than `compressionRefusalCurveFallbacks` newer ones
+have merged after it.
 
 This ordering would have tested `L3-458` early in the Mythos incident.
 
@@ -339,6 +345,101 @@ When a family exhausts:
     a ledger edited by hand or damaged holds one; the projection leaves it
     out and names it by its key, where it has one.
 - emit one ops alert for the exhausted key, not one per maintenance tick.
+
+### Asking for a refused merge alone
+
+A merge's request carries the head window and the recalled history before its
+group, so a refusal of it says little about the group: the trigger can stand
+in either. So once an attempt was refused for its content (a refusal by the
+model, or a safety error of its provider), the last of the entry's
+`mergeAttemptLimit` attempts is sent for the sources alone
+(`refusedMergeAsksAlone`): no head, no history, and the summaries themselves
+rather than what is under them, as later requests would recall them.
+
+- If it lands, the group merges, and nothing was wrong with it.
+- If it is refused, the sources are what is refused, and the merge is marked
+  `refusedAlone`.
+- If it fails otherwise (a request too long even so, an answer cut off or
+  empty, an error), it says nothing about the text: the group is quarantined
+  without the mark.
+
+Where the model refused every attempt before it, `compressionFallbackModel`
+has its turn however this one fails, as after a refusal by the model (a policy
+block has its own rule, below). After any other failure, a safety error
+included, that is one call more than where the last attempt, failing so, ended
+the merge.
+
+The attempt alone takes the place of the last one, so it adds none and the limit
+stays a limit. A limit of 1, or a first refusal on the last attempt, leaves no
+room for it: such a group is quarantined without the mark.
+`compressionMergeSourceOnlyFallback` sends the last attempt so whatever the
+earlier ones met.
+
+An attempt that had nothing before its group shows the same where it sends the
+summaries themselves, as each retry of a refused merge does. One refused so is
+marked at once, and its later attempts stay as they were.
+
+A provider's policy block ends the blocked model's attempts, and that model is
+not asked again for the sources alone: the promise not to send it the merge
+again stands. So a merge blocked with no other model to go to is quarantined
+without the mark, unless the blocked request was itself for the sources alone.
+An attempt that is not sent, as when a restart takes away the model it was to
+go to, marks nothing either.
+On the fallback model the attempts, the last one included, go on as above.
+
+### What later requests leave out
+
+What the model refused would be refused again as another request's history, so
+the requests that compress a chunk, merge, or write a transition summary read
+one exclusion set (`requestExclusions`), built once per request:
+
+- the messages of each chunk the compression quarantine holds;
+- each unmerged summary of a merge-quarantine record whose sources were
+  refused alone (`refusedAlone`), with the summaries under it and the
+  messages under those.
+
+Refused means a refusal by the model, or a policy block or safety error of its
+provider. An error, a timeout, an overload, an answer cut off or empty and a
+request too long say nothing about the text, and a refusal with history in the
+request says too little, so the summaries of such a merge stay in the
+requests. A record an older version wrote has no `refusedAlone`, and its
+last outcome doesn't tell what the request carried, so it leaves nothing out
+until `clearMergeQuarantine` has its group tried again.
+
+Where another instance on the store quarantined the same group for a failure
+while this one's call was out, a refusal of the sources alone is added to that
+record.
+
+Being refused and being mergeable are two questions. A record whose group can't
+merge as it stands, as when a message under it is deleted, holds nothing out of
+merges, but its summaries stay out of the requests until each has merged (a
+carry is no merge) or is gone, or the record is cleared; the sweep keeps the
+record until then.
+
+An exclusion wins over a pin, and what a held summary covers stays covered, so
+its messages don't return raw. A merge's own sources, and a chunk's own
+messages, are never left out of its request, an operator's export of a
+quarantined group included. The agent's own context doesn't read the set: it keeps the
+held chunk raw and the refused summary as it is. The summarizer isn't told of the
+gap, as it isn't told of the oldest recall pairs the recall budget drops: a
+note there could end up in the memory it writes. The compression log names the
+summaries left out (`excluded_summary_ids`) in the entry of a chunk's or
+merge's call; a transition summary has no entry there. One this leaves
+nothing to summarize isn't asked for: `generateTransitionSummary` throws, and
+`resetHeadWindow` stores nothing.
+
+A summary an operator holds (`mergeHoldSummaryIds`) was not refused, so it
+stays in the requests, and so do the sources of a merge stopped for its
+topology or lineage, unless the model had refused them alone before.
+
+A record kept only for what it leaves out, when its group can't be retried
+because a summary of it has merged or is gone, keeps the debt report
+`degraded`, but doesn't make it `critical` beside an old uncompressed chunk.
+
+A chunk quarantined because its request carried a refused summary has a request
+of another shape once the record stands, so it is tried again, within the
+shape cap. A merge an earlier release quarantined for its history stays
+quarantined until `clearMergeQuarantine`.
 
 State IDs:
 
