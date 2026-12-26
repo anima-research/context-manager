@@ -431,6 +431,10 @@ A summary an operator holds (`mergeHoldSummaryIds`) was not refused, so it
 stays in the requests, and so do the sources of a merge stopped for its
 topology or lineage, unless the model had refused them alone before.
 
+A record kept only for what it leaves out, when its group can't be retried
+because a summary of it has merged or is gone, keeps the debt report
+`degraded`, but doesn't make it `critical` beside an old uncompressed chunk.
+
 A chunk quarantined because its request carried a refused summary has a request
 of another shape once the record stands, so it is tried again, within the
 shape cap. A merge an earlier release quarantined for its history stays

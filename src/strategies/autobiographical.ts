@@ -11160,7 +11160,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let mergeQuarantinesForEscalation = 0;
       for (const record of this.mergeQuarantine.values()) {
         if (record.lastOutcome === 'topology_violation' && mergeRecordStands(record, (id) => this.summaryById(id))) topologyRefusals++;
-        if (record.lastOutcome !== 'lineage_unverifiable') mergeQuarantinesForEscalation++;
+        const leftover = record.refusedAlone === true && !mergeRecordStands(record, (id) => this.summaryById(id));
+        if (record.lastOutcome !== 'lineage_unverifiable' && !leftover) mergeQuarantinesForEscalation++;
       }
       const mints = this.summaries
         .map((s) => s.created)

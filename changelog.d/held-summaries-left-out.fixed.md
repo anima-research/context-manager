@@ -25,7 +25,8 @@
     also where its group can no longer merge as it stands, as after a host
     deletes a message under it. So such a record now stays until none of its
     summaries is left unmerged; before, it went once one of them had merged
-    or was gone.
+    or was gone. A record that stays only for this keeps the debt report
+    `degraded`, not `critical`.
   - Where this leaves a transition summary nothing to summarize,
     `generateTransitionSummary()` makes no call and returns an empty string.
 - A chunk refused with its history first retries with the merged summary

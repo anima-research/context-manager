@@ -471,6 +471,26 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     await fx.close();
   });
 
+  it('a record kept only for what requests leave out makes health degraded, and never critical beside an old chunk', async () => {
+    const fx = await Fixture.grown('health');
+    const l1s = fx.inOrder(1);
+    await fx.refusedMerge(2, l1s.slice(1, 3));
+    const [record] = fx.strategy.records();
+    fx.add(6);
+    await quietly(() => fx.manager.compile());
+    const later = Date.now() + 7 * 60 * 60 * 1000;
+    const state = (): string => fx.strategy.getCompressionDebt(later).state;
+    assert.equal(state(), 'critical', 'control: a record that holds its group');
+    fx.strategy.persistQuarantine([]);
+    assert.equal(state(), 'degraded', 'control: the old chunk alone');
+    fx.strategy.carryUp(l1s[1]!);
+    fx.strategy.persistQuarantine([record!]);
+    assert.deepEqual(fx.strategy.heldIds(), [], 'premise: the record holds nothing');
+    assert.equal(state(), 'degraded');
+    assert.equal(fx.strategy.getCompressionDebt(Date.now()).state, 'degraded', 'and it still counts');
+    await fx.close();
+  });
+
   it("a head window over a held summary: the merge's log claims no recall of its messages", async () => {
     const written = await Fixture.grown('merge-head');
     const l1s = written.inOrder(1);
