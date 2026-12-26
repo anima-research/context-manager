@@ -28,7 +28,8 @@
     or was gone. A record that stays only for this keeps the debt report
     `degraded`, not `critical`.
   - Where this leaves a transition summary nothing to summarize,
-    `generateTransitionSummary()` makes no call and returns an empty string.
+    `generateTransitionSummary()` makes no call and throws, so
+    `resetHeadWindow()` without a text stores nothing.
 - A chunk refused with its history first retries with the merged summary
   shown as its children that got an earlier chunk past a refusal
   (`provenance.expandedRecallId`), and then with the newest ones, as before.

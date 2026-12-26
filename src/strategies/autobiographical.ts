@@ -21975,7 +21975,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * Generate a transition summary from the current head window + top summaries.
-   * Used when `/newtopic` is called without explicit context. Empty, with no
+   * Used when `/newtopic` is called without explicit context. Throws, with no
    * call made, where leaving out a refused merge's summaries leaves nothing.
    */
   async generateTransitionSummary(ctx: StrategyContext): Promise<string> {
@@ -21987,8 +21987,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const messages = ctx.messageStore.getAll();
     const headStart = this.getHeadWindowStartIndex(ctx.messageStore);
     const headEnd = Math.min(this.getHeadWindowEnd(ctx.messageStore), this.holdBoundary(ctx.messageStore));
-    const { messageIds: held, summaryIds: heldSummaryIds } = this.requestExclusions(this.quarantinedChunkSources());
-    const headMessages = messages.slice(headStart, headEnd).filter((m) => !held.has(m.id));
+    const chunkSources = this.quarantinedChunkSources();
+    const { messageIds: held, summaryIds: heldSummaryIds } = this.requestExclusions(chunkSources);
+    const headRange = messages.slice(headStart, headEnd);
+    const headMessages = headRange.filter((m) => !held.has(m.id));
 
     // Format head content, truncated to ~2000 tokens (~8000 chars)
     const MAX_HEAD_CHARS = 8000;
@@ -22015,15 +22017,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Gather top summaries for broader context
     // A carried entry repeats the text of the summary it carries, so it
     // isn't one of these.
-    const topSummaries = this.summaries
-      .filter(s => s.level >= 2 && !carriesItsSource(s) && !heldSummaryIds.has(s.id))
+    const upper = this.summaries.filter(s => s.level >= 2 && !carriesItsSource(s));
+    const topSummaries = upper
+      .filter(s => !heldSummaryIds.has(s.id))
       .slice(-3)
       .map(s => s.content)
       .join('\n\n---\n\n');
 
-    if (!headContent && !topSummaries && heldSummaryIds.size > 0) {
-      this.diag.warn('[autobiographical] transition summary not asked for: with the summaries of a refused merge left out, there is nothing to summarize');
-      return '';
+    if (!headContent && !topSummaries) {
+      const quarantined = this.quarantinedMessageIds(chunkSources);
+      if (upper.length > 0 || headRange.some((m) => held.has(m.id) && !quarantined.has(m.id))) {
+        throw new Error('No transition summary was asked for: the summarizer refused the only history there is to summarize. Give the transition text yourself, or clear the merge quarantine first');
+      }
     }
 
     const instruction = compressionInstruction(this.config.compressionInstructions, 'transition', {

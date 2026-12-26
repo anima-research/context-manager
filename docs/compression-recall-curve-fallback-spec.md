@@ -425,7 +425,8 @@ gap, as it isn't told of the oldest recall pairs the recall budget drops: a
 note there could end up in the memory it writes. The compression log names the
 summaries left out (`excluded_summary_ids`) in the entry of a chunk's or
 merge's call; a transition summary has no entry there. One this leaves
-nothing to summarize isn't asked for, and is empty.
+nothing to summarize isn't asked for: `generateTransitionSummary` throws, and
+`resetHeadWindow` stores nothing.
 
 A summary an operator holds (`mergeHoldSummaryIds`) was not refused, so it
 stays in the requests, and so do the sources of a merge stopped for its

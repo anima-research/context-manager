@@ -454,20 +454,41 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     await fx.close();
   });
 
-  it('a transition summary with nothing left to summarize is not asked for, and is empty', async () => {
+  it('a transition summary with nothing left to summarize is not asked for, and stores nothing', async () => {
     const fx = await Fixture.grown('transition');
     const l1s = fx.inOrder(1);
     await fx.merge(2, l1s.slice(0, 2));
     await fx.merge(2, l1s.slice(2, 4));
     await fx.refusedMerge(3, fx.inOrder(2));
     const asked = fx.sent.length;
-    const { result: summary, lines } = await quietly(() => fx.manager.generateTransitionSummary());
-    assert.deepEqual({ summary, calls: fx.sent.length - asked }, { summary: '', calls: 0 });
-    assert.ok(lines.some((line) => line.includes('transition summary not asked for')), 'and the log says so');
+    const stored = fx.ctx.messageStore.getAll().length;
+    await quietly(() => assert.rejects(fx.manager.generateTransitionSummary(), /No transition summary was asked for/));
+    await quietly(() => assert.rejects(fx.manager.resetHeadWindow(), /No transition summary was asked for/));
+    assert.deepEqual({ calls: fx.sent.length - asked, stored: fx.ctx.messageStore.getAll().length - stored }, { calls: 0, stored: 0 });
 
     fx.strategy.persistQuarantine([]);
     await quietly(() => fx.manager.generateTransitionSummary());
     assert.deepEqual(fx.sent.slice(asked).map((request) => request.kind), ['transition'], 'control: with the record gone it is asked');
+    await fx.close();
+  });
+
+  it('a transition summary a refused merge takes nothing from is asked for as before', async () => {
+    const fx = await Fixture.grown('transition-l1s');
+    await fx.refusedMerge(2, fx.inOrder(1).slice(1, 3));
+    const asked = fx.sent.length;
+    const { result: summary } = await quietly(() => fx.manager.generateTransitionSummary());
+    assert.deepEqual(fx.sent.slice(asked).map((request) => request.kind), ['transition']);
+    assert.notEqual(summary, '');
+    await fx.close();
+  });
+
+  it('a transition summary whose head window lies under a refused merge is not asked for', async () => {
+    const written = await Fixture.grown('transition-head');
+    await written.refusedMerge(2, written.inOrder(1).slice(0, 4));
+    const fx = await reopened(written, { headWindowTokens: 100 });
+    const asked = fx.sent.length;
+    await quietly(() => assert.rejects(fx.manager.generateTransitionSummary(), /No transition summary was asked for/));
+    assert.equal(fx.sent.length, asked);
     await fx.close();
   });
 
