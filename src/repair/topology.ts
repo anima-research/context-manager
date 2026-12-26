@@ -90,7 +90,7 @@ export interface RepairInputs {
    * list of ids) holds nothing, as the loader leaves it out; so does a queue
    * entry whose sources aren't a list of ids.
    */
-  mergeQuarantine?: ReadonlyArray<{ key: string; level: number; sourceIds: string[]; lastOutcome?: string }> | null;
+  mergeQuarantine?: ReadonlyArray<{ key: string; level: number; sourceIds: string[]; lastOutcome?: string; narrowed?: boolean }> | null;
   /**
    * The ids of the chunk records an active compression quarantine record
    * names (the strategy's compressionQuarantineHolds, over the ids of each
