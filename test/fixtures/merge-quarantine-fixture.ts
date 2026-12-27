@@ -38,7 +38,7 @@ export const FOLDING_MODES: ReadonlyArray<readonly [name: string, config: Record
 
 export interface Probe extends AutobiographicalStrategy {
   readonly all: SummaryEntry[];
-  readonly queue: Array<{ level: number; sourceIds: string[] }>;
+  readonly queue: Array<{ level: number; sourceIds: string[]; refusedRun?: string }>;
   readonly waiting: number;
   chunkList(): Chunk[];
   heldIds(): string[];
@@ -57,7 +57,7 @@ export type ProbeClass = new (config: never) => Probe;
 function probe<T extends new (...args: any[]) => AutobiographicalStrategy>(Strategy: T) {
   return class extends Strategy {
     get all(): SummaryEntry[] { return this.summaries; }
-    get queue(): Array<{ level: number; sourceIds: string[] }> { return this.mergeQueue; }
+    get queue(): Array<{ level: number; sourceIds: string[]; refusedRun?: string }> { return this.mergeQueue; }
     get waiting(): number { return this.compressionQueue.length; }
     chunkList(): Chunk[] { return this.chunks; }
     heldIds(): string[] { return [...this.mergeHeldSourceIds()].sort(); }
@@ -80,7 +80,7 @@ function probe<T extends new (...args: any[]) => AutobiographicalStrategy>(Strat
 export const Autobiographical: ProbeClass = probe(AutobiographicalStrategy);
 export const Knowledge: ProbeClass = probe(KnowledgeStrategy);
 
-export interface Sent { kind: 'chunk' | 'merge' | 'transition'; text: string; model?: string }
+export interface Sent { kind: 'chunk' | 'merge' | 'transition'; text: string; wide: string; model?: string }
 
 export const answer = (stopReason: string, content: unknown[] = []): unknown => ({ content, stopReason, usage: { inputTokens: 100, outputTokens: 1 } });
 export const failure = (fields: Record<string, unknown>): Error => Object.assign(new Error('zz provider failure'), fields);
@@ -90,12 +90,12 @@ function summarizer() {
   const sent: Sent[] = [];
   const state = { refuse: (_request: Sent): boolean => false, respond: (_request: Sent): unknown => undefined, refused: 0, answered: 0 };
   const membrane = {
-    complete: async (request: { messages: Array<{ content: ContentBlock[] }>; config?: { model?: string } }) => {
+    complete: async (request: { messages: Array<{ content: ContentBlock[] }>; system?: unknown; tools?: unknown; config?: { model?: string } }) => {
       const blocks = request.messages.flatMap((m) => m.content.map((b) => JSON.stringify(b)));
       const text = blocks.join('\n');
       const opening = blocks.findIndex((b) => b.includes('You will soon form a new memory'));
       const kind = opening >= 0 ? 'chunk' : /You have just reviewed|Please consolidate/.test(text) ? 'merge' : 'transition';
-      const entry: Sent = { kind, text, model: request.config?.model };
+      const entry: Sent = { kind, text, wide: JSON.stringify([request.system, request.tools]), model: request.config?.model };
       sent.push(entry);
       const other = state.respond(entry);
       if (other instanceof Error) throw other;
@@ -146,6 +146,15 @@ export class Fixture {
     const { membrane, sent, state } = summarizer();
     const { result: manager } = await quietly(() => ContextManager.open({ path, strategy, membrane }));
     return new Fixture(path, strategy, manager, sent, state);
+  }
+
+  static async beside(other: Fixture, config: Record<string, unknown> = {}): Promise<Fixture> {
+    const strategy = new Autobiographical({ ...CONFIG, ...config } as never);
+    const { membrane, sent, state } = summarizer();
+    const { result: manager } = await quietly(() => ContextManager.open({ store: other.manager.getStore(), strategy, membrane }));
+    const fx = new Fixture(other.path, strategy, manager, sent, state);
+    fx.added = other.added;
+    return fx;
   }
 
   static async grown(name: string, config: Record<string, unknown> = {}, Strategy: ProbeClass = Autobiographical, messages = 24): Promise<Fixture> {

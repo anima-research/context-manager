@@ -388,6 +388,65 @@ An attempt that is not sent, as when a restart takes away the model it was to
 go to, marks nothing either.
 On the fallback model the attempts, the last one included, go on as above.
 
+### Trying a refused group again
+
+The attempt alone still carries what every merge request carries: the system
+prompt, the tool list, the merge instruction and the identity reminder. A
+trigger there, or a spell in which the model refuses everything, gets healthy
+groups marked too. So the mark is provisional, and a marked group is tried
+alone again (`queueRefusedRetry`). For each model it was asked on, the record
+keeps in `triedAlone` a hash of those parts as they were last sent, how many
+tries it had there, and whether the last one followed a landing. A try is due:
+
+- **after a merge lands on `compressionModel`**, unless the group's last try on
+  that model followed a landing too and carried the same parts;
+- **without a landing**, if the group hasn't been tried again on the current
+  model yet, and wasn't refused there with the current parts. So a change of
+  the model or the parts makes one try due for each such group. After a
+  restart, a prompt or tools not set yet count as a change.
+
+Of the groups due, the one with the fewest tries goes first, the oldest record
+among equals. One try waits in a store at a time. A landing queues one try. If
+that lands too, the next follows; if not, the others wait for the next landing,
+and the group just tried now stands behind those tried less. The tries due
+without a landing follow one another, refused or not.
+
+**The bound:** a marked group gets at most three tries on a model
+(`CHUNK_QUARANTINE_SHAPE_CAP`), only the first of them without a merge having
+landed before it, and one refusal ends a try. That holds however often the
+tools, the prompt or the model change. A spell in which no merge lands uses up
+the first at most, which leaves two for after it. If a second spell meets a try
+that followed a landing, later landings bring no other while the parts stay the
+same, and a healthy group stays out until something changes or the record is
+cleared. Past the three, another model
+or `clearMergeQuarantine` tries the group again. Two managers that send the
+same try at the same moment both make the call.
+
+A try is an entry of the merge queue that names its record (`refusedRun`). The
+record stands until the try lands, so the group stays out of later requests and
+out of other merges, and a try that never runs changes nothing. It survives a
+restart; an older version drops it without a call. It takes its turn as any
+merge does. If it is no longer due by then, as when the model has changed to
+one where the group had its three, it is dropped unsent.
+
+- If it lands, the group has merged and the record goes.
+- One refusal, or a safety error, decides it, and the mark stands.
+  `compressionFallbackModel` gets no turn, after a policy block either.
+- An outage or an overload keeps it queued, as any merge, and counts for
+  nothing.
+- An answer cut off or empty, or another error, counts toward
+  `mergeAttemptLimit`; then the mark stands and the try is spent.
+
+A try counts for the model that was last asked in it, not for the one it was
+queued for. A policy block uses up the group's tries on the model it came from,
+so such a group is only tried on another `compressionModel`. A merge the
+fallback model wrote is no landing here. A record without `triedAlone`, marked
+by an earlier head of #553, counts as not tried yet, so its try is due at once.
+
+A tick reads the store's messages for this only when a try is due and none
+waits. Where no group that is due can be tried, as under an operator's hold, it
+looks again after the next landing or change.
+
 ### What later requests leave out
 
 What the model refused would be refused again as another request's history, so
@@ -397,7 +456,8 @@ one exclusion set (`requestExclusions`), built once per request:
 - the messages of each chunk the compression quarantine holds;
 - each unmerged summary of a merge-quarantine record whose sources were
   refused alone (`refusedAlone`), with the summaries under it and the
-  messages under those.
+  messages under those. A later try can still merge it (Trying a refused group
+  again).
 
 Refused means a refusal by the model, or a policy block or safety error of its
 provider. An error, a timeout, an overload, an answer cut off or empty and a
@@ -415,7 +475,7 @@ Being refused and being mergeable are two questions. A record whose group can't
 merge as it stands, as when a message under it is deleted, holds nothing out of
 merges, but its summaries stay out of the requests until each has merged (a
 carry is no merge) or is gone, or the record is cleared; the sweep keeps the
-record until then.
+record until then. Such a group can't be tried again.
 
 An exclusion wins over a pin, and what a held summary covers stays covered, so
 its messages don't return raw. A merge's own sources, and a chunk's own

@@ -15,6 +15,18 @@
     show one of those raw. The agent's own context doesn't change. The
     request says nothing of the gap; the compression log's entry for a
     chunk's or merge's call names the summaries (`excluded_summary_ids`).
+  - The request for the summaries alone still carries the system prompt, the
+    tools and the merge instruction, so a trigger there, or a spell of
+    refusals, marks healthy groups too. The mark is therefore provisional: a
+    group is tried alone again after a later merge lands on
+    `compressionModel` or, the first time, when that model or those parts
+    change. The group tried least goes first. If its try lands, the group has
+    merged and its record goes. If it is refused, the mark stands. A group
+    gets at most three such tries on a model, whatever keeps changing, and one
+    refusal ends a try. Once a try that followed a landing is refused, later
+    landings don't bring another until that model or those parts change; if
+    none does, the group stays out until its record is cleared.
+    `compressionFallbackModel` isn't asked in these tries.
   - Refused means a refusal by the model, or a policy block or safety error
     of its provider. The summaries of a merge that failed otherwise, or was
     refused only with history in its request, stay in the requests, and so

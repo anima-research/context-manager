@@ -528,7 +528,7 @@ describe('fallback-model rung: merges', () => {
       assert.deepEqual(parent.sourceIds, ['L1-102', 'L1-103']);
       assert.equal(parent.provenance?.model, OWN);
       await fx.tick(2);
-      assert.equal(mock.calls.length, 5, `${name}: decided, so the fallback model is not asked again`);
+      assert.deepEqual(mock.models(), [OWN, OWN, OWN, OTHER, OWN, OWN], `${name}: once that merge landed, the compression model is asked for the group once more, and the fallback model is not`);
       await fx.manager.close();
     }
   });
