@@ -433,7 +433,7 @@ stays in the requests, and so do the sources of a merge stopped for its
 topology or lineage, unless the model had refused them alone before.
 
 A record kept only for what it leaves out, when its group can't be retried
-because a summary of it has merged or is gone, keeps the debt report
+because a summary of it has merged or is gone, or a message under one is, keeps the debt report
 `degraded`, but doesn't make it `critical` beside an old uncompressed chunk.
 
 A chunk quarantined because its request carried a refused summary has a request

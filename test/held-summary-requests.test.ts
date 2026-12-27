@@ -512,6 +512,18 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     await fx.close();
   });
 
+  it('nor does a record of a group that lost a message under it make health critical', async () => {
+    const fx = await Fixture.grown('health-deleted', {}, Autobiographical, 33);
+    const group = fx.inOrder(1).slice(1, 4);
+    await fx.refusedMerge(2, group);
+    await quietly(() => { fx.manager.removeMessage(group[0]!.sourceIds[0]!); return fx.manager.compile(); });
+    fx.add(6);
+    await quietly(() => fx.manager.compile());
+    assert.deepEqual(fx.strategy.heldIds(), [], 'premise: the record holds nothing');
+    assert.equal(fx.strategy.getCompressionDebt(Date.now() + 7 * 60 * 60 * 1000).state, 'degraded');
+    await fx.close();
+  });
+
   it("a head window over a held summary: the merge's log claims no recall of its messages", async () => {
     const written = await Fixture.grown('merge-head');
     const l1s = written.inOrder(1);

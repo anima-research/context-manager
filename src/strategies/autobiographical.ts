@@ -11043,7 +11043,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * their ages decide the state above.
    * - `critical` — the oldest pending chunk has waited > 6h AND there is a
    *                quarantine or a 5+ chunk backlog: the organ is not
-   *                recovering on its own; an operator is needed. Also while
+   *                recovering on its own; an operator is needed. A merge
+   *                record doesn't count for this where its lineage couldn't
+   *                be verified, or where it holds nothing out of merges and
+   *                stays only for what requests leave out. Also while
    *                the load-time audit found crossed ownership, or a merge
    *                group stands in the merge quarantine because merging it
    *                would have minted a crossed node (`topologyRefusals`).
@@ -11158,9 +11161,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // quarantine until the sweep removes it, as every record does.
       let topologyRefusals = 0;
       let mergeQuarantinesForEscalation = 0;
+      const position = this.mergePositionIndex();
       for (const record of this.mergeQuarantine.values()) {
         if (record.lastOutcome === 'topology_violation' && mergeRecordStands(record, (id) => this.summaryById(id))) topologyRefusals++;
-        const leftover = record.refusedAlone === true && !mergeRecordStands(record, (id) => this.summaryById(id));
+        const leftover = record.refusedAlone === true && !(isMergeAuthorizationRefusal(record.lastOutcome)
+          ? mergeRecordStands(record, (id) => this.summaryById(id)) : this.mergeRecordHolds(record, position));
         if (record.lastOutcome !== 'lineage_unverifiable' && !leftover) mergeQuarantinesForEscalation++;
       }
       const mints = this.summaries
