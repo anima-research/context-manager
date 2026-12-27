@@ -5358,7 +5358,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // normally appends synchronously before it enters the local mirror.
     const byId = this.persistedCanonicalSummariesById();
     const position = new Map(allMessages.map((message, index) => [message.id, index]));
-    const lastExpanded = this.summaries.filter((summary) => summary.provenance?.expandedRecallId !== undefined).at(-1)?.provenance?.expandedRecallId;
+    const expanded = this.summaries.filter((summary) => summary.provenance?.expandedRecallId !== undefined && !carriesItsSource(summary)).at(-1);
+    const lastExpanded = expanded && unmergedForm(expanded.provenance!.expandedRecallId!, (id) => byId.get(id))?.id;
     const orderedParents = keptSummaries
       .map((summary) => byId.get(summary.id))
       .filter((summary): summary is SummaryEntry => !!summary && summary.level > 1)
@@ -5373,7 +5374,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     const variants: RecallCurveVariant[] = [];
     for (const parent of orderedParents) {
-      const directChildren = parent.sourceIds.map((id) => byId.get(id));
+      let written = parent;
+      while (carriesItsSource(written) && byId.has(written.carriedFrom!)) written = byId.get(written.carriedFrom!)!;
+      const directChildren = written.sourceIds.map((id) => byId.get(id));
       if (directChildren.some((child) => !child || !child.content || !child.content.trim())) continue;
       if (directChildren.some((child) => child!.level !== parent.sourceLevel)) continue;
       const children = (directChildren as SummaryEntry[]).sort((a, b) => {

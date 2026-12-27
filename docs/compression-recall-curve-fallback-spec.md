@@ -73,7 +73,8 @@ From canonical `keptSummaries`, select entries satisfying:
 Order candidates deterministically:
 
 1. first the one whose expansion the newest memory written by a variant needed
-   (`provenance.expandedRecallId`);
+   (`provenance.expandedRecallId`), or the summary that carries it since; a
+   carried summary is shown as the children of the one it carries;
 2. then newest source range first;
 3. then higher level first;
 4. then stable summary ID ordering.

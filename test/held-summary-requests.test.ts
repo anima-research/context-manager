@@ -350,6 +350,30 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     }
     assert.equal(fx.inOrder(2).length, 3, 'premise: newer merges landed');
     assert.equal((await landed()).provenance?.expandedRecallId, trigger!.id);
+    const carry = fx.strategy.carryUp(trigger!);
+    assert.equal((await landed()).provenance?.expandedRecallId, carry.id, 'carried up a level, it is still shown as its children');
+    await fx.close();
+  });
+
+  it('a carry of an older memory does not say what a refused chunk expands first', async () => {
+    const fx = await Fixture.grown('rescue-carry', { compressionRefusalCurveFallbacks: 2 }, Autobiographical, 40);
+    const l1s = fx.inOrder(1);
+    await fx.merge(2, l1s.slice(0, 2));
+    await fx.merge(2, l1s.slice(2, 4));
+    const l2s = fx.inOrder(2);
+    const written: SummaryEntry[] = [];
+    const refusedFor = async (trigger: SummaryEntry): Promise<number> => {
+      fx.state.refuse = (request) => request.text.includes(first(trigger));
+      const before = fx.sent.length;
+      await fx.grow(4);
+      written.push(fx.strategy.all.at(-1)!);
+      assert.equal(written.at(-1)!.provenance?.expandedRecallId, trigger.id);
+      return fx.sent.length - before - 1;
+    };
+    await refusedFor(l2s[1]!);
+    await refusedFor(l2s[0]!);
+    fx.strategy.carryUp(written[0]!);
+    assert.equal(await refusedFor(l2s[0]!), 1, 'the first retry expands what the last chunk needed');
     await fx.close();
   });
 

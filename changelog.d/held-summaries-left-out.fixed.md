@@ -34,6 +34,8 @@
   shown as its children that got an earlier chunk past a refusal
   (`provenance.expandedRecallId`), and then with the newest ones, as before.
   Otherwise such a summary was out of reach once three newer ones had merged.
+  A summary carried up a level (`carryStrandedSummaries`) is shown as the
+  children of the one it carries, no longer as that one, whose text is the same.
 - The summaries are left out once their own merge is quarantined. Until
   then later chunks still recall them. Without `compressionSourceOnlyFallback`
   or `compressionSourceOnly`, those chunks can all be refused and quarantined before
