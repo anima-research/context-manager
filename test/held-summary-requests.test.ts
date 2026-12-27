@@ -486,7 +486,7 @@ describe('a summary a merge-quarantine record holds, and the requests after it',
     await fx.refusedMerge(3, fx.inOrder(2));
     const asked = fx.sent.length;
     const stored = fx.ctx.messageStore.getAll().length;
-    await quietly(() => assert.rejects(fx.manager.generateTransitionSummary(), /No transition summary was asked for/));
+    await quietly(() => assert.rejects(fx.manager.generateTransitionSummary(), /No transition summary was asked for: .* pass the transition text yourself/));
     await quietly(() => assert.rejects(fx.manager.resetHeadWindow(), /No transition summary was asked for/));
     assert.deepEqual({ calls: fx.sent.length - asked, stored: fx.ctx.messageStore.getAll().length - stored }, { calls: 0, stored: 0 });
 

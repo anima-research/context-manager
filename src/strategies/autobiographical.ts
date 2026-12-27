@@ -22035,7 +22035,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!headContent && !topSummaries) {
       const quarantined = this.quarantinedMessageIds(chunkSources);
       if (upper.length > 0 || headRange.some((m) => held.has(m.id) && !quarantined.has(m.id))) {
-        throw new Error('No transition summary was asked for: the summarizer refused the only history there is to summarize. Give the transition text yourself, or clear the merge quarantine first');
+        throw new Error('No transition summary was asked for: the head window and the higher-level summaries are all left out as refused; pass the transition text yourself');
       }
     }
 
