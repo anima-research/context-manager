@@ -1,0 +1,141 @@
+import type { StoredMessage } from '../../src/index.js';
+import type { TurnRecord } from './strategy-runner.js';
+import {
+  has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady,
+  type Call, type Invariant, type Step, type StoreView, type Violation,
+} from './sweep-view.js';
+
+const TOP_LEVEL = 3;
+const UNFINISHED = 'it overlaps the summary of an unfinished call';
+
+function whyRefused(view: StoreView, { record, turn, all, asked }: Call): string {
+  const step = view.steps[turn.turnIndex]!;
+  const history = turn.stored.filter((r) => partsOf(r).some((p) => shownRaw(p, all) === 'raw' && !(asked && shownRaw(p, asked) === 'raw')));
+  const size = sizeOf(record.inputMessages);
+  if (size > SUMMARIZER_LIMIT) {
+    const isTooLongFor = (test: (row: StoredMessage) => boolean): boolean =>
+      size - history.filter(test).reduce((sum, r) => sum + sizeOf(r.content), 0) <= SUMMARIZER_LIMIT;
+    if (isTooLongFor((r) => step.pinned.has(r))) return 'its request is too long with the pinned messages in it';
+    if (isTooLongFor((r) => wasInHead(step, r))) return 'its request is too long with the head window in it';
+    return `its request is too long${isTooLongFor((r) => isInOverlappingChunk(view, turn, r)) ? ' with a chunk in it that overlaps the summary of an unfinished call' : ''}`;
+  }
+  if (!record.refused) return 'it was answered, and nothing was kept';
+  const before = view.steps[turn.turnIndex - 1]?.turn.snapshot;
+  const memory = turn.snapshot.summaries.find((s) => isRefusable(s.content) && all.memories.has(memoryIn(s.content)));
+  if (memory) return `its request recalls a refused summary${before?.heldMerges.some((held) => held.includes(memory.id)) ? ' that a merge record holds' : ''}`;
+  const refused = history.find((r) => isRefusable(r.content));
+  if (!refused) return 'its request was refused for nothing in it';
+  if (!view.now.turn.stored.includes(refused)) return 'the refused message in its request is gone, and it is not tried again';
+  if (step.pinned.has(refused)) return 'its request carries a refused message under a pin';
+  const isLoose = !turn.snapshot.chunks.some((c) => c.messageIds.includes(refused.id));
+  if (wasInHead(step, refused) || (isLoose && view.steps.some((earlier) => wasInHead(earlier, refused)))) return 'its request carries a refused message in the head window';
+  if (isLoose) return 'its request carries a refused message that no chunk holds';
+  return `its request carries a refused chunk${isInOverlappingChunk(view, turn, refused) ? ' that overlaps the summary of an unfinished call' : ''}`;
+}
+
+function isInOverlappingChunk(view: StoreView, turn: TurnRecord, row: StoredMessage): boolean {
+  const chunk = turn.snapshot.chunks.find((c) => c.messageIds.includes(row.id));
+  return chunk !== undefined && overlap(view, chunk.messageIds.map((id) => view.rows.get(id)!)) === UNFINISHED;
+}
+
+function overlap(view: StoreView, rows: readonly StoredMessage[]): string | undefined {
+  const { owners, unitOf } = view.now;
+  const owned = rows.map((r) => (owners.get(r.id)?.startsWith('L') ? owners.get(r.id) : undefined));
+  const at = owned.findIndex((owner, i) => owner !== undefined && i + 1 < rows.length && owned[i + 1] !== owner);
+  if (at < 0) return undefined;
+  const [a, b] = [rows[at]!, rows[at + 1]!];
+  return view.store.mode.startsWith('knowledge') && unitOf.get(a) !== undefined && unitOf.get(a) === unitOf.get(b) && !wasReady(view, a, b)
+    ? UNFINISHED : 'it overlaps a summary';
+}
+
+function stuckChunks(view: StoreView, kept: ReadonlySet<string>): Violation[] {
+  const { turn, unitOf, owners } = view.now;
+  const stored = new Set(turn.stored);
+  const isKept = (r: StoredMessage): boolean => partsOf(r).some((p) => kept.has(p.key));
+  return turn.idleBeforeCompile!.chunks.flatMap(({ messageIds, compressed }) => {
+    const rows = messageIds.flatMap((id) => view.rows.get(id) ?? []).filter((r) => stored.has(r));
+    const lacking = rows.filter((r) => {
+      const call = unitOf.get(r)?.rows[0];
+      const isParted = has(r, 'result') && call !== undefined && (!rows.includes(call) || owners.get(call.id) !== owners.get(r.id));
+      return !isParted && !isKept(r);
+    });
+    if (lacking.length === 0) return [];
+    const as = (kind: string): Violation[] => [{ tracker: '#456', kind, detail: `messages ${idsOf(rows)}` }];
+    if (compressed) return as('a chunk counts as compressed, and no memory holds it');
+    const overlaps = overlap(view, rows);
+    if (overlaps) return as(`a chunk stays raw: ${overlaps}`);
+    const call = view.calls.filter(({ asked }) => asked && rows.some((r) => partsOf(r).some((p) => shownRaw(p, asked) === 'raw'))).at(-1);
+    if (!call) return as('a chunk stays raw: it was never asked for');
+    return isRefusable(call.asked!.text) || isRefusable([...call.asked!.answered.values()]) || call.askedSize > SUMMARIZER_LIMIT
+      ? [] : as(`a chunk stays raw: ${whyRefused(view, call)}`);
+  });
+}
+
+function unchunked(view: StoreView): Violation[] {
+  const { turn: { stored, storedTokens, idleBeforeCompile }, unitOf, pinned } = view.now;
+  const owned = new Set(idleBeforeCompile!.chunks.flatMap((c) => c.messageIds));
+  let recent = stored.length;
+  for (let sum = 0; recent > 0 && sum <= RECENT_TOKENS;) sum += storedTokens[--recent]!;
+  const unit = unitOf.get(stored[recent]!);
+  if (unit) recent = stored.indexOf(unit.rows[0]!);
+  let run: StoredMessage[] = [];
+  for (const [i, row] of stored.slice(0, recent).entries()) {
+    run = owned.has(row.id) || pinned.has(row) || inHead(view.now, i) ? [] : [...run, row];
+    if (isFullChunk(run) && !has(row, 'call')) {
+      return [{ tracker: '#456', kind: 'old messages are in no chunk', detail: `messages ${idsOf(run)}` }];
+    }
+  }
+  return [];
+}
+
+function heldMerges(view: StoreView): Violation[] {
+  const { turn: { idleBeforeCompile, stored } } = view.now;
+  const summaries = new Map(idleBeforeCompile!.summaries.map((s) => [s.id, s]));
+  const isStored = new Set(stored.map((r) => r.id));
+  const under = leavesUnder(idleBeforeCompile!.summaries);
+  return idleBeforeCompile!.heldMerges.flatMap((held) => {
+    const sources = held.flatMap((id) => summaries.get(id) ?? []);
+    const sent = sources.flatMap((s) => (s.level === 1 ? [] : s.sourceIds.map((id) => summaries.get(id)?.content ?? '')));
+    if (sources.length < held.length || isRefusable(sent)) return [];
+    if (held.flatMap(under).some((id) => !isStored.has(id))) return [];
+    const parts = [...view.folded({ memories: sources.map((s) => memoryIn(s.content)) })];
+    const byKey = new Map(stored.flatMap(partsOf).map((p) => [p.key, p]));
+    const end = Math.max(...stored.map((r, i) => (partsOf(r).some((p) => parts.includes(p.key)) ? i : -1)));
+    const later = stored.slice(end + 1).flatMap(partsOf);
+    const call = view.calls.filter(({ record, asked, all }) => {
+      if (view.made.has(record.callIndex)) return false;
+      const folded = view.folded(all);
+      const isIn = (part: (typeof later)[number]): boolean => folded.has(part.key) || shownRaw(part, all) === 'raw';
+      return !asked && !later.some(isIn) && parts.every((key) => !byKey.has(key) || isIn(byKey.get(key)!));
+    }).at(-1);
+    if (call && sources.some((s) => isRefusable(s.content) && call.all.memories.has(memoryIn(s.content)))) return [];
+    return [{ tracker: '#456', kind: `a merge is held: ${call ? whyRefused(view, call) : 'it was never asked for'}`, detail: held.join(',') }];
+  });
+}
+
+function unmerged(view: StoreView): Violation[] {
+  const { stored, idleBeforeCompile } = view.now.turn;
+  const { summaries, heldMerges: held } = idleBeforeCompile!;
+  const at = new Map(stored.map((r, i) => [r.id, i]));
+  const under = leavesUnder(summaries);
+  const free = summaries.filter((s) => !s.parentId && s.level < TOP_LEVEL && !held.flat().includes(s.id)).map(({ id, level }) => {
+    const rows = under(id).map((row) => at.get(row) ?? NaN);
+    return { id, level, first: Math.min(...rows), last: Math.max(...rows), count: rows.length };
+  }).filter(({ first, last, count }) => last - first + 1 === count).sort((a, b) => a.first - b.first);
+  const isNext = (i: number): boolean => free[i + 1]?.level === free[i]!.level && free[i + 1]!.first === free[i]!.last + 1;
+  return free.flatMap(({ id }, i) => (i + 2 < free.length && isNext(i) && isNext(i + 1)
+    ? [{ tracker: '#456', kind: 'summaries side by side are never merged', detail: `from ${id}` }] : []));
+}
+
+const stuckAt = new WeakMap<Step, Violation[]>();
+
+export const everyLaterChunkCompresses: Invariant = (view, last) => {
+  const { turn, calls } = view.now;
+  if (last && !turn.idleBeforeCompile) return [{ tracker: '#456', kind: 'the lane never goes idle', detail: 'calls to spare, and more to make' }];
+  if (!turn.idleBeforeCompile || !turn.windows) return [];
+  const stuck = [...stuckChunks(view, view.kept()), ...unchunked(view), ...heldMerges(view), ...unmerged(view)];
+  stuckAt.set(view.now, stuck);
+  if (calls.length > 0) return [];
+  const earlier = new Set((stuckAt.get(view.steps.at(-2)!) ?? []).map(({ kind, detail }) => `${kind} ${detail}`));
+  return stuck.filter(({ kind, detail }) => earlier.has(`${kind} ${detail}`));
+};

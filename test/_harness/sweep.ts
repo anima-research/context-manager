@@ -1,0 +1,223 @@
+import { accessSync, constants } from 'node:fs';
+
+import { MembraneError, type ContentBlock } from '@animalabs/membrane';
+import {
+  AutobiographicalStrategy, KnowledgeStrategy, PassthroughStrategy, WindowedPassthroughStrategy,
+  type ContextManager, type ContextStrategy, type StoredMessage,
+} from '../../src/index.js';
+import type { StoreTopologyError } from '../../src/strategies/autobiographical.js';
+import { KNOWN_FAILURES } from './sweep-known-failures.js';
+import { FOLDING_MODES } from './folding-modes.js';
+import { runStrategyOnWorkload, type CompressionCallRecord, type TurnRecord } from './strategy-runner.js';
+import { everyLaterChunkCompresses } from './sweep-compression.js';
+import { rejectedStore, requestsKeepUnitsWhole } from './sweep-requests.js';
+import {
+  askedPart, CHUNK_TOKENS, isRefusable, memoryText, RECENT_TOKENS, REFUSED, REFUSED_ONCE_RECALLED, RESERVE, sizeOf, StoreView, SUMMARIZER_LIMIT, unitsOf,
+  type Invariant, type Violation,
+} from './sweep-view.js';
+import { RNG, type WorkloadStep } from './workload.js';
+
+const FINAL_CALLS = 240;
+export const DRAIN_STEPS = 3;
+const MEMORY_DIR = '/dev/shm';
+const STORE_ROOT = ((): string | undefined => {
+  try { accessSync(MEMORY_DIR, constants.W_OK); return MEMORY_DIR; } catch { return undefined; }
+})();
+
+export type SweepOp =
+  | { op: 'say'; tokens: number; mark?: 'refused' | 'refused once recalled' }
+  | { op: 'round'; calls: number; apart: boolean; tokens: number; text: number }
+  | { op: 'pin'; back: number; alone?: boolean }
+  | { op: 'remove'; back: number }
+  | { op: 'reopen'; head?: number; model?: string }
+  | { op: 'new topic' };
+
+export interface SweepStore {
+  mode: string;
+  head: number;
+  budget: number;
+  calls: number;
+  sourceOnlyFallback: boolean;
+  ops: SweepOp[];
+}
+
+type MakeStrategy = (config: Record<string, unknown>) => ContextStrategy;
+export const MODES: ReadonlyMap<string, MakeStrategy> = new Map<string, MakeStrategy>([
+  ['passthrough', () => new PassthroughStrategy()],
+  ['windowed-passthrough', () => new WindowedPassthroughStrategy()],
+  ...FOLDING_MODES.flatMap(([folding, mode]): Array<[string, MakeStrategy]> => [
+    [`autobiographical/${folding}`, (config) => new AutobiographicalStrategy({ ...config, ...mode })],
+    [`knowledge/${folding}`, (config) => new KnowledgeStrategy({ ...config, ...mode })],
+  ]),
+]);
+
+const configOf = (store: SweepStore): Record<string, unknown> => ({
+  compressionModel: 'summarizer', hierarchical: true, targetChunkTokens: CHUNK_TOKENS, recentWindowTokens: RECENT_TOKENS,
+  headWindowTokens: store.head, summaryTargetTokens: 60, mergeThreshold: 2, l1HoldbackChunks: 0,
+  quarantineAlarmIntervalMs: 0, minChunkCharsForLLM: 0,
+  compressionSourceOnlyFallback: store.sourceOnlyFallback, compressionContextBudgetTokens: SUMMARIZER_LIMIT,
+});
+
+const SHARDS_LONG_TEXT = /flat-profile|oldest-first|kv-/;
+
+export function generateStore(seed: number, mode: string): SweepStore {
+  const rng = new RNG(seed);
+  const below = (n: number): number => Math.floor(rng.next() * n);
+  const often = (p: number): boolean => rng.next() < p;
+  const budget = often(0.6) ? 20_000 : 1_500;
+  const longest = SHARDS_LONG_TEXT.test(mode) ? 300 : 560;
+  let huge = budget > SUMMARIZER_LIMIT ? 1 : 0;
+  const ops = Array.from({ length: 24 + below(24) }, (): SweepOp => {
+    const at = rng.next();
+    if (at < 0.5) return { op: 'say', tokens: 20 + below(60), ...(often(0.06) ? { mark: 'refused' } : often(0.06) ? { mark: 'refused once recalled' } : {}) };
+    if (at < 0.52 && huge-- > 0) return { op: 'say', tokens: SUMMARIZER_LIMIT + 500 };
+    if (at < 0.55) return { op: 'say', tokens: 450 + below(300) };
+    if (at < 0.84) return { op: 'round', calls: 1 + below(4), apart: often(0.5), tokens: 20 + below(80), text: often(0.1) ? longest : below(30) };
+    if (at < 0.88) return { op: 'pin', back: below(12) };
+    if (at < 0.93) return { op: 'remove', back: below(20) };
+    if (at < 0.98) return { op: 'reopen', ...(often(0.4) ? { head: 150 * below(4) } : {}), ...(often(0.3) ? { model: 'other-summarizer' } : {}) };
+    return { op: 'new topic' };
+  });
+  return { mode, head: often(0.5) ? 0 : 150, budget, calls: 1 + below(3), sourceOnlyFallback: often(0.5), ops };
+}
+
+const holds = (message: StoredMessage, type: ContentBlock['type']): boolean => message.content.some((b) => b.type === type);
+const isResettable = (manager: ContextManager): boolean => 'resetHeadWindow' in manager.getStrategy();
+
+function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
+  let messages = 0;
+  let calls = 0;
+  let speaker: 'User' | 'Claude' = 'Claude';
+  const words = (tokens: number, mark = ''): string => {
+    const message = messages++;
+    return `${mark} ${Array.from({ length: Math.max(1, Math.round(tokens / 2)) }, (_, i) => `m${message}.${i}`).join(' ')}`.trim();
+  };
+  const steps = ops.flatMap((op): WorkloadStep[] => {
+    switch (op.op) {
+      case 'say': {
+        speaker = speaker === 'User' ? 'Claude' : 'User';
+        const mark = op.mark === 'refused' ? REFUSED : op.mark ? REFUSED_ONCE_RECALLED : '';
+        return [{ participant: speaker, content: [{ type: 'text', text: words(op.tokens, mark) }] }];
+      }
+      case 'round': {
+        speaker = 'User';
+        const ids = Array.from({ length: op.calls }, () => `call_${calls++}`);
+        const asked: WorkloadStep = {
+          participant: 'Claude', callOpen: true,
+          content: [
+            { type: 'text', text: words(op.text) },
+            ...ids.map((id): ContentBlock => ({ type: 'tool_use', id, name: 'fake_tool', input: {} })),
+          ],
+        };
+        const results = ids.map((id): ContentBlock => ({ type: 'tool_result', toolUseId: id, content: words(op.tokens) }));
+        const answers = op.apart ? results.map((result) => [result]) : [results];
+        return [asked, ...answers.map((content, i): WorkloadStep => ({ participant: 'User', content, callOpen: i < answers.length - 1 }))];
+      }
+      case 'pin':
+        return [{ act: (manager) => {
+          const stored = manager.getAllMessages();
+          const at = stored.at(-1 - op.back);
+          if (!at || !('pinRange' in manager.getStrategy())) return;
+          const unit = op.alone ? undefined : unitsOf(stored).find(({ rows }) => rows.includes(at));
+          manager.pinRange((unit?.rows[0] ?? at).id, (unit?.rows.at(-1) ?? at).id);
+        } }];
+      case 'remove':
+        return [{ act: (manager) => {
+          const at = manager.getAllMessages().at(-1 - op.back);
+          if (at && !holds(at, 'tool_use') && !holds(at, 'tool_result') && at.bodyGroupId === undefined) manager.removeMessage(at.id);
+        } }];
+      case 'reopen':
+        return [{ reopen: {
+          ...(op.head === undefined ? {} : { headWindowTokens: op.head }),
+          ...(op.model === undefined ? {} : { compressionModel: op.model }),
+        } }];
+      case 'new topic':
+        return [{ act: (manager) => isResettable(manager) ? manager.resetHeadWindow(words(20)) : undefined }];
+    }
+  });
+  const drain: WorkloadStep = { act: () => undefined, callsPerStep: FINAL_CALLS };
+  return [...steps, ...Array.from({ length: DRAIN_STEPS }, () => drain)];
+}
+
+function summarize(call: CompressionCallRecord): string | null {
+  if (sizeOf(call.inputMessages) > SUMMARIZER_LIMIT) {
+    throw new MembraneError({ type: 'context_length', message: 'prompt is too long', httpStatus: 400, retryable: false, rawError: undefined });
+  }
+  if (isRefusable(call.inputMessages)) return null;
+  return memoryText(call.callIndex, JSON.stringify(askedPart(call) ?? '').includes(REFUSED_ONCE_RECALLED) ? REFUSED : '');
+}
+
+export interface Found extends Violation { step: number }
+export interface SweepRun { found: Found[]; turns: TurnRecord[] }
+
+async function quietly<T>(body: () => Promise<T>): Promise<T> {
+  const { warn, error, log } = console;
+  console.warn = console.error = console.log = () => undefined;
+  try { return await body(); } finally { Object.assign(console, { warn, error, log }); }
+}
+
+const INVARIANTS: readonly Invariant[] = [everyLaterChunkCompresses, requestsKeepUnitsWhole];
+
+export async function runStore(store: SweepStore): Promise<SweepRun> {
+  const workload = workloadOf(store.ops);
+  let config = configOf(store);
+  const found = new Map<string, Found>();
+  const view = new StoreView(store);
+  const turns: TurnRecord[] = [];
+  const run = quietly(() => runStrategyOnWorkload(
+    (changed) => MODES.get(store.mode)!(config = { ...config, ...changed }),
+    workload,
+    {
+      compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT,
+      compileBudget: { maxTokens: store.budget, reserveForResponse: RESERVE },
+      onTurn: (turn) => {
+        turns.push(view.take(turn));
+        for (const invariant of INVARIANTS) {
+          for (const violation of invariant(view, turn.turnIndex === workload.length - 1)) {
+            if (!found.has(violation.kind)) found.set(violation.kind, { ...violation, step: turn.turnIndex });
+          }
+        }
+      },
+    },
+  ));
+  await run.catch((error: StoreTopologyError) => {
+    if (error.name !== 'StoreTopologyError') throw error;
+    const violation = rejectedStore(view, error, Number(config.headWindowTokens) > 0);
+    found.set(violation.kind, { ...violation, step: turns.length });
+  });
+  return { found: [...found.values()], turns };
+}
+
+export async function shortest(store: SweepStore, kind: string, attempts = 150): Promise<SweepStore> {
+  const shows = async (candidate: SweepStore): Promise<boolean> => {
+    attempts--;
+    return runStore(candidate).then(({ found }) => found.some((f) => f.kind === kind), () => false);
+  };
+  let ops = store.ops;
+  for (let size = Math.ceil(ops.length / 2); size >= 1; size = size === 1 ? 0 : Math.ceil(size / 2)) {
+    for (let end = ops.length; end > 0 && attempts > 0; end -= size) {
+      const fewer = [...ops.slice(0, Math.max(0, end - size)), ...ops.slice(end)];
+      if (await shows({ ...store, ops: fewer })) ops = fewer;
+    }
+  }
+  return { ...store, ops };
+}
+
+export interface SeedReport { store: SweepStore; turns: TurnRecord[]; known: Set<string>; failure?: string }
+
+export async function sweepSeed(seed: number, mode: string): Promise<SeedReport> {
+  const store = generateStore(seed, mode);
+  const { found, turns } = await runStore(store);
+  const isKnown = (f: Found): boolean => KNOWN_FAILURES.some((k) => !k.avoided && k.kind === f.kind && k.modes.test(mode));
+  const known = new Set(found.filter(isKnown).map((f) => f.kind));
+  const fresh = found.find((f) => !isKnown(f));
+  if (!fresh) return { store, turns, known };
+  const small = await shortest(store, fresh.kind);
+  const shown = (await runStore(small)).found.find((f) => f.kind === fresh.kind) ?? fresh;
+  return { store, turns, known, failure: [
+    `${fresh.tracker}: ${fresh.kind}`, `  seed ${seed}, ${mode}, at step ${fresh.step}`,
+    `  shortest found, ${small.ops.length} of ${store.ops.length} steps, at step ${shown.step}: ${shown.detail}`,
+    ...small.ops.map((op) => `    ${JSON.stringify(op)}`),
+    `  run it: node dist/scripts/sweep-invariants.js --store '${JSON.stringify(small)}'`,
+  ].join('\n') };
+}
