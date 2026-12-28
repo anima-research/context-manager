@@ -212,7 +212,7 @@ function queueLength(strategy: ContextStrategy): number {
   return (strategy as unknown as Partial<StrategyInternals>).compressionQueue?.length ?? 0;
 }
 
-function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
+export function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
   // Strategy internals are protected; tests and bench both reach in via
   // a structural cast. This mirrors the access pattern in
   // test/adaptive/harness.ts.

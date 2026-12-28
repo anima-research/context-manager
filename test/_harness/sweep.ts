@@ -8,7 +8,7 @@ import {
 import type { StoreTopologyError } from '../../src/strategies/autobiographical.js';
 import { KNOWN_FAILURES } from './sweep-known-failures.js';
 import { FOLDING_MODES } from './folding-modes.js';
-import { runStrategyOnWorkload, type CompressionCallRecord, type TurnRecord } from './strategy-runner.js';
+import { runStrategyOnWorkload, snapshotStrategy, type CompressionCallRecord, type StrategySnapshot, type TurnRecord } from './strategy-runner.js';
 import { everyLaterChunkCompresses } from './sweep-compression.js';
 import { rejectedStore, requestsKeepUnitsWhole } from './sweep-requests.js';
 import {
@@ -185,11 +185,23 @@ async function withUncaught(report: (error: unknown) => void, body: () => Promis
 export async function runStore(store: SweepStore): Promise<SweepRun> {
   const workload = workloadOf(store.ops);
   let config = configOf(store);
+  let opened: StrategySnapshot;
+  const make = (changed?: Record<string, unknown>): ContextStrategy => {
+    const strategy = MODES.get(store.mode)!(config = { ...config, ...changed });
+    if (strategy instanceof AutobiographicalStrategy) {
+      const audit = strategy.auditStoreTopology.bind(strategy);
+      strategy.auditStoreTopology = (messages) => {
+        opened = snapshotStrategy(strategy);
+        return audit(messages);
+      };
+    }
+    return strategy;
+  };
   const found = new Map<string, Found>();
   const view = new StoreView(store);
   const turns: TurnRecord[] = [];
   const run = (): Promise<unknown> => quietly(() => runStrategyOnWorkload(
-    (changed) => MODES.get(store.mode)!(config = { ...config, ...changed }),
+    make,
     workload,
     {
       compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT,
@@ -208,7 +220,7 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
   const addCrash = (error: unknown): unknown => add(crash(error));
   await withUncaught(addCrash, () => run().catch((error: StoreTopologyError | undefined) => {
     if (error?.name !== 'StoreTopologyError') throw error;
-    add(rejectedStore(view, error, Number(config.headWindowTokens) > 0));
+    add(rejectedStore(view, error, opened, Number(config.headWindowTokens) > 0));
   }).catch(addCrash));
   return { found: [...found.values()], turns };
 }

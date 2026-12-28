@@ -1,7 +1,7 @@
 import type { StoredMessage } from '../../src/index.js';
 import type { OverBudgetError, UncoveredDropError } from '../../src/index.js';
 import type { StoreTopologyError } from '../../src/strategies/autobiographical.js';
-import type { Windows } from './strategy-runner.js';
+import type { StrategySnapshot, Windows } from './strategy-runner.js';
 import {
   CHUNK_TOKENS, has, idsOf, inHead, isFullChunk, leavesUnder, ownersIn, partsOf, read, RECENT_TOKENS, RESERVE, shownRaw, sizeOf, startWithin, wasInHead, wasReady,
   type Invariant, type Part, type Reading, type Shown, type Step, type StoreView, type Unit, type Violation,
@@ -186,11 +186,14 @@ const REJECTED = 'the next open rejects the store';
 const KEPT_RAW = `a pin or the head window keeps part of a merged summary raw, and ${REJECTED}`;
 const SHRUNK = `a merged summary lost a message, and ${REJECTED}`;
 
-export function rejectedStore(view: StoreView, { message, violations }: StoreTopologyError, opensWithHead: boolean): Violation {
+export function rejectedStore(view: StoreView, { message, violations }: StoreTopologyError, opened: StrategySnapshot, opensWithHead: boolean): Violation {
   const { stored, snapshot, windows } = view.now.turn;
   const isStored = new Set(stored.map((r) => r.id));
   const isRaw = (id: string): boolean => everRaw(view, view.rows.get(id)!) || (opensWithHead && stored[windows!.headStart]?.id === id);
   const l1Of = new Map(snapshot.summaries.filter((s) => s.level === 1).flatMap((s) => s.sourceIds.map((id) => [id, s.sourceIds] as const)));
+  const linked = new Set(opened.chunks.flatMap((c) => c.summaryId ?? []));
+  const live = opened.summaries.filter((s) => s.level > 1 || linked.size === 0 || linked.has(s.id));
+  const chunked = new Set([...opened.chunks.flatMap((c) => c.messageIds), ...live.flatMap((s) => (s.level === 1 ? s.sourceIds : []))]);
   const kinds = violations.flatMap(({ id, span, holes, holeSample, holeOwners }) => {
     const owned = new Set(leavesUnder(snapshot.summaries)(id));
     const whyHole = (hole: string): string => {
@@ -198,8 +201,10 @@ export function rejectedStore(view: StoreView, { message, violations }: StoreTop
       return l1.some(isRaw) ? KEPT_RAW : l1.some((row) => !isStored.has(row)) ? SHRUNK : REJECTED;
     };
     const ids = stored.map((r) => r.id);
-    const explained = ids.slice(ids.indexOf(span.first), ids.indexOf(span.last) + 1).filter((row) => whyHole(row) !== REJECTED);
-    return holeOwners.length > 0 || explained.length < holes ? [REJECTED] : holeSample.map(whyHole);
+    const covered = new Set(leavesUnder(live)(id));
+    const actual = ids.slice(ids.indexOf(span.first), ids.indexOf(span.last) + 1).filter((row) => chunked.has(row) && !covered.has(row));
+    const isExact = actual.length === holes && holeSample.every((row) => actual.includes(row));
+    return holeOwners.length > 0 || !isExact ? [REJECTED] : actual.map(whyHole);
   });
   return { tracker: '#460', kind: [REJECTED, SHRUNK, KEPT_RAW].find((kind) => kinds.includes(kind))!, detail: message };
 }
