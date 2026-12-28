@@ -158,13 +158,37 @@ async function quietly<T>(body: () => Promise<T>): Promise<T> {
 
 const INVARIANTS: readonly Invariant[] = [everyLaterChunkCompresses, requestsKeepUnitsWhole];
 
+const RUN = 'node dist/scripts/sweep-invariants.js';
+export const commandFor = (store: SweepStore): string => `${RUN} --store '${JSON.stringify(store)}'`;
+
+function crash(error: unknown): Violation {
+  const { stack } = (error ?? {}) as { stack?: string };
+  const [message, ...at] = (stack ?? String(error)).split('\n');
+  return { tracker: '#461', kind: `a crash: ${message!.replace(/\d+/g, 'N')}`, detail: [message, ...at.slice(0, 4)].join('\n') };
+}
+
+async function withUncaught(report: (error: unknown) => void, body: () => Promise<unknown>): Promise<void> {
+  const events = ['uncaughtException', 'unhandledRejection'];
+  const before = events.map((event) => [event, process.rawListeners(event) as Array<() => void>] as const);
+  for (const event of events) process.removeAllListeners(event).on(event, report);
+  try {
+    await body();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    for (const [event, listeners] of before) {
+      process.removeAllListeners(event);
+      for (const listener of listeners) process.on(event, listener);
+    }
+  }
+}
+
 export async function runStore(store: SweepStore): Promise<SweepRun> {
   const workload = workloadOf(store.ops);
   let config = configOf(store);
   const found = new Map<string, Found>();
   const view = new StoreView(store);
   const turns: TurnRecord[] = [];
-  const run = quietly(() => runStrategyOnWorkload(
+  const run = (): Promise<unknown> => quietly(() => runStrategyOnWorkload(
     (changed) => MODES.get(store.mode)!(config = { ...config, ...changed }),
     workload,
     {
@@ -180,18 +204,19 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
       },
     },
   ));
-  await run.catch((error: StoreTopologyError) => {
-    if (error.name !== 'StoreTopologyError') throw error;
-    const violation = rejectedStore(view, error, Number(config.headWindowTokens) > 0);
-    found.set(violation.kind, { ...violation, step: turns.length });
-  });
+  const add = (violation: Violation): unknown => found.set(violation.kind, { ...violation, step: turns.length });
+  const addCrash = (error: unknown): unknown => add(crash(error));
+  await withUncaught(addCrash, () => run().catch((error: StoreTopologyError | undefined) => {
+    if (error?.name !== 'StoreTopologyError') throw error;
+    add(rejectedStore(view, error, Number(config.headWindowTokens) > 0));
+  }).catch(addCrash));
   return { found: [...found.values()], turns };
 }
 
 export async function shortest(store: SweepStore, kind: string, attempts = 150): Promise<SweepStore> {
   const shows = async (candidate: SweepStore): Promise<boolean> => {
     attempts--;
-    return runStore(candidate).then(({ found }) => found.some((f) => f.kind === kind), () => false);
+    return runStore(candidate).then(({ found }) => found.some((f) => f.kind === kind));
   };
   let ops = store.ops;
   for (let size = Math.ceil(ops.length / 2); size >= 1; size = size === 1 ? 0 : Math.ceil(size / 2)) {
@@ -218,6 +243,6 @@ export async function sweepSeed(seed: number, mode: string): Promise<SeedReport>
     `${fresh.tracker}: ${fresh.kind}`, `  seed ${seed}, ${mode}, at step ${fresh.step}`,
     `  shortest found, ${small.ops.length} of ${store.ops.length} steps, at step ${shown.step}: ${shown.detail}`,
     ...small.ops.map((op) => `    ${JSON.stringify(op)}`),
-    `  run it: node dist/scripts/sweep-invariants.js --store '${JSON.stringify(small)}'`,
+    `  run it: ${commandFor(small)}`,
   ].join('\n') };
 }
