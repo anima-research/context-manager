@@ -31,12 +31,13 @@ import {
   Membrane,
   MockAdapter,
   NativeFormatter,
+  type ContentBlock,
   type NormalizedRequest,
   type ProviderRequest,
 } from '@animalabs/membrane';
 import { ContextManager } from '../../src/context-manager.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../../src/compression-withdrawn.js';
-import type { CompileResult, ContextStrategy, MessageStoreView, StoredMessage } from '../../src/types/index.js';
+import type { CompileResult, ContextInjection, ContextStrategy, MessageStoreView, SelectOptions, StoredMessage } from '../../src/types/index.js';
 
 import type { WorkloadStep } from './workload.js';
 
@@ -64,6 +65,8 @@ export interface CompressionCallRecord {
 export interface WatchedCall extends CompressionCallRecord {
   request: ProviderRequest;
   refused: boolean;
+  /** The strategy's own estimate of this request, as its attempt trace states it. */
+  statedTokens: number | null;
   windows: Windows | null;
   snapshot: StrategySnapshot;
 }
@@ -126,6 +129,9 @@ export interface WatchedTurn extends TurnRecord {
   pins: ReadonlyArray<readonly [first: string, last: string]>;
   callOpen: boolean;
   compiled: CompileResult | null;
+  /** What the compile priced its request at: the select's own figures, or for a strategy that reports none the store's
+   *  price of each entry, as a request limit is checked. */
+  pricedTokens: number | null;
   compileThrew?: unknown;
   idleBeforeCompile: StrategySnapshot | null;
   /** The drain hit its tick limit: neither idle nor out of calls. */
@@ -152,6 +158,7 @@ export interface HarnessOptions {
    */
   agentSystemPrompt?: string;
   compileBudget?: { maxTokens: number; reserveForResponse: number };
+  compileOptions?: SelectOptions;
   /** Tick-loop iterations per turn (drains queued compression). Default 10. */
   maxTicksPerTurn?: number;
   /** If set, prints one line per turn to stderr while running. */
@@ -188,6 +195,7 @@ interface StrategyInternals {
   getHeadWindowStartIndex(store: MessageStoreView): number;
   getHeadWindowEnd(store: MessageStoreView): number;
   getRecentWindowStart(store: MessageStoreView): number;
+  estimateCompressionRequestTokens(request: NormalizedRequest): number;
 }
 
 const QUIET_TICKS = 3;
@@ -208,8 +216,10 @@ class SummarizerAdapter extends MockAdapter {
 
 class GatedMembrane extends Membrane {
   mayCall: () => boolean = () => true;
+  asked: NormalizedRequest | null = null;
   override async complete(...args: Parameters<Membrane['complete']>): ReturnType<Membrane['complete']> {
     if (!this.mayCall()) throw new CompressionWithdrawn("this step's calls are spent");
+    this.asked = args[0];
     return super.complete(...args);
   }
 }
@@ -262,6 +272,9 @@ export function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
 const viewOf = (cm: ContextManager): MessageStoreView =>
   (cm as unknown as { messageStore: { createView(): MessageStoreView } }).messageStore.createView();
 
+const statedFor = (strategy: ContextStrategy, request: NormalizedRequest | null): number | null =>
+  (request && (strategy as unknown as Partial<StrategyInternals>).estimateCompressionRequestTokens?.(request)) ?? null;
+
 function windowsOf(strategy: ContextStrategy, view: MessageStoreView): Windows | null {
   const s = strategy as unknown as Partial<StrategyInternals>;
   if (!s.getHeadWindowStartIndex || !s.getHeadWindowEnd || !s.getRecentWindowStart) return null;
@@ -309,6 +322,7 @@ export async function runStrategyOnWorkload(
         ...record,
         request: req,
         refused: false,
+        statedTokens: statedFor(strategy, summarizer.asked),
         windows: cm && windowsOf(strategy, viewOf(cm)),
         snapshot: snapshotStrategy(strategy),
       };
@@ -414,7 +428,8 @@ export async function runStrategyOnWorkload(
         // Count it the same as a downstream composition failure: this
         // harness measures survival, it doesn't require every compile
         // point to be a valid inference point.
-        const result = await cm.compile(budget);
+        const injections = 'injections' in turn ? turn.injections : undefined;
+        const result = await cm.compile(budget, injections as ContextInjection[] | undefined, opts.compileOptions);
         compiled = result;
 
         // Tag the last compiled message with a cache breakpoint — production
@@ -484,6 +499,8 @@ export async function runStrategyOnWorkload(
       if (opts.onTurn) {
         const view = viewOf(cm);
         const stored = cm.getAllMessages();
+        const price = (content: ContentBlock[]): number => view.estimateTokens({ content } as StoredMessage);
+        const { total, request } = compiled?.renderStats ?? {};
         opts.onTurn({
           ...record,
           stored,
@@ -492,6 +509,9 @@ export async function runStrategyOnWorkload(
           pins: cm.listPins().map((pin) => [pin.firstMessageId, pin.lastMessageId] as const),
           callOpen,
           compiled,
+          pricedTokens: compiled && (total
+            ? total.tokens + (request?.injectedTokens ?? 0) + (request?.overheadTokens ?? 0)
+            : compiled.messages.reduce((sum, message) => sum + price(message.content), price([{ type: 'text', text: agentSystem }]))),
           compileThrew,
           idleBeforeCompile,
           drainCutOff,
