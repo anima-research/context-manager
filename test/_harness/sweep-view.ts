@@ -181,8 +181,14 @@ export type Invariant = (view: StoreView, last: boolean) => Violation[];
 
 export const has = (row: StoredMessage | undefined, type: Part['type']): boolean => row !== undefined && partsOf(row).some((p) => p.type === type);
 export const idsOf = (rows: readonly StoredMessage[]): string => rows.map((r) => r.id).join(',');
-export const isFullChunk = (rows: readonly StoredMessage[]): boolean => rows.length >= CHUNK_ROWS
-  && rows.flatMap(partsOf).reduce((sum, p) => sum + (p.type === 'call' ? CALL_TOKENS : Math.ceil(p.text.length / 4)), 0) >= CHUNK_TOKENS;
+export const isFullChunk = (rows: readonly StoredMessage[], least = CHUNK_ROWS, size = CHUNK_TOKENS): boolean => rows.length >= least
+  && rows.flatMap(partsOf).reduce((sum, p) => sum + (p.type === 'call' ? CALL_TOKENS : Math.ceil(p.text.length / 4)), 0) >= size;
+
+export function startWithin(tokens: readonly number[], limit: number): number {
+  let start = tokens.length;
+  for (let sum = 0; start > 0 && (sum += tokens[start - 1]!) <= limit;) start--;
+  return start;
+}
 
 export const inHead = ({ turn: { windows } }: Step, at: number): boolean => windows !== null && at >= windows.headStart && at < windows.headEnd;
 export const wasInHead = (step: Step, row: StoredMessage | undefined): boolean => inHead(step, step.turn.stored.findIndex((r) => r === row));

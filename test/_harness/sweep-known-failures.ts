@@ -79,11 +79,11 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/kv-stable', [say(25), apart(4, 93, 21), together(1, 45, 18), say(584), together(4, 99, 3)], { budget: 1_500 }),
   },
   {
-    issue: '#426', kind: 'the window starts inside a call and its results', modes: /^passthrough/,
+    issue: '#426', kind: 'a budget cut starts the window inside a call and its results', modes: /^passthrough/,
     shownBy: inStore('passthrough', [apart(4, 94, 15), apart(3, 50, 560)], { budget: 1_500 }),
   },
   {
-    issue: '#370', kind: 'the window starts inside a call and its results', modes: /^windowed/,
+    issue: '#370', kind: 'a budget cut starts the window inside a call and its results', modes: /^windowed/,
     shownBy: inStore('windowed-passthrough', [apart(4, 94, 15), apart(3, 50, 560)], { budget: 1_500 }),
   },
   {

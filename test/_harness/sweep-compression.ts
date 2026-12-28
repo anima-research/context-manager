@@ -9,26 +9,30 @@ const TOP_LEVEL = 3;
 const UNFINISHED = 'it overlaps the summary of an unfinished call';
 
 function whyRefused(view: StoreView, { record, turn, all, asked }: Call): string {
-  const step = view.steps[turn.turnIndex]!;
+  const { now } = view;
+  const from = asked ? turn.stored.findIndex((r) => partsOf(r).some((p) => shownRaw(p, asked) === 'raw')) : turn.stored.length;
+  const before = new Set(turn.stored.slice(0, from).map((r) => r.id));
+  const isPinnedBefore = (r: StoredMessage): boolean => now.pinned.has(r) && before.has(r.id);
   const history = turn.stored.filter((r) => partsOf(r).some((p) => shownRaw(p, all) === 'raw' && !(asked && shownRaw(p, asked) === 'raw')));
   const size = sizeOf(record.inputMessages);
   if (size > SUMMARIZER_LIMIT) {
     const isTooLongFor = (test: (row: StoredMessage) => boolean): boolean =>
       size - history.filter(test).reduce((sum, r) => sum + sizeOf(r.content), 0) <= SUMMARIZER_LIMIT;
-    if (isTooLongFor((r) => step.pinned.has(r))) return 'its request is too long with the pinned messages in it';
-    if (isTooLongFor((r) => wasInHead(step, r))) return 'its request is too long with the head window in it';
+    if (isTooLongFor(isPinnedBefore)) return 'its request is too long with the pinned messages in it';
+    if (isTooLongFor((r) => wasInHead(now, r))) return 'its request is too long with the head window in it';
     return `its request is too long${isTooLongFor((r) => isInOverlappingChunk(view, turn, r)) ? ' with a chunk in it that overlaps the summary of an unfinished call' : ''}`;
   }
   if (!record.refused) return 'it was answered, and nothing was kept';
-  const before = view.steps[turn.turnIndex - 1]?.turn.snapshot;
-  const memory = turn.snapshot.summaries.find((s) => isRefusable(s.content) && all.memories.has(memoryIn(s.content)));
-  if (memory) return `its request recalls a refused summary${before?.heldMerges.some((held) => held.includes(memory.id)) ? ' that a merge record holds' : ''}`;
+  const last = view.steps[turn.turnIndex - 1]?.turn.snapshot;
+  const under = leavesUnder(turn.snapshot.summaries);
+  const memory = turn.snapshot.summaries.find((s) => isRefusable(s.content) && all.memories.has(memoryIn(s.content)) && under(s.id).some((id) => before.has(id)));
+  if (memory) return `its request recalls a refused summary${last?.heldMerges.some((held) => held.includes(memory.id)) ? ' that a merge record holds' : ''}`;
   const refused = history.find((r) => isRefusable(r.content));
   if (!refused) return 'its request was refused for nothing in it';
-  if (!view.now.turn.stored.includes(refused)) return 'the refused message in its request is gone, and it is not tried again';
-  if (step.pinned.has(refused)) return 'its request carries a refused message under a pin';
-  const isLoose = !turn.snapshot.chunks.some((c) => c.messageIds.includes(refused.id));
-  if (wasInHead(step, refused) || (isLoose && view.steps.some((earlier) => wasInHead(earlier, refused)))) return 'its request carries a refused message in the head window';
+  if (!now.turn.stored.includes(refused)) return 'the refused message in its request is gone, and it is not tried again';
+  if (isPinnedBefore(refused)) return 'its request carries a refused message under a pin';
+  const isLoose = !now.turn.snapshot.chunks.some((c) => c.messageIds.includes(refused.id));
+  if (wasInHead(now, refused) || (isLoose && view.steps.some((earlier) => wasInHead(earlier, refused)))) return 'its request carries a refused message in the head window';
   if (isLoose) return 'its request carries a refused message that no chunk holds';
   return `its request carries a refused chunk${isInOverlappingChunk(view, turn, refused) ? ' that overlaps the summary of an unfinished call' : ''}`;
 }
@@ -97,10 +101,11 @@ function heldMerges(view: StoreView): Violation[] {
     const sources = held.flatMap((id) => summaries.get(id) ?? []);
     const sent = sources.flatMap((s) => (s.level === 1 ? [] : s.sourceIds.map((id) => summaries.get(id)?.content ?? '')));
     if (sources.length < held.length || isRefusable(sent)) return [];
-    if (held.flatMap(under).some((id) => !isStored.has(id))) return [];
+    const rows = new Set(held.flatMap(under));
+    if ([...rows].some((id) => !isStored.has(id))) return [];
     const parts = [...view.folded({ memories: sources.map((s) => memoryIn(s.content)) })];
     const byKey = new Map(stored.flatMap(partsOf).map((p) => [p.key, p]));
-    const end = Math.max(...stored.map((r, i) => (partsOf(r).some((p) => parts.includes(p.key)) ? i : -1)));
+    const end = Math.max(...stored.map((r, i) => (rows.has(r.id) ? i : -1)));
     const later = stored.slice(end + 1).flatMap(partsOf);
     const call = view.calls.filter(({ record, asked, all }) => {
       if (view.made.has(record.callIndex)) return false;
