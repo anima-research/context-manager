@@ -17,7 +17,7 @@ function switchesWithChunksWaiting(turns: readonly WatchedTurn[]): boolean {
 
 describe('invariant sweep over generated stores', () => {
   for (const mode of MODES.keys()) {
-    it(`${mode}: later chunks compress, and requests keep calls and results together`, async () => {
+    it(`${mode}: later chunks compress, and requests keep calls and results together and cost their price`, async () => {
       let compiled = 0;
       let refused = 0;
       let compressed = 0;
@@ -40,13 +40,19 @@ describe('invariant sweep over generated stores', () => {
     });
   }
 
-  it('the seeds cover both budgets, a new head size, a long message and a pin', () => {
+  it('the seeds cover both budgets, a new head size, a long message, a pin, media and an injection', () => {
     const stores = SEEDS.map((seed) => generateStore(seed, 'autobiographical/kv-stable'));
     const ops = stores.flatMap((store) => store.ops);
     assert.equal(new Set(stores.map((store) => store.budget)).size, 2);
     assert.ok(ops.some((op) => op.op === 'reopen' && op.head !== undefined));
     assert.ok(ops.some((op) => op.op === 'say' && op.tokens > SUMMARIZER_LIMIT));
     assert.ok(ops.some((op) => op.op === 'pin'));
+    assert.ok(ops.some((op) => op.op === 'image'));
+    assert.ok(ops.some((op) => op.op === 'document'));
+    assert.ok(ops.some((op) => op.op === 'inject' && op.tokens > 0));
+    for (const setting of ['envelope', 'combinedRecall', 'liveImages'] as const) {
+      assert.equal(new Set(stores.map((store) => Boolean(store[setting]))).size, 2, setting);
+    }
   });
 
   it('a seed gives the same run twice', async () => {

@@ -1,7 +1,7 @@
 import type { StoredMessage } from '../../src/index.js';
 import type { WatchedTurn } from './strategy-runner.js';
 import {
-  has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, ownersIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady,
+  has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, ownersIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady, withoutBlockResults,
   type Alarm, type Call, type Invariant, type Step, type StoreView, type Violation,
 } from './sweep-view.js';
 
@@ -101,7 +101,8 @@ function unchunked(view: StoreView): Violation[] {
   for (const [i, row] of stored.slice(0, recent).entries()) {
     run = owned.has(row.id) || pinned.has(row) || inHead(view.now, i) ? [] : [...run, row];
     if (isFullChunk(run) && !has(row, 'call')) {
-      return [{ tracker: '#456', kind: 'old messages are in no chunk', detail: `messages ${idsOf(run)}` }];
+      const isCounted = isFullChunk(run, undefined, undefined, withoutBlockResults);
+      return [{ tracker: '#456', kind: `old messages are in no chunk${isCounted ? '' : ': the text of a result given in blocks is not counted'}`, detail: `messages ${idsOf(run)}` }];
     }
   }
   return [];

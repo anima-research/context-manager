@@ -9,6 +9,7 @@ import {
 
 // recallPairCost in src/strategies/autobiographical.ts prices a memory at 19 to 27 tokens over its text here; the rest is slack.
 const PAIR_TOKENS = 35;
+const ENVELOPE_TOKENS = 25;
 // LOOKAHEAD in lookAheadEnd, src/strategies/autobiographical.ts.
 const LOOK_AHEAD = 6;
 const sum = (tokens: readonly number[]): number => tokens.reduce((total, t) => total + t, 0);
@@ -188,7 +189,7 @@ function leastTokens(view: StoreView, tailStart: number): number {
   const cost = (id: string): number => {
     const summary = summaries.get(id);
     if (!summary) return tokens.get(id) ?? 0;
-    const own = sizeOf(summary.content) + PAIR_TOKENS;
+    const own = sizeOf(summary.content) + PAIR_TOKENS + (view.store.envelope ? ENVELOPE_TOKENS : 0);
     if (!under(id).some((row) => raw.has(row))) return own;
     // The hierarchical select sends such an L1 beside the raw message; the others do while a chunk of it is still raw.
     const isSentBeside = summary.level === 1 && (view.store.mode.endsWith('hierarchical') || summary.sourceIds.some((s) => loose.has(s)));

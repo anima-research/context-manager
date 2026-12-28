@@ -4,13 +4,14 @@ import { format } from 'node:util';
 import { MembraneError, type ContentBlock } from '@animalabs/membrane';
 import {
   AutobiographicalStrategy, KnowledgeStrategy, PassthroughStrategy, WindowedPassthroughStrategy,
-  type ContextManager, type ContextStrategy, type StoredMessage,
+  type ContextInjection, type ContextManager, type ContextStrategy, type StoredMessage, type WindowedPassthroughOptions,
 } from '../../src/index.js';
 import type { StoreTopologyError } from '../../src/strategies/autobiographical.js';
 import { KNOWN_FAILURES } from './sweep-known-failures.js';
 import { FOLDING_MODES } from './folding-modes.js';
-import { runStrategyOnWorkload, snapshotStrategy, type CompressionCallRecord, type StrategySnapshot, type WatchedTurn } from './strategy-runner.js';
+import { AGENT_SYSTEM_PROMPT, runStrategyOnWorkload, snapshotStrategy, type CompressionCallRecord, type StrategySnapshot, type WatchedTurn } from './strategy-runner.js';
 import { alarms, everyLaterChunkCompresses } from './sweep-compression.js';
+import { PIXELS_PER_TOKEN, pricesMatchRequests } from './sweep-prices.js';
 import { rejectedStore, requestsKeepUnitsWhole } from './sweep-requests.js';
 import {
   askedPart, CHUNK_TOKENS, isRefusable, memoryText, RECENT_TOKENS, REFUSED, REFUSED_ONCE_RECALLED, RESERVE, sizeOf, StoreView, SUMMARIZER_LIMIT, unitsOf,
@@ -31,7 +32,10 @@ export type SweepOp =
   | { op: 'pin'; back: number; alone?: boolean }
   | { op: 'remove'; back: number }
   | { op: 'reopen'; head?: number; model?: string }
-  | { op: 'new topic' };
+  | { op: 'new topic' }
+  | { op: 'image'; tokens: number; from?: 'a URL' | 'a Responses item' }
+  | { op: 'document'; pages: number; text?: number }
+  | { op: 'inject'; tokens: number };
 
 export interface SweepStore {
   mode: string;
@@ -39,13 +43,19 @@ export interface SweepStore {
   budget: number;
   calls: number;
   sourceOnlyFallback: boolean;
+  envelope?: boolean;
+  combinedRecall?: boolean;
+  messageCap?: number;
+  liveImages?: number;
   ops: SweepOp[];
 }
 
 type MakeStrategy = (config: Record<string, unknown>) => ContextStrategy;
 export const MODES: ReadonlyMap<string, MakeStrategy> = new Map<string, MakeStrategy>([
   ['passthrough', () => new PassthroughStrategy()],
-  ['windowed-passthrough', () => new WindowedPassthroughStrategy()],
+  ['windowed-passthrough', ({ maxLiveImages, maxMessageTokens }) => new WindowedPassthroughStrategy({
+    ...(maxLiveImages === undefined ? {} : { maxLiveImages }), ...(maxMessageTokens === undefined ? {} : { maxMessageTokens }),
+  } as WindowedPassthroughOptions)],
   ...FOLDING_MODES.flatMap(([folding, mode]): Array<[string, MakeStrategy]> => [
     [`autobiographical/${folding}`, (config) => new AutobiographicalStrategy({ ...config, ...mode })],
     [`knowledge/${folding}`, (config) => new KnowledgeStrategy({ ...config, ...mode })],
@@ -57,6 +67,8 @@ const configOf = (store: SweepStore): Record<string, unknown> => ({
   headWindowTokens: store.head, summaryTargetTokens: 60, mergeThreshold: 2, l1HoldbackChunks: 0,
   quarantineAlarmIntervalMs: 0, minChunkCharsForLLM: 0,
   compressionSourceOnlyFallback: store.sourceOnlyFallback, compressionContextBudgetTokens: SUMMARIZER_LIMIT,
+  ...(store.envelope ? { recallEnvelope: 'xml' } : {}), ...(store.combinedRecall ? { positionedRecallPairs: false } : {}),
+  ...(store.messageCap ? { maxMessageTokens: store.messageCap } : {}), ...(store.liveImages ? { maxLiveImages: store.liveImages } : {}),
 });
 
 // With adaptive resolution a message over 2 * targetChunkTokens is stored in shards; a call must stay under that (#478).
@@ -80,11 +92,43 @@ export function generateStore(seed: number, mode: string): SweepStore {
     if (at < 0.98) return { op: 'reopen', ...(often(0.4) ? { head: 150 * below(4) } : {}), ...(often(0.3) ? { model: 'other-summarizer' } : {}) };
     return { op: 'new topic' };
   });
-  return { mode, head: often(0.5) ? 0 : 150, budget, calls: 1 + below(3), sourceOnlyFallback: often(0.5), ops };
+  return withExtras(seed, { mode, head: often(0.5) ? 0 : 150, budget, calls: 1 + below(3), sourceOnlyFallback: often(0.5), ops });
+}
+
+/** Drawn apart from the ops above, so a seed keeps the messages it had before these. */
+function withExtras(seed: number, store: SweepStore): SweepStore {
+  const rng = new RNG(seed * 7_919);
+  const below = (n: number): number => Math.floor(rng.next() * n);
+  const often = (p: number): boolean => rng.next() < p;
+  const extra = (): SweepOp => {
+    const at = store.budget > SUMMARIZER_LIMIT ? rng.next() : 1;
+    if (at < 0.6) return { op: 'image', tokens: 60 + below(1_600), ...(often(0.15) ? { from: 'a URL' } : often(0.15) ? { from: 'a Responses item' } : {}) };
+    if (at < 0.75) return { op: 'document', pages: 1 + below(3) };
+    return { op: 'inject', tokens: often(0.2) ? 0 : 20 + below(80) };
+  };
+  const ops = store.ops.flatMap((op) => (often(0.15) ? [extra(), op] : [op]));
+  return { ...store, envelope: often(0.5), combinedRecall: often(0.2), ...(often(0.5) ? { liveImages: 1 + below(3) } : {}), ops };
 }
 
 const holds = (message: StoredMessage, type: ContentBlock['type']): boolean => message.content.some((b) => b.type === type);
 const isResettable = (manager: ContextManager): boolean => 'resetHeadWindow' in manager.getStrategy();
+
+const PNG_START = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52];
+
+function imageOf(tokens: number, from: 'a URL' | 'a Responses item' | undefined, id: number): ContentBlock {
+  const size = Buffer.alloc(8);
+  size.writeUInt32BE(PIXELS_PER_TOKEN, 0);
+  size.writeUInt32BE(tokens, 4);
+  const data = Buffer.concat([Buffer.from(PNG_START), size]).toString('base64');
+  if (from === 'a Responses item') return { type: 'text', text: '', rawItem: { type: 'image_generation_call', id: `ig_${id}`, result: data } } as ContentBlock;
+  if (from === 'a URL') return { type: 'image', source: { type: 'url', url: `data:image/png;base64,${data}` } };
+  return { type: 'image', source: { type: 'base64', mediaType: 'image/png', data }, tokenEstimate: tokens };
+}
+
+/** 3,000 bytes a page, which is a small PDF. */
+const PAGE = '<< /Type /Page >>\n'.padEnd(3_000, '%');
+const documentOf = (pages: number): ContentBlock =>
+  ({ type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: Buffer.from(`%PDF-1.4\n${PAGE.repeat(pages)}`).toString('base64') } });
 
 function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
   let messages = 0;
@@ -94,7 +138,8 @@ function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
     const message = messages++;
     return `${mark} ${Array.from({ length: Math.max(1, Math.round(tokens / 2)) }, (_, i) => `m${message}.${i}`).join(' ')}`.trim();
   };
-  const steps = ops.flatMap((op): WorkloadStep[] => {
+  let injections: ContextInjection[] | undefined;
+  const stepsOf = (op: SweepOp): WorkloadStep[] => {
     switch (op.op) {
       case 'say': {
         speaker = speaker === 'User' ? 'Claude' : 'User';
@@ -135,9 +180,24 @@ function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
         } }];
       case 'new topic':
         return [{ act: (manager) => isResettable(manager) ? manager.resetHeadWindow(words(20)) : undefined }];
+      case 'image':
+        speaker = op.from === 'a Responses item' ? 'Claude' : 'User';
+        return [{ participant: speaker, content: [{ type: 'text', text: words(10) }, imageOf(op.tokens, op.from, messages)] }];
+      case 'document': {
+        speaker = 'User';
+        const id = `call_${calls++}`;
+        return [
+          { participant: 'Claude', callOpen: true, content: [{ type: 'text', text: words(10) }, { type: 'tool_use', id, name: 'fake_tool', input: { q: calls } }] },
+          { participant: 'User', content: [{ type: 'tool_result', toolUseId: id, content: [{ type: 'text', text: words(op.text ?? 10) }, documentOf(op.pages)] }] },
+        ];
+      }
+      case 'inject':
+        injections = op.tokens === 0 ? undefined : [{ namespace: 'sweep', position: 'afterUser', content: [{ type: 'text', text: `injected ${'aside '.repeat(op.tokens / 2)}` }] }];
+        return [];
     }
-  });
-  const drain: WorkloadStep = { act: () => undefined, callsPerStep: FINAL_CALLS };
+  };
+  const steps = ops.flatMap((op) => stepsOf(op).map((step): WorkloadStep => ({ ...step, ...(injections ? { injections } : {}) })));
+  const drain: WorkloadStep = { act: () => undefined, callsPerStep: FINAL_CALLS, ...(injections ? { injections } : {}) };
   return [...steps, ...Array.from({ length: DRAIN_STEPS }, () => drain)];
 }
 
@@ -163,7 +223,11 @@ async function quietly<T>(alarm: (line: string) => void, body: () => Promise<T>)
   try { return await body(); } finally { Object.assign(console, { warn, error, log }); }
 }
 
-const INVARIANTS: readonly Invariant[] = [everyLaterChunkCompresses, requestsKeepUnitsWhole, (view) => alarms(view, view.now.alarms)];
+const INVARIANTS: readonly Invariant[] = [
+  everyLaterChunkCompresses, requestsKeepUnitsWhole, pricesMatchRequests, (view) => alarms(view, view.now.alarms),
+];
+/** The cap cuts messages and memories, which the others read as lost. */
+const UNDER_A_CAP: readonly Invariant[] = [pricesMatchRequests];
 
 const RUN = 'node dist/scripts/sweep-invariants.js';
 export const commandFor = (store: SweepStore): string => `${RUN} --store '${JSON.stringify(store)}'`;
@@ -218,10 +282,11 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
     {
       compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT,
       compileBudget: { maxTokens: store.budget, reserveForResponse: RESERVE },
+      compileOptions: { requestOverhead: { system: AGENT_SYSTEM_PROMPT } },
       onTurn: (turn) => {
         turns.push(view.take(turn, unread));
         unread = [];
-        for (const invariant of INVARIANTS) {
+        for (const invariant of store.messageCap ? UNDER_A_CAP : INVARIANTS) {
           for (const violation of invariant(view, turn.turnIndex === workload.length - 1)) note(violation, turn.turnIndex);
         }
       },

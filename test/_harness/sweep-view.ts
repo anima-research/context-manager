@@ -154,7 +154,7 @@ export class StoreView {
   reAnchor = NaN;
   private readonly memories = new Map<number, ReadonlySet<string>>();
 
-  constructor(readonly store: { mode: string; budget: number }) {}
+  constructor(readonly store: { mode: string; budget: number; combinedRecall?: boolean; envelope?: boolean }) {}
 
   get now(): Step { return this.steps.at(-1)!; }
 
@@ -202,8 +202,11 @@ export type Invariant = (view: StoreView, last: boolean) => Violation[];
 
 export const has = (row: StoredMessage | undefined, type: Part['type']): boolean => row !== undefined && partsOf(row).some((p) => p.type === type);
 export const idsOf = (rows: readonly StoredMessage[]): string => rows.map((r) => r.id).join(',');
-export const isFullChunk = (rows: readonly StoredMessage[], least = CHUNK_ROWS, size = CHUNK_TOKENS): boolean => rows.length >= least
-  && rows.flatMap(partsOf).reduce((sum, p) => sum + (p.type === 'call' ? CALL_TOKENS : Math.ceil(p.text.length / 4)), 0) >= size;
+const isInBlocks = (row: StoredMessage): boolean => row.content.some((b) => b.type === 'tool_result' && Array.isArray(b.content));
+export const withoutBlockResults = (row: StoredMessage): Part[] => (isInBlocks(row) ? [] : partsOf(row));
+
+export const isFullChunk = (rows: readonly StoredMessage[], least = CHUNK_ROWS, size = CHUNK_TOKENS, counted = partsOf): boolean => rows.length >= least
+  && rows.flatMap((row) => counted(row)).reduce((sum, p) => sum + (p.type === 'call' ? CALL_TOKENS : Math.ceil(p.text.length / 4)), 0) >= size;
 
 export function startWithin(tokens: readonly number[], limit: number): number {
   let start = tokens.length;

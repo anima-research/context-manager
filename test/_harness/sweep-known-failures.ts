@@ -16,6 +16,8 @@ const pin = (back: number): SweepOp => ({ op: 'pin', back });
 const pinHalf = (back: number): SweepOp => ({ op: 'pin', back, alone: true });
 const remove = (back: number): SweepOp => ({ op: 'remove', back });
 const reopen = (head?: number): SweepOp => ({ op: 'reopen', ...(head === undefined ? {} : { head }) });
+const image = (tokens: number, from?: 'a URL' | 'a Responses item'): SweepOp => ({ op: 'image', tokens, ...(from ? { from } : {}) });
+const document = (pages: number, text?: number): SweepOp => ({ op: 'document', pages, ...(text === undefined ? {} : { text }) });
 const newTopic: SweepOp = { op: 'new topic' };
 
 const inStore = (mode: string, ops: SweepOp[], settings: Partial<SweepStore> = {}): SweepStore =>
@@ -25,6 +27,8 @@ const AUTOBIOGRAPHICAL = /^autobiographical/;
 const KNOWLEDGE = /^knowledge/;
 const FOLDING = /^(autobiographical|knowledge)/;
 const ADAPTIVE = /flat-profile|oldest-first|kv-/;
+const HIERARCHICAL = /hierarchical/;
+const EVERY = /./;
 
 export const KNOWN_FAILURES: readonly KnownFailure[] = [
   {
@@ -103,6 +107,14 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/hierarchical', [say(8_500), say(60, 'refused'), say(60), say(60), say(400)]),
   },
   {
+    issue: '#456', kind: 'a chunk stays raw: its request recalls a refused summary that a merge record holds', modes: KNOWLEDGE,
+    shownBy: inStore('knowledge/hierarchical', [say(600), say(63, 'refused once recalled'), say(600), remove(0), say(740)], { calls: 1 }),
+  },
+  {
+    issue: '#459', kind: 'old messages are in no chunk: the text of a result given in blocks is not counted', modes: AUTOBIOGRAPHICAL,
+    shownBy: inStore('autobiographical/hierarchical', [document(1, 400), ...Array.from({ length: 6 }, () => say(20)), say(120), say(120)]),
+  },
+  {
     issue: '#456', kind: 'a merge is held: its request is too long with the head window in it', modes: FOLDING,
     shownBy: inStore('knowledge/hierarchical', [
       apart(3, 20, 17), newTopic, say(79, 'refused once recalled'), say(29), say(40), say(44), newTopic, say(8_500),
@@ -138,6 +150,58 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
   {
     issue: '#460', kind: 'the head window starts inside a summary, and every compile is refused', modes: /kv-unified/,
     shownBy: inStore('autobiographical/kv-unified', [say(42), newTopic, apart(4, 42, 19), together(3, 81, 23), say(615), reopen(450)], { budget: 1_500 }),
+  },
+  {
+    issue: '#459', kind: 'an image is priced at 1,600 tokens, whatever its size', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [image(100)]),
+  },
+  {
+    issue: '#459', kind: 'an image given by URL is priced, and the native formatter leaves it out', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [image(100, 'a URL')]),
+  },
+  {
+    issue: '#374', kind: 'an image in an opaque Responses item is not priced', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [image(400, 'a Responses item')]),
+  },
+  {
+    issue: '#376', kind: 'a document is priced at 1,000 tokens, whatever it holds', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [document(1)]),
+  },
+  {
+    issue: '#376', kind: 'a document is priced at 1,000 tokens, and the Responses API gets its base64 as text', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [document(1)]),
+  },
+  {
+    issue: '#283', kind: 'a stripped image is priced whole', modes: HIERARCHICAL,
+    shownBy: inStore('autobiographical/hierarchical', [image(1_600), image(1_600)], { liveImages: 1 }),
+  },
+  {
+    issue: '#459', kind: 'a call or result is priced, and the pairing repair leaves it out', modes: FOLDING,
+    shownBy: inStore('autobiographical/hierarchical', [apart(4, 68, 9), together(4, 57, 29)]),
+  },
+  {
+    issue: '#459', kind: 'a stub the pairing repair adds is not priced', modes: FOLDING,
+    shownBy: inStore('autobiographical/hierarchical', [say(38), apart(3, 27, 10), together(4, 74, 3)], { head: 150 }),
+  },
+  {
+    issue: '#459', kind: 'the name before a message is not priced', modes: EVERY,
+    shownBy: inStore('knowledge/hierarchical', Array.from({ length: 6 }, () => say(400)), { calls: 1 }),
+  },
+  {
+    issue: '#459', kind: 'a combined recall pair is counted by its summaries, not as it goes out', modes: HIERARCHICAL,
+    shownBy: inStore('autobiographical/hierarchical', [say(600), say(600), say(600), say(600)], { combinedRecall: true }),
+  },
+  {
+    issue: '#305', kind: 'a recall pair is priced whole, and the message cap cuts it', modes: HIERARCHICAL, avoided: true,
+    shownBy: inStore('autobiographical/hierarchical', [say(400), say(400), say(400), say(400)], { messageCap: 10 }),
+  },
+  {
+    issue: '#459', kind: 'a summarizer request is stated by its JSON, at four characters a token', modes: FOLDING,
+    shownBy: inStore('knowledge/hierarchical', [say(600)]),
+  },
+  {
+    issue: '#459', kind: 'an image or document in a summarizer request is stated by its base64', modes: FOLDING,
+    shownBy: inStore('knowledge/hierarchical', [image(1_600)]),
   },
   {
     issue: '#457', kind: 'a chunk closes between the shards of a call', modes: ADAPTIVE, avoided: true,
