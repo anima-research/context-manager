@@ -526,11 +526,13 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
       const options = { requestOverhead: OVERHEAD, requestLimitTokens: requestTokens(open.renderStats!) };
       let attempt = 0;
       let forceFirstOver = false;
-      const emitter = strategy as unknown as { estimateTokens(content: ContentBlock[]): number };
-      const originalEstimate = emitter.estimateTokens;
-      t.mock.method(emitter, 'estimateTokens', (content: ContentBlock[]) => {
-        const tokens = originalEstimate.call(strategy, content);
-        return attempt > 1 ? Math.ceil(tokens / 2) : tokens;
+      // The middle sends a message at the plan's price for it, so the discount
+      // is on the prices the second attempt reads. Both plans' totals are set below.
+      const emitter = strategy as unknown as { postStripEstimates(store: unknown): number[] };
+      const originalEstimates = emitter.postStripEstimates;
+      t.mock.method(emitter, 'postStripEstimates', (store: unknown) => {
+        const prices = originalEstimates.call(strategy, store);
+        return attempt > 0 ? prices.map((tokens) => Math.ceil(tokens / 2)) : prices;
       });
       const originalRun = Picker.prototype.run;
       t.mock.method(Picker.prototype, 'run', function (this: Picker, inputs: PickerInputs, budget: FoldingBudget) {
