@@ -27,7 +27,8 @@
  * - level 1: the L1 keeps its largest contiguous run; the other messages are
  *   released from it and its chunk record, so the chunker re-owns them.
  * - a parent left with fewer than two sources is dissolved (its child becomes
- *   a root; the grandparent shrinks and may dissolve in turn).
+ *   a root; the grandparent shrinks and may dissolve in turn). A parent
+ *   written with one source, to carry it up a level (`carriedFrom`), stands.
  * - touched ancestors get their `sourceRange` recomputed; kv-stable
  *   resolutions deeper than the leaf's remaining chain are clamped.
  * - `releaseHead`: detached L1s (and uncompressed records) that form a prefix
@@ -39,7 +40,10 @@
  */
 
 import { isDeepStrictEqual } from 'node:util';
-import { mergeRecordHoldsIn, mergeRunsByLevel, placeOf, queuedMergeRuns, runGroups, strandedIn, type LevelRuns, type Placed } from '../strategies/merge-runs.js';
+import {
+  carriesAtLevel, carriesItsSource, mergeLeafLineageProblem, mergeRecordHoldsIn, mergeRunsByLevel, placeOf, queuedMergeRuns, runGroups, strandedIn,
+  type LevelRuns, type Placed, type RunHole, type StoreRunsInput,
+} from '../strategies/merge-runs.js';
 import {
   loadedChunkRecords, releaseUnsummarizedRecords, settleRepairLine, settleStoredSummaries, settlingRepaired,
 } from '../strategies/settle-summaries.js';
@@ -53,6 +57,8 @@ export interface RepairSummary {
   sourceRange: { first: string; last: string };
   mergedInto?: string;
   parentId?: string;
+  /** The summary this one carries up a level unchanged, its one source (the strategy's `carryStrandedSummaries`). */
+  carriedFrom?: string;
   [key: string]: unknown;
 }
 export interface RepairRecord {
@@ -72,9 +78,10 @@ export interface RepairInputs {
    * The persisted merge queue (`autobio:mergeQueue`). The strategy loads its
    * valid entries at open and runs them in turn as it ticks, so a queued
    * entry's sources are in no run, and the summary it will write is work
-   * that fills its place (merge-runs.ts).
+   * that fills its place (merge-runs.ts), also where the record of its
+   * `refusedRun` names them.
    */
-  mergeQueue?: ReadonlyArray<{ level: number; sourceIds: string[] }> | null;
+  mergeQueue?: ReadonlyArray<{ level: number; sourceIds: string[]; refusedRun?: string }> | null;
   /**
    * The persisted merge-quarantine records (`autobio:merge-quarantine`). A
    * record holds its sources out of merges as the strategy's
@@ -105,8 +112,12 @@ export interface RepairRunsConfig {
   mergeHoldSummaryIds: string[];
   /** Whether the merge check reads every level (speculative production) or L1 and L2 only. */
   speculativeProduction: boolean;
+  /** Whether the merge check carries a summary no merge can take up a level (the strategy's `carryStrandedSummaries`, off unless set). */
+  carryStrandedSummaries: boolean;
 }
-export const DEFAULT_RUNS_CONFIG: RepairRunsConfig = { mergeThreshold: 6, mergeMaxSourceSpanMessages: 1500, mergeHoldSummaryIds: [], speculativeProduction: true };
+export const DEFAULT_RUNS_CONFIG: RepairRunsConfig = {
+  mergeThreshold: 6, mergeMaxSourceSpanMessages: 1500, mergeHoldSummaryIds: [], speculativeProduction: true, carryStrandedSummaries: false,
+};
 
 function runsConfigOf(runs: Partial<RepairRunsConfig> = {}): RepairRunsConfig {
   const given = Object.fromEntries(Object.entries(runs).filter(([, value]) => value !== undefined));
@@ -252,6 +263,11 @@ interface View {
 }
 
 const parentOf = (s: RepairSummary): string | undefined => s.mergedInto ?? s.parentId;
+/**
+ * A parent written with one source, the summary it carries up a level (`carriedFrom`): whole as it stands, where a merge left with one
+ * source is not. One this repair gives a second source keeps the mark and is no carry while it has both (merge-runs.ts carriesItsSource).
+ */
+const carries = (s: RepairSummary): boolean => carriesItsSource(s);
 const setParent = (s: RepairSummary, id: string | undefined): void => {
   if (id === undefined) { delete s.mergedInto; delete s.parentId; return; }
   if ('parentId' in s && s.mergedInto === undefined) s.parentId = id; else s.mergedInto = id;
@@ -280,9 +296,11 @@ function firstListed(position: ReadonlyMap<string, number>, ids: readonly string
   return best;
 }
 
+type RunInputs = Pick<RepairInputs, 'mergeQueue' | 'mergeQuarantine'> & { records?: readonly RepairRecord[] };
+
 export function strandedInSummaries<S extends RepairSummary>(
   summaries: readonly S[],
-  inputs: Pick<RepairInputs, 'mergeQueue' | 'mergeQuarantine'>,
+  inputs: RunInputs,
   position: ReadonlyMap<string, number>,
   config: RepairRunsConfig,
   queue: 'stored' | 'drained' = 'stored',
@@ -293,12 +311,25 @@ export function strandedInSummaries<S extends RepairSummary>(
 
 function runsInSummaries<S extends RepairSummary>(
   summaries: readonly S[],
-  inputs: Pick<RepairInputs, 'mergeQueue' | 'mergeQuarantine'>,
+  inputs: RunInputs,
   position: ReadonlyMap<string, number>,
   config: RepairRunsConfig,
   queue: 'stored' | 'drained',
   planning = false,
 ): Map<number, LevelRuns<S>> {
+  const { input, top } = runsInput(summaries, inputs, position, config, queue, planning);
+  return mergeRunsByLevel<S>(input, top);
+}
+
+/** The run rule's reading of `summaries`, and the highest level the merge check reads. */
+function runsInput<S extends RepairSummary>(
+  summaries: readonly S[],
+  inputs: RunInputs,
+  position: ReadonlyMap<string, number>,
+  config: RepairRunsConfig,
+  queue: 'stored' | 'drained',
+  planning: boolean,
+): { input: StoreRunsInput<S>; top: number; byId: Map<string, S> } {
   const byId = new Map(summaries.map((s) => [s.id, s] as const));
   const held = heldIn(byId, inputs, position, config);
   const queued = new Set<string>();
@@ -309,15 +340,62 @@ function runsInSummaries<S extends RepairSummary>(
   }
   let top = 2;
   if (config.speculativeProduction) for (const s of summaries) top = Math.max(top, s.level ?? 1);
-  return mergeRunsByLevel<S>({
-    summaries, parentOf: (s: S) => parentOf(s), queued, position, held, pending: [],
-    spanBase: config.mergeMaxSourceSpanMessages, mergeK: config.mergeThreshold, planning,
-  }, top);
+  return {
+    input: {
+      summaries, parentOf: (s: S) => parentOf(s), queued, position, held, pending: [],
+      spanBase: config.mergeMaxSourceSpanMessages, mergeK: config.mergeThreshold, planning,
+    },
+    top,
+    byId,
+  };
+}
+
+/**
+ * What the strategy's carry rule (`carryStrandedSummaries`) would take up a
+ * level from `summaries`, by level, as its merge check reads them
+ * (merge-runs.ts carriesAtLevel): from the holes the stored state names (a
+ * held summary, and the messages of each chunk record a compression
+ * quarantine holds) and each summary's leaves through the L1s that are
+ * ownership, those a chunk record names (every L1 where none does, as
+ * `view` reads them), with an L1 the plan projects for released or pending
+ * messages counted among them. The check carries at the levels below the
+ * highest it reads.
+ */
+function carriesIn<S extends RepairSummary>(
+  summaries: readonly S[],
+  records: readonly RepairRecord[],
+  inputs: Pick<RepairInputs, 'mergeQueue' | 'mergeQuarantine' | 'compressionQuarantined'>,
+  position: ReadonlyMap<string, number>,
+  config: RepairRunsConfig,
+  queue: 'stored' | 'drained',
+  planning: boolean,
+  runs?: ReadonlyMap<number, LevelRuns<S>>,
+): Map<number, Placed<S>[]> {
+  const out = new Map<number, Placed<S>[]>();
+  if (!config.carryStrandedSummaries) return out;
+  const { input, top, byId } = runsInput(summaries, { ...inputs, records }, position, config, queue, planning);
+  const holes: RunHole[] = [];
+  for (const id of input.held) {
+    const held = byId.get(id);
+    const at = held && !parentOf(held) && typeof held.level === 'number' ? placeOf(held, position) : undefined;
+    if (at) holes.push({ first: at[0], last: at[1], level: held!.level });
+  }
+  const quarantined = new Set(inputs.compressionQuarantined ?? []);
+  for (const r of records) {
+    if (!isIdList(r.sourceIds) || r.compressed || !quarantined.has(r.id)) continue;
+    const at = r.sourceIds.map((id) => position.get(id)).filter((p): p is number => p !== undefined);
+    if (at.length > 0) holes.push({ first: Math.min(...at), last: Math.max(...at), level: 0 });
+  }
+  for (let level = 1; level < top; level++) {
+    const picked = carriesAtLevel(input, level, holes, (s) => leafIds(byId, s), runs?.get(level));
+    if (picked.length > 0) out.set(level, picked);
+  }
+  return out;
 }
 
 function heldIn<S extends RepairSummary>(
   byId: ReadonlyMap<string, S>,
-  inputs: Pick<RepairInputs, 'mergeQuarantine'>,
+  inputs: RunInputs,
   position: ReadonlyMap<string, number>,
   config: RepairRunsConfig,
 ): Set<string> {
@@ -327,15 +405,32 @@ function heldIn<S extends RepairSummary>(
     if (record == null || typeof record.key !== 'string' || !isIdList(record.sourceIds)) continue;
     byKey.set(record.key, record);
   }
+  const tried = new Set((inputs.mergeQueue ?? []).flatMap((merge) => merge?.refusedRun !== undefined && isIdList(merge.sourceIds) ? merge.sourceIds : []));
   for (const record of byKey.values()) {
-    if (mergeRecordHoldsIn(record, (id) => byId.get(id), parentOf, position)) for (const id of record.sourceIds) held.add(id);
+    if (mergeRecordHoldsIn(record, (id) => byId.get(id), parentOf, position)) for (const id of record.sourceIds) if (!tried.has(id)) held.add(id);
+  }
+  const liveL1 = new Set<string>();
+  for (const r of inputs.records ?? []) if (r.summaryId && byId.has(r.summaryId)) liveL1.add(r.summaryId);
+  const linksExist = liveL1.size > 0;
+  for (const s of byId.values()) {
+    if (s.level === 1 && (!linksExist || s.releasedFrom !== undefined || s.pendingFrom !== undefined)) liveL1.add(s.id);
+  }
+  for (const s of byId.values()) {
+    if (parentOf(s) != null || held.has(s.id)) continue;
+    if (mergeLeafLineageProblem([s], position, (id) => byId.get(id), liveL1)) held.add(s.id);
   }
   return held;
 }
 
 export function strandedInStore(inputs: RepairInputs, runs: Partial<RepairRunsConfig> = {}): Array<{ id: string; level: number }> {
-  const summaries = settleStoredSummaries<RepairSummary>(inputs.summaries, loadedChunkRecords<RepairRecord>(inputs.records)).summaries;
-  return strandedInSummaries(summaries, inputs, listedPositions(inputs), runsConfigOf(runs))
+  const records = loadedChunkRecords<RepairRecord>(inputs.records);
+  const summaries = settleStoredSummaries<RepairSummary>(inputs.summaries, records).summaries;
+  const config = runsConfigOf(runs);
+  const position = listedPositions(inputs);
+  // One the carry rule takes at the next merge check is not stranded, as the strategy's own list reads it.
+  const carried = new Set([...carriesIn(summaries, records, inputs, position, config, 'stored', false).values()].flatMap((at) => at.map(({ s }) => s.id)));
+  return strandedInSummaries(summaries, { ...inputs, records }, position, config)
+    .filter(({ s }) => !carried.has(s.id))
     .map(({ s }) => ({ id: s.id, level: s.level ?? 1 }));
 }
 
@@ -561,32 +656,42 @@ export function planTopologyRepair(inputs: RepairInputs, options: RepairOptions 
       return [...out, ...released, ...pending()];
     };
     const runsConfig = runsConfigOf(options.runs);
+    const runInputs = { ...inputs, records };
     const position = listedPositions(inputs);
     const messageAt = (at: number): string => String(inputs.messages[at]?.id);
     const refolded = (state: RepairSummary[]): Projected[] => {
       const out: Projected[] = state.map((s) => ({ ...s }));
       const byId = new Map(out.map((s) => [s.id, s] as const));
       let made = 0;
-      const land = (level: number, group: readonly Projected[]): void => {
+      const land = (level: number, group: readonly Projected[], carried = false): void => {
         const spans = group.map((s) => placeOf(s, position)!);
         const parent: Projected = {
           id: `#refold-${made++}`, level, sourceIds: group.map((s) => s.id), projected: true,
           sourceRange: { first: messageAt(Math.min(...spans.map((x) => x[0]))), last: messageAt(Math.max(...spans.map((x) => x[1]))) },
+          ...(carried ? { carriedFrom: group[0]!.id } : {}),
         };
         out.push(parent);
         byId.set(parent.id, parent);
         for (const s of group) byId.get(s.id)!.mergedInto = parent.id;
       };
-      const held = heldIn(byId, inputs, position, runsConfig);
+      const held = heldIn(byId, runInputs, position, runsConfig);
       for (const m of inputs.mergeQueue ?? []) {
         if (m != null && isIdList(m.sourceIds) && queuedMergeRuns(m, byId, parentOf, position, held)) {
           land(m.level, m.sourceIds.map((id) => byId.get(id)!));
         }
       }
       if (!(runsConfig.mergeThreshold >= 2)) return out;
+      // As the drain's merge check goes: the lowest level with work first,
+      // and at a level the carries, then its groups.
       for (let grew = true; grew;) {
         grew = false;
-        for (const [level, { runs }] of runsInSummaries(out, inputs, position, runsConfig, 'drained', true)) {
+        const found = runsInSummaries(out, runInputs, position, runsConfig, 'drained', true);
+        const carried = carriesIn(out, records, inputs, position, runsConfig, 'drained', true, found);
+        for (const [level, { runs }] of found) {
+          for (const { s } of carried.get(level) ?? []) {
+            land(level + 1, [s], true);
+            grew = true;
+          }
           for (const run of runs) {
             for (const group of runGroups(run, runsConfig.mergeThreshold)) {
               land(level + 1, group);
@@ -614,7 +719,7 @@ export function planTopologyRepair(inputs: RepairInputs, options: RepairOptions 
       return cur && (cur.level ?? 1) === level ? cur : undefined;
     };
     const strayKey = (x: Placed<Projected>): string => `${x.s.level ?? 1}:${x.first}:${x.last}`;
-    const straysOf = (state: Projected[]): Placed<Projected>[] => strandedInSummaries(state, inputs, position, runsConfig, 'drained', true);
+    const straysOf = (state: Projected[]): Placed<Projected>[] => strandedInSummaries(state, runInputs, position, runsConfig, 'drained', true);
     const staleL1 = new Set<string>();
     {
       const named = new Set<string>();
@@ -675,7 +780,7 @@ export function planTopologyRepair(inputs: RepairInputs, options: RepairOptions 
         }
         let ok = own.length > 0 && own.every((p) => covered.has(p));
         if (!ok) {
-          const runs = runsInSummaries(state, inputs, position, runsConfig, 'drained', true).get(level)?.runs ?? [];
+          const runs = runsInSummaries(state, runInputs, position, runsConfig, 'drained', true).get(level)?.runs ?? [];
           const run = runs.find((r) => r.members.some((m) => m.first === stray.first && m.last === stray.last));
           ok = run !== undefined && run.members.length >= 2;
         }
@@ -924,7 +1029,7 @@ export function planTopologyRepair(inputs: RepairInputs, options: RepairOptions 
     while (changed) {
       changed = false;
       for (const s of alive()) {
-        if (s.level < 2 || s.sourceIds.length >= 2) continue;
+        if (s.level < 2 || s.sourceIds.length >= 2 || carries(s)) continue;
         const [childId] = s.sourceIds;
         const child = childId ? v.byId.get(childId) : undefined;
         if (child) setParent(child, undefined);
@@ -984,7 +1089,7 @@ export function planTopologyRepair(inputs: RepairInputs, options: RepairOptions 
     while (changed) {
       changed = false;
       for (const s of alive()) {
-        if (s.level < 2 || s.sourceIds.length >= 2) continue;
+        if (s.level < 2 || s.sourceIds.length >= 2 || carries(s)) continue;
         const [childId] = s.sourceIds;
         const child = childId ? v.byId.get(childId) : undefined;
         if (child) setParent(child, undefined);

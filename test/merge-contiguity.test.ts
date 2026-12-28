@@ -35,6 +35,10 @@ class Probe extends AutobiographicalStrategy {
       getAll: () => messageIds.map((id) => ({ id })),
     } as never);
   }
+  mergePositions(messageIds?: string[]): Map<string, number> {
+    if (messageIds) this.refreshStoreOrder(messageIds.map((id) => ({ id })));
+    return this.mergePositionIndex();
+  }
   mergeQueueLength(): number {
     return (this as unknown as { mergeQueue: unknown[] }).mergeQueue.length;
   }
@@ -42,7 +46,7 @@ class Probe extends AutobiographicalStrategy {
 
 class QuarantineProbe extends Probe {
   protected override checkMergeThreshold(): void {}
-  seedQuarantine(sourceIds: string[]): void {
+  seedQuarantine(sourceIds: string[], fields: { refusedAlone?: boolean } = {}): void {
     (this as unknown as { mergeQuarantine: Map<string, unknown> }).mergeQuarantine.set('q', {
       key: 'q',
       level: 2,
@@ -50,6 +54,7 @@ class QuarantineProbe extends Probe {
       attempts: 5,
       quarantinedAt: 1,
       lastOutcome: 'refusal',
+      ...fields,
     });
   }
   sweep(): void { this.sweepPaidOffMergeQuarantine(); }
@@ -72,6 +77,14 @@ function probe(): Probe {
   p.setChunks(Array.from({ length: 5000 }, (_, i) => `m-${i}`));
   return p;
 }
+
+test('merge position fallback is for no listing, not a supplied empty listing', () => {
+  const p = new Probe();
+  p.setChunks(['a', 'b']);
+  assert.deepEqual([...p.mergePositions()], [['a', 0], ['b', 1]]);
+  assert.deepEqual([...p.mergePositions(['a', 'b'])], [['a', 0], ['b', 1]]);
+  assert.deepEqual([...p.mergePositions([])], []);
+});
 
 test('contiguous run merges; a cross-era candidate is left out', () => {
   const p = probe();
@@ -173,6 +186,20 @@ test('partially paid quarantine is stale and swept', () => {
 
   p.sweep();
 
+  assert.equal(p.quarantineSize(), 0);
+});
+
+test('a record of sources refused alone stays while a source of it is unmerged, and goes with the last', () => {
+  const p = new QuarantineProbe({ adaptiveResolution: true, autoTickOnNewMessage: false });
+  const b = summary('b', 11, 20);
+  p.setSummaries([{ ...summary('a', 0, 10), mergedInto: 'L3-paid' }, b]);
+  p.seedQuarantine(['a', 'b'], { refusedAlone: true });
+
+  p.sweep();
+  assert.equal(p.quarantineSize(), 1);
+
+  p.setSummaries([{ ...summary('a', 0, 10), mergedInto: 'L3-paid' }, { ...b, mergedInto: 'L3-other' }]);
+  p.sweep();
   assert.equal(p.quarantineSize(), 0);
 });
 

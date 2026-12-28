@@ -57,7 +57,8 @@ export const PRICE = { miss: 1.0, cacheRead: 0.1, cacheWrite: 1.25 } as const;
 export const MAX_FOLD_LEVEL = 8;
 
 export interface ControlOptions {
-  /** Physical context window — the ONLY hard wall. */
+  /** Controller window bound W; in kv-stable this is the pre-grace total budget,
+   *  not the compile's rejection budget. */
   windowTokens: number;
   /** Operating budget B (< W). High-watermark HW defaults to this. */
   budgetTokens: number;
@@ -105,7 +106,7 @@ export interface ControlStep {
   perturbation: number;
   /** True when the controller folded this turn (a perturbation event). */
   folded: boolean;
-  /** True when even full folding could not fit under W (terminal). */
+  /** The adopted ideal cut exceeded the controller's W; not a refusal or a minimum-cut certificate. */
   escalated: boolean;
   deepestLevel: number;
 }
@@ -126,7 +127,7 @@ export interface ControlResult {
 }
 
 /**
- * Per-chunk fold-depth band from the saliency field: flat zone and pins are
+ * Per-chunk fold-depth band from the saliency field: the raw zone and pins are
  * raw (0); otherwise log-age banded against the base-k geometry. The "finest
  * requirement wins". This is the SOFT shape prior of the ideal cut (design
  * §13.3): phase A folds under it, phase B folds past it when W demands —
@@ -136,12 +137,12 @@ export interface ControlResult {
 export function foldDepthCap(
   chunk: PickerChunk,
   now: number,
-  flatZone: ReadonlySet<ChunkId>,
+  rawZone: ReadonlySet<ChunkId>,
   flatZoneChunks: number,
   mergeThreshold: number,
   maxLevel: number = MAX_FOLD_LEVEL,
 ): number {
-  if (chunk.pinned || flatZone.has(chunk.id)) return 0;
+  if (chunk.pinned || rawZone.has(chunk.id)) return 0;
   const age = Math.max(0, now - chunk.sequence);
   const ratio = age / Math.max(1, flatZoneChunks);
   if (ratio < 1) return 0; // just outside the flat zone → still raw
@@ -1008,14 +1009,13 @@ export interface ControlPlanParams {
   expandAtTokens?: number;
   /** The attractor both fold and un-fold aim for (soft target). */
   targetTokens: number;
-  /** Hard wall W — the only hard constraint (§13.2). */
+  /** Controller window bound W (§13.2); the compile checks its own rejection bound. */
   windowTokens: number;
   /** Trust region P on per-turn perturbation, in tokens the provider would
    *  re-read (exact `kvCost`, not a spatial gate). Within P the solver adopts
    *  the ideal cut outright; beyond it it adopts the ideal's newest changes
-   *  only (suffix adoption) unless an override fires (§13.4). Default =
-   *  windowTokens (a rendered layout never exceeds W, so the default trust
-   *  region never binds). */
+   *  only (suffix adoption) unless an override fires (§13.4). Defaults to
+   *  windowTokens, enough to cover the full cost of a plan that fits under W. */
   reachTokens?: number;
   /** Never override P for quality while preparing a future window. If the
    * smallest realizable change exceeds P, hold and report a pace floor. */
@@ -1048,8 +1048,10 @@ export interface ControlPlanParams {
    *  Also bounds how misallocated a dead-band hold may be before the solver
    *  self-heals. Default 0.35. */
   qualityGapRatio?: number;
-  /** Chunks forced to raw and never folded (flat zone / head / tail / pinned). */
+  /** Chunks forced to raw and never folded: the attended window (the flat
+   *  zone), and any head and pins kept raw. */
   rawZone: ReadonlySet<ChunkId>;
+  attendedChunks: number;
   /**
    * Chunks kept at their carried resolution (locked), never folded or
    * un-folded by the solve. The base lowers a lock to its pin-max-level when
@@ -1090,7 +1092,7 @@ export interface ControlPlan {
   folded: boolean;
   /** An un-fold (raise toward raw, to use budget headroom) happened this turn. */
   expanded: boolean;
-  /** Even full folding could not fit under W (terminal — production problem). */
+  /** The adopted ideal cut exceeds windowTokens (kv-stable's pre-grace total budget). */
   escalated: boolean;
   /** Exact prefix-invalidation cost of this plan vs the carried frontier:
    *  tokens the provider will re-read for this plan's choices (0 on a
@@ -1398,7 +1400,7 @@ function planUnreported(
 
   // Shape prior: soft per-chunk depth caps (log-age band + pin caps), with the
   // −1 sentinel marking the hard-protected set (never folded by anything).
-  const flatZoneChunks = p.rawZone.size;
+  const flatZoneChunks = p.attendedChunks;
   const caps = new Map<ChunkId, number>();
   for (const c of ordered) {
     let cap: number;
@@ -1601,10 +1603,11 @@ export function replayControlled(fullInputs: PickerInputs, opts: ControlOptions)
     // Plan this turn's frontier via the shared controller policy (the same code
     // KvStableStrategy runs): carry F_prev, hold the flat zone raw, fold to LW
     // when over HW, and un-fold to LW when under it — both reach-bounded, with
-    // [LW, HW] a no-op dead band; never past the hard wall W.
+    // [LW, HW] a no-op dead band. An adopted ideal over W is reported as
+    // escalated; the replay does not apply the compile's rejection check.
     const plan = planControlledFrontier(inputs, tree, {
       previous: fprev, foldAtTokens: HW, expandAtTokens: LW, targetTokens: LW,
-      windowTokens: opts.windowTokens, reachTokens, rawZone: flatZone, now, mergeThreshold,
+      windowTokens: opts.windowTokens, reachTokens, rawZone: flatZone, attendedChunks: flatZone.size, now, mergeThreshold,
       seedFromCarried: opts.seedFromCarried,
     });
     // The replay renders each turn's plan, so it reports the plan's overlap.

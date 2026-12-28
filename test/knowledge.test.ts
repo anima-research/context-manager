@@ -25,6 +25,7 @@ function getStrategyState(strategy: KnowledgeStrategy) {
       messages: any[];
       tokens: number;
       compressed: boolean;
+      summaryId?: string;
       phaseType?: string;
     }>,
     summaries: s.summaries as SummaryEntry[],
@@ -612,6 +613,108 @@ describe('KnowledgeStrategy', () => {
     });
   });
 
+  describe('Chunk sizes, boundaries and persistence', () => {
+    const names = { researchToolPrefixes: ['find_'], subagentToolPrefixes: ['spawn_'], lessonToolNames: ['note_save'] };
+
+    for (const [phase, tool] of [['research', 'find_papers'], ['subagent', 'spawn_reader']] as const) {
+      it(`by default, a ${phase} chunk's size limit is twice targetChunkTokens`, async () => {
+        for (const [length, held, chunked, what] of [
+          [700, 199, [4], 'one token under twice the target, the chunk takes the next call'],
+          [704, 200, [2, 2], 'at twice the target, the chunk closes before the next call'],
+        ] as const) {
+          cleanup();
+          const strategy = new KnowledgeStrategy({ targetChunkTokens: 100, recentWindowTokens: 50, ...names });
+          const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy });
+
+          for (const id of ['tu1', 'tu2']) {
+            manager.addMessage('Claude', [{ type: 'tool_use', id, name: tool, input: {} }]);
+            manager.addMessage('User', [{ type: 'tool_result', toolUseId: id, content: `Done ${id} ` + 'x'.repeat(length) }]);
+          }
+          for (let i = 0; i < 8; i++) {
+            manager.addMessage('User', [{ type: 'text', text: `Padding ${i} ${'x'.repeat(20)}` }]);
+          }
+
+          await manager.compile();
+          const chunks = getStrategyState(strategy).chunks.filter((c) => c.phaseType === phase);
+          const tokens = chunks.reduce((sum, c) => sum + c.tokens, 0);
+          assert.strictEqual(tokens, 2 * held, `premise: each call and its result hold ${held} tokens`);
+          assert.deepStrictEqual(chunks.map((c) => c.messages.length), chunked, what);
+          manager.close();
+        }
+      });
+    }
+
+    it('a phase change alone doesn\'t close a chunk of one message', async () => {
+      cleanup();
+      const strategy = new KnowledgeStrategy({ targetChunkTokens: 200, recentWindowTokens: 50, ...names });
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy });
+
+      manager.addMessage('User', [{ type: 'text', text: 'Look this up for me.' }]);
+      manager.addMessage('Claude', [{ type: 'tool_use', id: 'tu1', name: 'find_papers', input: {} }]);
+      manager.addMessage('User', [{ type: 'tool_result', toolUseId: 'tu1', content: 'found' }]);
+      for (let i = 0; i < 8; i++) {
+        manager.addMessage('User', [{ type: 'text', text: `Padding ${i} ${'x'.repeat(20)}` }]);
+      }
+
+      await manager.compile();
+      const chunks = getStrategyState(strategy).chunks;
+      const call = chunks.find((c) => c.messages.some((m: any) => m.content[0].type === 'tool_use'));
+      assert.strictEqual(call?.phaseType, 'research', 'premise: the call is research, so the phase changes after the text');
+      assert.deepStrictEqual(chunks[0]!.messages.map((m: any) => m.content[0].type), ['text', 'tool_use', 'tool_result']);
+      manager.close();
+    });
+
+    it('a last run of one message in the compressible span becomes a chunk', async () => {
+      cleanup();
+      const strategy = new KnowledgeStrategy({ targetChunkTokens: 200, recentWindowTokens: 50, ...names });
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy });
+
+      manager.addMessage('Claude', [{ type: 'tool_use', id: 'tu1', name: 'find_papers', input: {} }]);
+      manager.addMessage('User', [{ type: 'tool_result', toolUseId: 'tu1', content: 'found' }]);
+      const last = manager.addMessage('Claude', [{ type: 'text', text: `What the search shows ${'y'.repeat(240)}` }]);
+      manager.addMessage('User', [{ type: 'text', text: 'ok' }]);
+      manager.addMessage('Claude', [{ type: 'text', text: 'ok' }]);
+
+      await manager.compile();
+      const chunks = getStrategyState(strategy).chunks;
+      assert.deepStrictEqual(chunks[0]?.messages.length, 2, 'premise: the call and its result close a chunk at the phase change');
+      const holding = chunks.filter((c) => c.messages.some((m: any) => m.id === last));
+      assert.deepStrictEqual(holding.map((c) => c.messages.length), [1]);
+      manager.close();
+    });
+
+    it('persists no chunk records, including on reopening a store with summaries', async () => {
+      cleanup();
+      let calls = 0;
+      const membrane = {
+        complete: async () => ({ stopReason: 'end_turn', content: [{ type: 'text', text: `Summary ${++calls}` }] }),
+      };
+      const options = { targetChunkTokens: 100, recentWindowTokens: 50, compressionModel: 'test-model' };
+      const hasChunkState = (manager: ContextManager) => manager.getStore().listStates().some((s) => s.id.endsWith('autobio:chunks'));
+
+      let manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy: new KnowledgeStrategy(options), membrane: membrane as any });
+      try {
+        for (let i = 0; i < 24; i++) {
+          manager.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: `Talk ${i} ${'y'.repeat(120)}` }]);
+        }
+        await manager.compile();
+        for (let i = 0; i < 100 && !manager.isReady(); i++) await manager.tick();
+        assert.ok(manager.getSummariesInRange({ level: 1 }).length > 0, 'premise: the store holds summaries');
+        assert.strictEqual(hasChunkState(manager), false);
+      } finally {
+        manager.close();
+      }
+
+      manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy: new KnowledgeStrategy(options), membrane: membrane as any });
+      try {
+        assert.ok(manager.getSummariesInRange({ level: 1 }).length > 0, 'premise: the reopened store holds the summaries');
+        assert.strictEqual(hasChunkState(manager), false, 'after reopening');
+      } finally {
+        manager.close();
+      }
+    });
+  });
+
   describe('Compression Prompts', () => {
     it('should produce phase-specific compression instructions', async () => {
       cleanup();
@@ -830,10 +933,155 @@ describe('KnowledgeStrategy defaults and options', () => {
       },
     };
   }
-  async function settle(manager: ContextManager): Promise<void> {
-    for (let i = 0; i < 200 && !manager.isReady(); i++) await manager.tick();
+  async function settle(manager: ContextManager, afterTick?: () => void): Promise<void> {
+    for (let i = 0; i < 200 && !manager.isReady(); i++) {
+      await manager.tick();
+      afterTick?.();
+    }
     assert.ok(manager.isReady(), 'premise: compression finished');
   }
+
+  class MergeProbe extends KnowledgeStrategy {
+    seed(entry: SummaryEntry): void { this.pushSummary(entry); }
+    discover(): void { this.checkMergeThreshold(); }
+    setListing(rows: ReadonlyArray<{ id: string }>): void { this.refreshStoreOrder(rows); }
+    seedQueuedMerge(sourceIds: string[]): void { this.enqueueMerge({ level: 2, sourceIds }); }
+    queuedL2s(): string[][] { return this.mergeQueue.filter((m) => m.level === 2).map((m) => m.sourceIds); }
+  }
+
+  const mergeConfig = {
+    headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
+    compressionModel: 'test-model', l1HoldbackChunks: 0, adaptiveResolution: false,
+    maxSynthesisChunkTokens: 1, mergeThreshold: 2,
+  };
+  const addDialogue = (manager: ContextManager, n: number): string[] =>
+    Array.from({ length: n }, (_, i) =>
+      manager.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: 'Dialogue ' + 'word '.repeat(60) }]));
+
+  for (const seed of [0, 2]) {
+    it(`queues and lands Knowledge L2s ${seed ? 'after appending to a reopened store' : 'in a fresh store'}`, async () => {
+      cleanup();
+      const membrane = recordingMembrane() as never;
+      if (seed) {
+        const first = await ContextManager.open({
+          path: TEST_STORE_PATH, strategy: new KnowledgeStrategy(mergeConfig), membrane,
+        });
+        try {
+          addDialogue(first, seed);
+          await first.compile();
+          await settle(first);
+          assert.equal(first.getSummariesInRange({ level: 1 }).length, 1, 'premise: one L1 before reopening');
+        } finally {
+          await first.close();
+        }
+      }
+
+      const strategy = new MergeProbe(mergeConfig);
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane });
+      try {
+        const appended = addDialogue(manager, 8);
+        await manager.compile();
+        const offered = new Set<string>();
+        await settle(manager, () => {
+          for (const ids of strategy.queuedL2s()) offered.add(JSON.stringify(ids));
+        });
+        assert.equal(manager.getSummariesInRange({ level: 1 }).length, 4 + seed / 2);
+        assert.ok(offered.size > 0, 'threshold discovery queued an L2');
+        assert.ok(manager.getSummariesInRange({ level: 2 }).some((s) =>
+          appended.includes(s.lastMessageId) && offered.has(JSON.stringify(s.sourceIds))),
+        'a queued L2 covering an appended L1 landed');
+      } finally {
+        await manager.close();
+      }
+    });
+  }
+
+  for (const stage of ['discovery', 'queued'] as const) {
+    it(`holds a superseded Knowledge L1 out of a merge at ${stage}`, async () => {
+      cleanup();
+      const strategy = new MergeProbe(mergeConfig);
+      const membrane = recordingMembrane();
+      const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane: membrane as never });
+      try {
+        const [first, second] = addDialogue(manager, 2);
+        const leaf = (id: string, row: string, created: number, mergedInto?: string): SummaryEntry => ({
+          id, level: 1, sourceLevel: 0, content: id, tokens: 10, created,
+          sourceIds: [row], sourceRange: { first: row, last: row }, mergedInto,
+        });
+        const old = leaf('old', first!, 1);
+        const current = leaf('current', first!, 2, 'parent');
+        const neighbour = leaf('neighbour', second!, 3);
+        const parent: SummaryEntry = {
+          ...current, id: 'parent', level: 2, sourceLevel: 1, sourceIds: [current.id], mergedInto: undefined,
+        };
+        strategy.seed(old);
+        strategy.seed(neighbour);
+        strategy.setListing(manager.getAllMessages()); // Isolate the generation check from listing freshness.
+        const staleGroup = [old.id, neighbour.id];
+        if (stage === 'queued') {
+          strategy.seedQueuedMerge(staleGroup);
+          assert.deepStrictEqual(strategy.queuedL2s(), [staleGroup], 'premise: the group was queued');
+          // A sibling can append a generation without changing the existing payloads.
+          for (const entry of [current, parent]) {
+            manager.getStore().appendToStateJson('default/autobio:summaries', entry);
+          }
+          await settle(manager);
+          assert.equal(membrane.requests.length, 0, 'the superseded source cannot reach the provider');
+          assert.equal(strategy.getMergeQuarantineStatus().records[0]?.lastOutcome, 'lineage_unverifiable');
+        } else {
+          strategy.seed(current);
+          strategy.seed(parent);
+          strategy.discover();
+          assert.deepStrictEqual(strategy.queuedL2s(), [], 'the superseded source is not offered');
+        }
+        assert.equal(strategy.getSummary(old.id)?.mergedInto, undefined);
+      } finally {
+        await manager.close();
+      }
+    });
+  }
+
+  it('merges adjacent L1s after a size recut removes one chunk link', async () => {
+    cleanup();
+    const config = {
+      headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
+      compressionModel: 'test-model', l1HoldbackChunks: 0,
+    };
+    const membrane = recordingMembrane() as never;
+    const tools = [{ name: 'mcpl:search', description: 'search', inputSchema: { type: 'object' } }] as never;
+    const first = await ContextManager.open({
+      path: TEST_STORE_PATH, membrane,
+      strategy: new KnowledgeStrategy({ ...config, maxSynthesisChunkTokens: 5000, mergeThreshold: 99 }),
+    });
+    let l1Ids: string[];
+    try {
+      first.setToolDefinitions(tools);
+      const dialogue = Array.from({ length: 4 }, (_, i) =>
+        first.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: 'Dialogue ' + 'word '.repeat(60) }]));
+      const call = first.addMessage('Claude', [{ type: 'tool_use', id: 'search', name: 'mcpl:search', input: {} }]);
+      const result = first.addMessage('User', [{ type: 'tool_result', toolUseId: 'search', content: 'Result ' + 'word '.repeat(60) }]);
+      await first.compile();
+      await settle(first);
+      const l1s = first.getSummariesInRange({ level: 1 });
+      assert.deepStrictEqual(l1s.map((s) => s.sourceIds), [dialogue, [call, result]], 'premise: adjacent authored L1s');
+      l1Ids = l1s.map((s) => s.id);
+    } finally {
+      await first.close();
+    }
+
+    const strategy = new KnowledgeStrategy({ ...config, maxSynthesisChunkTokens: 1, mergeThreshold: 2 });
+    const reopened = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane });
+    try {
+      reopened.setToolDefinitions(tools);
+      await reopened.compile();
+      assert.deepStrictEqual(getStrategyState(strategy).chunks.map((c) => [c.messages.length, c.summaryId]),
+        [[2, undefined], [2, undefined], [2, l1Ids[1]]], 'premise: only the research L1 still matches a chunk');
+      await settle(reopened);
+      assert.deepStrictEqual(reopened.getSummariesInRange({ level: 2 }).map((s) => s.sourceIds), [l1Ids]);
+    } finally {
+      await reopened.close();
+    }
+  });
 
   it('by default, research takes at most 0.3 of the L1 room', () => {
     const strategy = new KnowledgeStrategy({ targetChunkTokens: 100, recentWindowTokens: 50 });

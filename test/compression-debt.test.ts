@@ -37,13 +37,13 @@ class Probe extends AutobiographicalStrategy {
   /** The report reads the quarantine ledger only when there is a store, so this gives it one whose ledger read throws. */
   breakLedger(error: unknown = new Error('ledger unreadable (test)')): void {
     const self = this as unknown as { store: unknown; readCompressionQuarantineProjection(): unknown };
-    self.store ??= {};
+    self.store ??= { getStateJson: () => null };
     self.readCompressionQuarantineProjection = () => { throw error; };
   }
   /** A store whose ledger reads, holding `records` quarantine records. */
   ledgerHolding(records: number): void {
     const self = this as unknown as { store: unknown; readCompressionQuarantineProjection(): unknown };
-    self.store ??= {};
+    self.store ??= { getStateJson: () => null };
     self.readCompressionQuarantineProjection = () => new Map(Array.from({ length: records }, (_, i) => [`k${i}`, {}]));
   }
   mendLedger(): void {
@@ -296,7 +296,8 @@ describe('getCompressionDebt when it can\'t read what it reports', () => {
 
     const merge = fresh();
     merge.breakLedger();
-    merge.setMergeQuarantine(['abc123']);
+    const store = (merge as unknown as { store: { getStateJson: (id: string) => unknown } }).store;
+    store.getStateJson = () => [{ key: 'abc123', sourceIds: ['a', 'b'], lastOutcome: 'refusal' }];
     const mergeDebt = merge.getCompressionDebt(NOW);
     assert.equal(mergeDebt.state, 'degraded', 'a merge-quarantine record already makes it degraded');
     assert.equal(mergeDebt.mergeQuarantineCount, 1, 'the merge count it could read is kept');

@@ -265,6 +265,78 @@ describe('kv-unified records each cache marker where its message ends', () => {
   });
 });
 
+describe('kv-unified cache reuse across compiles', () => {
+  // Each recall pair is one layout unit. Leave raw history between the last
+  // answer and the moving recent window, including a body with a layout key.
+  function place(config: Record<string, unknown> = {}) {
+    const strategy = kvUnified(config) as unknown as {
+      placeCacheMarkers(entries: ContextEntry[], head: ReadonlySet<string>, tail: ReadonlySet<string>): number | null;
+    };
+    return (summaries: string[], recent: number, edit = false) => {
+      const entries: ContextEntry[] = [];
+      const tail = new Set<string>();
+      function add(text: string, fields: Partial<ContextEntry>) {
+        entries.push({ index: entries.length, participant: 'u', content: [{ type: 'text', text }], ...fields });
+      }
+      for (const id of summaries) {
+        const refs = [{ id, level: 1 }];
+        add('recall', { participant: 'Context Manager', sourceRelation: 'derived', summaries: refs });
+        add(id.repeat(100), { participant: 'a', sourceRelation: 'derived', summaries: refs, cacheLayoutKey: id });
+      }
+      add('raw body', { sourceMessageIds: ['m0', 'm1'], cacheLayoutKey: 'm1', sourceRelation: 'copy' });
+      for (let i = 0; i < recent; ++i) {
+        const id = 't' + i;
+        tail.add(id);
+        add(edit && i === 0 ? 'xx' : id, { sourceMessageId: id, sourceRelation: 'copy' });
+      }
+      const changed = strategy.placeCacheMarkers(entries, new Set(), tail);
+      const marked = entries.filter(e => e.cacheMarker);
+      assert.ok(marked.length <= 4);
+      assert.ok(marked.every(e => e.sourceMessageId || e.cacheLayoutKey), 'no recall question is marked');
+      return { changed, marks: marked.map(e => e.cacheLayoutKey ?? e.sourceMessageId) };
+    };
+  }
+  const history = Array.from({ length: 12 }, (_, i) => String.fromCharCode(65 + i));
+
+  it('marks the latest answer and a whole merge group earlier, ahead of raw middle messages', () => {
+    const compile = place();
+    const initial = compile(history, 8);
+    assert.equal(initial.changed, null);
+    assert.deepEqual(initial.marks, ['F', 'H', 'L', 't7']);
+    const added = compile([...history, 'M'], 8);
+    assert.equal(added.changed, 24, 'the old summary prefix ends just before the first change');
+    assert.ok(added.marks.includes('M') && added.marks.includes('G'));
+    const merged = compile([...history.slice(0, 7), 'combined'], 8);
+    assert.equal(merged.changed, 15, 'the common question survives, the answer changes');
+    assert.ok(merged.marks.includes('combined'));
+  });
+
+  it('keeps the history fallback when the previous compile was never submitted', () => {
+    const compile = place();
+    compile(history, 8);
+    const append = compile(history, 50);
+    assert.equal(append.changed, 33);
+    assert.deepEqual(append.marks, ['F', 'H', 'L', 't49']);
+    const edited = compile(history, 100, true);
+    assert.equal(edited.changed, 25);
+    assert.ok(!edited.marks.includes('t49'), 'the edited prefix is not reusable');
+    assert.ok(edited.marks.includes('t99'));
+  });
+
+  it('fills coincident boundaries without marking the same entry twice', () => {
+    const compile = place({ mergeThreshold: 4 });
+    // Two thirds of this history ends at H, also four answers behind L.
+    assert.deepEqual(compile(history, 8).marks, ['H', 'L', 'm1', 't7']);
+    assert.deepEqual(compile(history, 8).marks, ['H', 'L', 'm1', 't7']);
+  });
+
+  it('uses the configured merge threshold and leaves short histories on the original layout', () => {
+    const compile = place({ mergeThreshold: 3 });
+    assert.deepEqual(compile(history, 8).marks, ['H', 'I', 'L', 't7']);
+    assert.deepEqual(compile(history.slice(0, 3), 8).marks, ['A', 'B', 'm1', 't7']);
+  });
+});
+
 describe("a request whose marker count differs from its compile's", () => {
   it('keeps no cache reference and is logged once; nothing else is logged', async () => {
     const c = CASES['everything in the recent window: only the last message is marked']!;

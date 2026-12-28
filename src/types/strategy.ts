@@ -1,5 +1,6 @@
+import type { CompressionInstructions } from '../compression-instructions.js';
 import type { JsStore } from '@animalabs/chronicle';
-import type { Membrane, ContentBlock, ToolDefinition } from '@animalabs/membrane';
+import type { Membrane, ContentBlock, NormalizedRequest, ToolDefinition } from '@animalabs/membrane';
 import type { StoredMessage, MessageId, Sequence } from './message.js';
 import type { FoldDiff } from '../adaptive/fold-diff.js';
 import type {
@@ -368,7 +369,9 @@ export interface ContextStrategy {
    * While the manager is in legacy mode its window is the record, so a row
    * enters it when this manager stores it: the call comes from inside the
    * addMessage that stored it, after a holdCompression hold is placed, and
-   * its synchronous part runs before addMessage returns. A sharded add is
+   * its synchronous part normally runs before addMessage returns. For the
+   * onNewMessage adapter, a failed scope/window-mode observation leaves the
+   * notification pending for a later notification on this manager. A sharded add is
    * told once, after every shard is stored, with every shard, as a
    * presentRows gives a body; a strategy with only onNewMessage hears each
    * shard in turn at that point. A sharded write that fails tells the
@@ -525,7 +528,12 @@ export interface ContextStrategy {
    * form of onPresented, called only for a strategy without onPresented, at
    * the points onPresented says. While the manager is in legacy mode, that
    * is after a message is added to the store, inside the write that stored
-   * it, so its synchronous part runs before addMessage returns. Once a host
+   * it, so its synchronous part normally runs before addMessage returns.
+   * If the adapter cannot read its scope or window mode, the rows remain
+   * pending in memory on this manager until a later notification; close
+   * discards them. The failure is logged once per episode, and
+   * `ContextManager.stats().pendingStrategyNotifications` counts what waits.
+   * Once a host
    * presents rows on the branch, it is from presentRows, once per row
    * presented, in window order, and no longer at the add: a row stored and
    * not presented isn't in the window the context reads. Each row's call
@@ -562,15 +570,15 @@ export interface ContextStrategy {
    * Select and order context entries for compilation.
    * This is the core method that determines what goes in the context window.
    *
-   * `opts.dryRun` requests a NON-COMMITTING select: the returned entries are
-   * what a real compile at this budget would produce, but no fold resolutions
-   * or chunk records are persisted, no compression/merge work is enqueued, no transition
-   * bookkeeping is advanced, and what a select leaves for the next one or for
-   * observers (its cache-marker baseline, transition status, render stats,
-   * and calibration's estimate and arming) stays as the last committing
-   * select left it. Implementations that cannot
-   * honour it must ignore it only if they are already side-effect-free; any
-   * path that commits state MUST gate on it.
+   * `opts.dryRun` requests a non-committing layout calculation: do not persist
+   * fold resolutions or chunk records, enqueue compression or merge work, or
+   * advance live bookkeeping (the cache-marker baseline, transition status,
+   * render stats, and calibration estimate and arming). This is not
+   * side-effect-free: adaptive dry floor-warning keys can persist across dry
+   * selects and leave probes, independently of live suppression. A dry
+   * compile can also release an expired hold before selecting. See
+   * `SelectOptions.dryRun`. Paths that commit layout or enqueue work
+   * must honor the option.
    */
   select(
     store: MessageStoreView,
@@ -729,39 +737,37 @@ export interface RenderedSummaryInfo {
  * `dryRun` exists because a select is NOT side-effect-free: it commits fold
  * resolutions and chunk records to Chronicle, enqueues real compression work,
  * and leaves state the next compile and observers read. An operator UI that
- * previews a hypothetical budget must change none of it, or every slider drag
- * would rewrite the fold plan, spend LLM tokens and change what the next real
- * compile sends. The field's doc gives the whole contract.
+ * previews a hypothetical budget must not rewrite the fold plan, spend LLM
+ * tokens or change what the next real compile sends. See the field's contract
+ * for the diagnostic and expired-hold exceptions.
  */
 export interface SelectOptions {
   /**
-   * Compute the layout without committing anything: no resolution persistence,
+   * Compute the layout without persisting it or scheduling work for it.
+   * For AutobiographicalStrategy this means no resolution persistence,
    * no chunk record and no compression queued for a chunk the select's
    * rebuild closes, no produce/merge enqueue, no shadow production pick, no
-   * transition bookkeeping, and nothing a select leaves for the next one or for
-   * observers (the cache-marker baseline, the transition status, the render
-   * stats, calibration's estimate, arming and store view, the store order, the
-   * head-window memo, and whether chunk records are trusted), all on every
-   * path out, throws included.
+   * transition bookkeeping left for later selects, and no changes to the
+   * live cache-marker baseline, transition status, render stats, calibration
+   * (including arming and store view), store order, head-window memo, or
+   * chunk-record trust on any path out, throws included.
    *
-   * What a dry select refuses is what a real compile refuses, with one
-   * exception: an over-budget plan is not thrown at the plan check. A plain
-   * dry compile then returns that plan's entries with no verdict, and
-   * `previewContext` is where infeasibility is reported. The head-and-tail
-   * check before the plan check, and any later stage that can't fit, still
-   * throw as for a real compile, leaving nothing behind; `previewContext`
-   * reports an over-budget throw, as the plan's own preview when the plan was
-   * already over the budget (the live compile refuses it at the plan check),
-   * and passes any other throw through. The passthrough strategies throw
-   * none of their budget refusals on a dry select: it returns what they would
-   * send, over the budget or without the newest message, with no verdict,
-   * and they have no `previewContext` report.
+   * Dry selects can log diagnostics. Adaptive floor-warning deduplication
+   * retains keys across dry selects (including leave probes) until dry-lane
+   * floor recovery, FIFO eviction, or branch initialization. This does not
+   * read, suppress, or clear live warnings.
    *
-   * A compression hold ends at its deadline, whoever looks: the manager
-   * releases an expired hold at any compile or hold query, a dry compile
-   * included, and that release is the one thing a dry compile can leave.
-   * The release's rebuild commits; the dry select then restores the state it
-   * found after that rebuild.
+   * On a dry select, both passthrough strategies skip their own
+   * context-budget refusals. Passthrough can return just the system changes
+   * without the newest conversation message; windowed passthrough can
+   * return an over-budget window, including when it keeps the newest
+   * message to make progress. Neither gives a `previewContext` verdict.
+   * These exemptions do not bypass `ContextManager.compile`'s
+   * `requestLimitTokens` check.
+   *
+   * After validating options, the manager releases expired compression
+   * holds before selecting, even in a dry compile. This can trigger a
+   * committing rebuild before the strategy takes its dry-run snapshot.
    */
   dryRun?: boolean;
   /**
@@ -899,21 +905,25 @@ export interface SelectOptions {
   /** The most the whole request may hold, in tokens, as the provider limits
    * it: the selected window, the message injections, `requestOverhead` and
    * the budget's `reserveForResponse` together, with any tool-result stubs
-   * an AutobiographicalStrategy's pairing repair adds to the window. Given,
-   * the select keeps that sum within it, in the window's units at the
-   * compile's multiplier (for a strategy that doesn't calibrate, such as the
-   * passthrough strategies, as the store's estimator prices it), the
-   * strategy's over-budget grace included; while an AutobiographicalStrategy's
-   * multiplier is provisional, it keeps the sum within it priced at the
-   * calibration's ceiling, by scaling its price at the provisional
-   * multiplier. The store rounds each block's price at that multiplier, by
-   * up to half a token, so at a true rate up to the ceiling the request can
-   * pass the limit by up to half a token a block, scaled by the ceiling over
-   * the multiplier. A select whose sum would still pass it, or whose
-   * limit leaves the window no room, refuses with an `OverBudgetError`.
+   * an AutobiographicalStrategy's pairing repair adds to the window. The
+   * stock strategies use the limit to constrain the window budget. A
+   * successful `ContextManager.compile` keeps the estimated sum within the
+   * limit, in the window's units at the compile's multiplier (for a
+   * strategy that doesn't calibrate, such as the passthrough strategies,
+   * as the store's estimator prices it), the strategy's over-budget grace
+   * included. While an AutobiographicalStrategy's multiplier is
+   * provisional, the estimate uses the calibration's ceiling, by scaling
+   * the price at the provisional multiplier. The store rounds each block's
+   * price at that multiplier by up to half a token, so at a true rate up
+   * to the ceiling the request can pass the limit by up to half a token
+   * a block, scaled by the ceiling over the multiplier. The stock
+   * strategies refuse with `OverBudgetError` if the limit leaves the
+   * window no room.
    * It needs `requestOverhead`: one given without it, or one that isn't a
    * positive finite number, is refused with a `TypeError` before anything is
-   * selected. */
+   * selected. After selection, `ContextManager.compile` checks the estimated
+   * request total and throws `OverBudgetError` if it exceeds the limit, even
+   * if a dry passthrough select returned over-limit entries. */
   requestLimitTokens?: number;
 }
 
@@ -949,8 +959,14 @@ export interface PreviewResult {
   requestAllowanceTokens?: number;
   /** True when the layout fits under the hard budget. */
   fits: boolean;
-  /** True when the picker could not fold any further, and when the request
-   *  limit leaves the window no room at any fold. */
+  /** The plan's exhaustion flag (see `OverBudgetDiagnostics.pickerExhausted`
+   *  for the picker normalization) when reporting a plan, including one
+   *  already over budget, or a tool-pairing stub refusal after a fitting plan.
+   *  Otherwise a refusal reports true: both before planning, where no solver
+   *  ran, and after a fitting plan, including a late emission refusal even
+   *  when the solver reported false. A stub refusal without a plan also
+   *  reports true. Not proof that nothing can be folded: read `clearedBy`
+   *  and `producedCount` for compression work. */
   exhausted: boolean;
   /**
    * When the layout doesn't fit: what clears that refusal besides a larger
@@ -983,12 +999,14 @@ export interface PreviewResult {
   /**
    * The rendered context this layout would produce. Only present when the
    * caller asked for it (`{render:true}`) — on a large store these entries are
-   * megabytes, so they are opt-in rather than always returned.
+   * megabytes, so they are opt-in rather than always returned. Absent on
+   * budget refusal, including an over-budget plan refused before rendering.
    */
   entries?: ContextEntry[];
   /**
    * Segment breakdown (head / middle / tail / summaries-by-level) for the
-   * HYPOTHETICAL compile. Also `{render:true}` only. Distinct from
+   * HYPOTHETICAL compile. Also `{render:true}` only, and absent on budget
+   * refusal, including a plan refused before rendering. Distinct from
    * `getRenderStats()`, which describes the last live compile, or is null
    * before one.
    */
@@ -1154,7 +1172,7 @@ export interface IngressChunkResult {
 export interface ResettableStrategy extends ContextStrategy {
   /** Reset the head window to start from a new message ID. */
   resetHeadWindow(newStartId: string | null): void;
-  /** Generate a transition summary from the current head window + summaries. */
+  /** Generate a transition summary from the current head window + summaries; throws, with no call made, where a refused merge's summaries are left out of it and nothing remains. */
   generateTransitionSummary(ctx: StrategyContext): Promise<string>;
 }
 
@@ -1608,6 +1626,13 @@ export interface CompressionQuarantineStatus {
    * its all-clear nor calls its handler until a read succeeds.
    */
   unreadable?: true;
+  /**
+   * Optional episode-end intent, never proof of coverage or debt payment.
+   * `quarantine-empty` means only no held records (sweeps also clear orphans).
+   * `operator-waiver-requested` is known only in the observing live episode;
+   * a write may still have failed. Absent/unknown reasons remain neutral.
+   */
+  clearReason?: 'quarantine-empty' | 'operator-waiver-requested';
 }
 
 /** Why a load's repair dropped a summary that held text (LoadRepairReport). */
@@ -1675,7 +1700,7 @@ export interface LoadRepairReport {
   emptyDropped: number;
 }
 
-/** One quarantined span: a chunk's messages, which stay raw while it's quarantined. */
+/** One held span; retained records can outlive raw debt after cleanup failures. */
 export interface CompressionQuarantineSpan {
   /** The span's identity: the hash of its chunk's message ids. */
   chunkSourceHash: string;
@@ -1684,12 +1709,12 @@ export interface CompressionQuarantineSpan {
   lastMessageId: string | null;
   /**
    * How long since its chunk closed, from the newest of its messages'
-   * timestamps: how long it has stayed raw. Null when unknown.
+   * timestamps. Not proof it is still raw; cleanup may have failed. Null when unknown.
    */
   closedAgeMs: number | null;
   /**
    * When its earliest record was made (ms since the epoch): how long it has
-   * been refused, where `closedAgeMs` is how long it has stayed raw. The
+   * been refused, where `closedAgeMs` measures time since chunk closure. The
    * alarm line shows it as "refusing since". A re-cut chunk's records start
    * over.
    */
@@ -1817,16 +1842,22 @@ export interface KvUnifiedConfig {
    */
   engine?: 'auto' | 'subtree' | 'dag';
   /**
-   * How producible merges are measured against the live cut (see
-   * `KvUnifiedOptions.latentDemand.mode`). `joint` unless set to
-   * `individual`: one what-if solve with every candidate present, instead of
-   * two solves per candidate. The gain gating a demand is then the set's,
-   * measured once, and a compile with a merge backlog pays one extra solve.
-   * In either mode a merge in the merge quarantine is not a candidate: its
-   * request would be refused, and a joint cut that used it would hide the
-   * merge it would otherwise demand.
+   * How producible merges are measured for feasible-cut welfare (see
+   * `KvUnifiedOptions.latentDemand.mode`). `joint` (default) evaluates the
+   * candidate set in one what-if forest; `individual` evaluates candidates
+   * separately. A quarantined merge is not a welfare candidate.
+   * Pressure ignores this setting; see `pressureMergeMaxCandidates`.
    */
   latentDemandMode?: 'individual' | 'joint';
+  /**
+   * When no cut fits the nominal budget, evaluate up to this many individual
+   * minimum-token merge what-ifs per picker run (default 16; 0 disables).
+   * Applies to live and production-target picks, not feasible-cut welfare
+   * or threshold production. Bounds comparisons, not discovery or cut cost.
+   * Pressure can reoffer a now-legal authorization refusal, but cannot
+   * override provider quarantine or source holds.
+   */
+  pressureMergeMaxCandidates?: number;
   /**
    * What the thinking a change would drop is worth, in points per token,
    * on a compile for a model that binds thinking
@@ -1873,8 +1904,11 @@ export interface AutobiographicalConfig {
   /**
    * Interval for the repeating compression-quarantine alarm (stderr +
    * registered handler) while ANY chunk is quarantined. Quarantined chunks
-   * are a guaranteed eventual outage — the alarm repeats until the
-   * quarantine empties. Default 15 min; 0 disables (tests only).
+   * can exhaust the context budget while raw; stale holds can remain after
+   * best-effort cleanup failures, so the alarm is not proof of debt. It repeats until the
+   * quarantine empties, checked only when tick runs (no independent timer).
+   * Unreadable status suppresses the normal notification. Default 15 min;
+   * 0 disables (tests only).
    */
   quarantineAlarmIntervalMs?: number;
   /** Target tokens per chunk (~3000) */
@@ -1903,6 +1937,9 @@ export interface AutobiographicalConfig {
    *  background promise so compression runs automatically without the
    *  framework calling tick() explicitly. The name is the hook's older one. */
   autoTickOnNewMessage: boolean;
+  /** Base instruction-hook customization; see docs/compression-instructions.md. */
+  compressionInstructions?: CompressionInstructions;
+
   /** System prompt for summarization */
   summarySystemPrompt?: string;
   /** User prompt template for summarization. Use {content} for the transcript. */
@@ -1921,7 +1958,8 @@ export interface AutobiographicalConfig {
    * present in them. Reading mode (a portion of a much larger message, or a
    * merge of portions of one) keeps its own instructions, which have no
    * witnessed variant, except that the split rung's pieces and a merge
-   * retried after a refusal take the witnessed one.
+   * retried after a refusal take the witnessed one (or the configured
+   * `witnessedChunk`/`witnessedMerge` template for that separate hook).
    */
   witnessedBeforeSequence?: number;
   /**
@@ -1989,7 +2027,7 @@ export interface AutobiographicalConfig {
    * reading instruction, which has no witnessed variant: it asks the agent
    * to speak in its own voice as the reader. The split rung's pieces and a
    * merge retried after a refusal take the witnessed instruction instead of
-   * the reading one.
+   * the reading one, including with custom templates.
    *
    * The reminder follows the target whatever instruction it gets. An
    * override of `getCompressionInstruction` or `getMergeInstruction` that
@@ -1998,8 +2036,9 @@ export interface AutobiographicalConfig {
    * with this reminder. It doesn't reach a reading-mode chunk or merge,
    * which takes `getReadingChunkInstruction` or `getReadingMergeInstruction`
    * (though the split rung's pieces take `getCompressionInstruction`), or a
-   * merge retried after a refusal, which takes the base merge instruction,
-   * the witnessed one when every source is witnessed.
+   * merge retried after a refusal, which takes `getSourceMergeInstruction`:
+   * its base implementation uses `merge`/`witnessedMerge` templates or the
+   * corresponding built-in formatter, ignoring reading mode.
    *
    * Unset: every target uses `identityReminder` (unchanged behavior).
    */
@@ -2383,7 +2422,32 @@ export interface AutobiographicalConfig {
    * `end_turn` + nonempty text). Each rejected attempt increments a
    * persisted counter on the merge-queue entry; when the counter reaches
    * this limit the merge is dequeued into the durable merge quarantine
-   * (never silently retried in a loop, never canonized). Default: 5.
+   * (never silently retried in a loop, never canonized). A provider's policy
+   * block ends the attempts sooner (`compressionFallbackModel`). Default: 5.
+   *
+   * Once an attempt was refused for its content, the last one is sent for the
+   * sources alone: no head window, no recalled history, the summaries as they
+   * are. A group refused for what stood before it merges there. With a limit
+   * of 1 there is no such attempt.
+   *
+   * While the quarantine holds a group (its merge could be retried as it
+   * stands), its summaries stay in the agent's context as they are, and
+   * merges form around them. Where the model or its provider refused the
+   * sources alone, on any attempt, later requests that compress a
+   * chunk, merge, or write a transition summary leave the summaries out, so
+   * what was refused isn't sent again as history: neither their text, nor
+   * the summaries and messages they were written from, which a pin doesn't
+   * bring back either. The request says nothing of the gap; the compression
+   * log's entry for a chunk's or merge's call names the summaries
+   * (`excluded_summary_ids`). Each is sent again once it merges or the
+   * record is cleared (`clearMergeQuarantine`). The group is tried alone
+   * again after a later merge lands on `compressionModel` or, the first time,
+   * when that model, the system prompt, the tools or the merge instruction
+   * change, at most three times on a model. Once a try after a landing is
+   * refused, later landings don't bring another until one of those changes.
+   * A merge that only failed
+   * otherwise, or was refused only with history in its request, leaves its
+   * summaries in the requests.
    */
   mergeAttemptLimit?: number;
   /**
@@ -2399,9 +2463,61 @@ export interface AutobiographicalConfig {
    * merge only with an unmerged summary of its level beside it, and one
    * with none beside it stays at its level. Sources of a merge quarantined
    * after provider failures are held the same way while its group could be
-   * retried as it stands. Use for summaries awaiting review.
+   * retried as it stands, and where they were refused alone
+   * later compression requests leave them out too (`mergeAttemptLimit`); an
+   * operator's hold leaves a summary in them. Use for summaries awaiting review.
    */
   mergeHoldSummaryIds?: string[];
+  /**
+   * Carry a summary no merge can take up a level, unchanged, until it stands
+   * beside summaries it can merge with. Default false: nothing changes
+   * unless this is set.
+   *
+   * Merges take only neighbours of one level, so a summary left between
+   * higher summaries (a merge-quarantined group cleared after its
+   * neighbours merged, a chunk that landed late, the end of a run before a
+   * hold) never folds deeper, and it parts the runs on its two sides. So
+   * does one left out of merges as too wide for its level
+   * (`mergeMaxSourceSpanMessages`). With this set, the merge check gives
+   * each such summary a parent one level up that is the same memory (its
+   * text, verbatim response blocks and token count), with no model call,
+   * marked `carriedFrom`. At the new level it joins a run and merges as any
+   * summary does, with an ordinary summarizer call over the run, or it is
+   * carried again. It stops at the level of the highest summary beside it.
+   *
+   * A summary is carried only when all of these hold:
+   * - it has no parent, is not in a queued merge, and is not held (an
+   *   operator hold, or the source of a quarantined merge);
+   * - no merge at its level can take it: it is alone in a run that is
+   *   neither the newest nor waiting, as `getStrandedSummaries` lists, or
+   *   its span is too wide for its level;
+   * - an unparented summary of a higher level stands strictly beside it, no
+   *   listed message between them;
+   * - nothing that held-up work could still fill stands between it and the
+   *   summaries beside it: no quarantined chunk, quarantined merge or hold
+   *   (the `beside` of a stranded summary is empty);
+   * - it is the one form of every message from its first to its last: a
+   *   summary with another's messages inside its span, or a superseded L1
+   *   generation, is never carried, so a level's wider span limit never
+   *   lets through what the limit exists to keep out.
+   *
+   * A resident's own merge check reads each level's last run as the newest,
+   * which waits to grow, so a summary alone in it is not carried there. A
+   * drain reads a run with a higher summary after it as one that can't grow
+   * (see `drain-autobiographical`), and carries it. Without speculative
+   * production the check reads L1 and L2 only, and carries only an L1.
+   *
+   * A compile never renders a carried entry: the selects read the summaries
+   * without them, the summary carried standing in the entry's place, so the
+   * agent's window is what it was before the carry until a merge over the
+   * entry lands, and then that merge's summary is the next level its
+   * messages fold to. `searchSummaries` and `listSummariesInRange` read
+   * them the same way. A summarizer request names a carried entry by its
+   * own id, as it names any summary of that level, and answers with the
+   * text of the summary it carries as that stands. `previewCarries` lists
+   * what the rule would do to a store as it stands.
+   */
+  carryStrandedSummaries?: boolean;
   /**
    * Store-topology policy. On every load the summary archive is audited for
    * crossed ownership: a summary whose leaves are not contiguous among the
@@ -2432,8 +2548,10 @@ export interface AutobiographicalConfig {
    * A kv-unified config that explicitly opts into gap handling
    * (`preserveGapBearingSummaries` or `treeifyNonContiguousSummaries`)
    * defaults to `'report'`: those stores are known to carry gaps.
-   * Independent of this policy, a merge that WOULD mint a crossed node is
-   * never executed: it is refused into the merge quarantine.
+   * Independent of this policy, topology is checked before dispatch and
+   * again before landing. Invalid groups enter merge quarantine. If the
+   * topology changes during a call, the provider may already have run, but
+   * the crossed parent is not written.
    */
   topologyPolicy?: 'reject' | 'report';
   /**
@@ -2460,7 +2578,7 @@ export interface AutobiographicalConfig {
   auditOnly?: boolean;
   /** Legacy first-choice target-only merge request. Default false. */
   compressionMergeSourceOnly?: boolean;
-  /** Use target-only merge request only on the final persisted merge attempt. Default false. */
+  /** Use target-only merge request only on the final persisted merge attempt, also where no attempt was refused (`mergeAttemptLimit` has it so after a refusal). Default false. */
   compressionMergeSourceOnlyFallback?: boolean;
   /** Token target for each summary at any level (default: 2000) */
   summaryTargetTokens?: number;
@@ -2590,8 +2708,9 @@ export interface AutobiographicalConfig {
    * The rung is SKIPPED unless `intoTool` is among the tools the host declared:
    * the summarizer is the agent, and it must never be shown itself using a tool
    * it does not have. Enabling (or changing) this is a new request regime, so
-   * already-quarantined chunks earn a fresh bounded attempt without a manual
-   * clear. See `tool-prose-hoist.ts` for the canary record.
+   * a previously unseen regime can allow a fresh bounded attempt without a
+   * manual clear. Returning to a used regime is still subject to its retained
+   * exact-key, family and shape-cap holds. See `tool-prose-hoist.ts` for the canary record.
    */
   compressionToolProseFallback?: {
     /** Declared name of the real note-taking tool that receives the prose. */
@@ -2613,6 +2732,88 @@ export interface AutobiographicalConfig {
    * the entry as `stitched`). Off by default.
    */
   compressionSplitFallback?: boolean;
+  /**
+   * Fallback-model rung: a model to send the canonical request to, with only
+   * its model changed, once the compression model has refused on every rung
+   * that keeps it writing the memory in full. It runs before the split rung
+   * and before quarantine, for an L1 and for a merge (after the merge's last
+   * attempt), and only when every answer so far was a refusal (of a merge's
+   * last attempt, sent for its sources alone, any failure): a provider
+   * error, a truncated or empty generation, or an overload is handled as
+   * before. Its memory is stored as text alone, without the reasoning blocks
+   * of its answer (`responseContent`), which a memory is otherwise replayed
+   * with: the agent's model and the compression model can't be given
+   * reasoning another model signed. `provenance.model` on the entry names
+   * this model. If it refuses too, the split rung and quarantine
+   * follow as before. They follow at once, with no pause of the compression
+   * lane, where a failed call says this model is held for longer than the
+   * lane's backoff ceiling of 10 minutes, or with no end (a provider's stated
+   * wait, or the caller's provider admission); a shorter wait pauses the
+   * lane and the rung is asked again. Setting or changing it is a new request
+   * regime for L1 compression, so already-quarantined chunks earn a fresh
+   * bounded attempt without a manual clear; a quarantined merge still needs
+   * `clearMergeQuarantine`. Unset by default: the memories are then written
+   * by the compression model alone.
+   *
+   * A provider's policy block (membrane's error with `providerErrorCode`
+   * `cyber_policy`, typed `safety`, `invalid_request` or `unknown`; on any
+   * other type the code is handled as that type is without it: an ordinary
+   * rejection for `context_length` or `unsupported`, a transient failure for
+   * `server` and the other retryable types) is handled apart from a refusal,
+   * on whichever rung of an L1 or merge it comes (a transition summary's block
+   * reaches its caller unchanged): the blocked model is not sent that chunk or
+   * merge again while the block is kept (best-effort; it is kept with the
+   * chunk's ladder progress, read across every family of the chunk, until no
+   * family records it: a family's record ends when the chunk mints, the
+   * progress sweep drops it or that family's quarantine is cleared, and the
+   * family that handed the chunk to this model has no quarantine to clear; or
+   * on the merge's queue entry, until the entry leaves the queue), and the
+   * work goes to this model at once, on its whole ladder (an L1's rungs, a
+   * merge's `mergeAttemptLimit` attempts), not only once after every refusal.
+   * Models are compared as configured strings, and a merge's block is
+   * recorded against its rung's configured model, so a
+   * `prepareCompressionRequest` override that rewrites the model can send the
+   * merge to the model that blocked it.
+   * An L1 with a block recorded for the compression model goes to this model
+   * first: the compression model is not sent its canonical request. A block
+   * recorded for this model alone (met on its ordinary fallback-model rung)
+   * leaves the compression model first. Unset, set to the compression model,
+   * or blocked too, the work is quarantined with refusal category `cyber`. A
+   * fallback doesn't lift a block that covers the whole account.
+   *
+   * What a block can cost: the fallback runs the same full ladder the
+   * compression model would, on the content the provider just blocked: for an
+   * L1, the canonical request and its tool-call retries, recall variants,
+   * tool-prose hoists, a carrier-stripped resend of each request the transport
+   * rejects for its reasoning blocks, source-only-final, split pieces and the
+   * plain-prose resend of an answer that strips to empty. So the fallback's
+   * sends for one blocked chunk are those of a full ladder, not one or two,
+   * and can reach dozens. As an example of a bad configuration, three
+   * admitted recall variants, both tool-prose hoists, split with placeholders
+   * at the default cap of 40 split calls and every answer a refusal came to 48
+   * sends (the blocked one included); other outcomes send more. A block from
+   * the fallback ends its sends (best-effort, like every block record; see
+   * Known limits in docs/compression-recall-curve-fallback-spec.md) and the
+   * work is quarantined. Before this handling the same `invalid_request` was
+   * an ordinary provider error, and its ladder ended after the canonical and
+   * source-only-final requests. For a merge, `mergeAttemptLimit` counts its
+   * rejected attempts on the fallback, not its sends. Each run of the
+   * merge sends its request and, if the transport rejects the reasoning it
+   * carries, that request once more without it. A transient provider failure
+   * (a 529, a timeout) pauses the lane, and the same request is sent again on
+   * a later tick; it counts a rejected attempt only if it persists on that
+   * merge while other compression lands on its route, so these resends are
+   * not bounded by `mergeAttemptLimit`. But a fallback failure that holds the
+   * model past the lane's longest backoff (a `retry-after` over ten minutes)
+   * pauses nothing and is not resent: it counts one rejected attempt and
+   * quarantines the merge at once. Nothing counts or caps these sends across
+   * chunks. The fallback goes through the same membrane as the compression
+   * model, so it is on another account only if the host's adapter routes that
+   * model to other credentials, and the first-party hosts don't: there a
+   * policy-sensitive chunk can be resent many times on the account that was
+   * blocked, and the provider's revocation risk falls on that account.
+   */
+  compressionFallbackModel?: string;
   /**
    * With compressionSplitFallback: allow a one-line bracketed operator placeholder for a
    * SINGLE message that refuses in every form (names the message id; the message stays in
@@ -2636,7 +2837,9 @@ export interface AutobiographicalConfig {
   /**
    * Total model context budget used to admit refusal-curve compression
    * requests, including the request input and the configured output reserve.
-   * The canonical request remains unchanged and is always attempted first;
+   * The canonical request remains unchanged and is always attempted first
+   * (unless a provider's policy block of the compression model is recorded
+   * for the chunk: see `compressionFallbackModel`);
    * the recall-curve variants and the tool-prose hoists
    * (`compressionToolProseFallback`) are gated. Before authoritative canonical
    * usage exists, admission uses a conservative complete normalized-request
@@ -2857,22 +3060,18 @@ export interface AutobiographicalConfig {
   speculativeProduction?: boolean;
 
   /**
-   * Standing production target (tokens): keep the summary forest deep enough
-   * that a compile would fit under THIS budget, even while the live compile
-   * budget is higher. Each adaptive compile runs an extra shadow pick against
-   * this budget — pure CPU, no LLM call, no state commit — and enqueues the
-   * folds it demands through the normal drain queues. Once the forest has
-   * converged, the live budget can be lowered to the target in one move: no
-   * fold-storm, a single KV invalidation ("produce first, fold once").
-   * If the shadow pick runs out of folds and produce requests with its plan
-   * still over the target's soft line, the compile warns, giving the plan's
-   * size and the line above which the plan check of a compile at the target
-   * refuses it with OverBudgetError, and calls the target unreachable with
-   * the summaries the store has then only when the plan is over that line:
-   * the plan check refuses a compile at the target only while it is, though
-   * a later stage can refuse it as at any budget. Shadow demand is
-   * speculative and never bypasses the `l1HoldbackChunks` window. Must be
-   * positive; no effect unless lower than the live compile budget.
+   * Standing production target (tokens): prepare summaries for a lower live
+   * budget. On each live adaptive attempt that reaches the picker with an
+   * available input budget above this positive target, the strategy runs an extra
+   * shadow pick and routes its production requests through the normal drain
+   * queues. Dry selection skips the shadow pick.
+   * If the shadow pick reports exhaustion with no production requested, the
+   * warning reports the selected plan's token count, that no production was
+   * requested, and whether the plan exceeds the shadow rejection bound.
+   * When calibration is provisional, it includes the multiplier used for
+   * that pick. It does not predict which gate would refuse a live compile.
+   * Shadow demand is speculative and never bypasses the `l1HoldbackChunks`
+   * window.
    */
   productionBudgetTokens?: number;
 
@@ -2946,7 +3145,9 @@ export type LegacySummaryLevel = 1 | 2 | 3;
  * A summary entry in the hierarchical memory pyramid.
  * L1: compressed from raw message chunks.
  * L_{k>1}: merged from a run of L_{k-1}s: a group from the oldest end of
- * the newest run, or a group of two or more from an older run.
+ * the newest run, or a group of two or more from an older run. Or, marked
+ * `carriedFrom`, one L_{k-1} carried up a level unchanged
+ * (`carryStrandedSummaries`).
  */
 export interface SummaryEntry {
   /** Unique ID (e.g., "L1-0", "L2-3") */
@@ -2964,7 +3165,13 @@ export interface SummaryEntry {
    * Pre-adaptive code uses 0 | 1 | 2; new code may produce higher values.
    */
   sourceLevel: number;
-  /** IDs of source items (message IDs for L1, summary IDs for L_{k>1}) */
+  /**
+   * IDs of source items (message IDs for L1, summary IDs for L_{k>1}).
+   * `searchSummaries` and `listSummariesInRange` read the summaries past
+   * carried entries (`carriedFrom`): there a source that reached this
+   * summary through carried entries is named in their place, so it can sit
+   * below `sourceLevel`, and its parent more than one level above it.
+   */
   sourceIds: string[];
   /** Range of original message IDs covered */
   sourceRange: { first: string; last: string };
@@ -3019,8 +3226,10 @@ export interface SummaryEntry {
    * evidence, so entries authored before the 2026-08-01 disposition gate
    * (which could canonize refusals/truncations, e.g. the 163-char cyber
    * refusal that became an L4 parent) are auditable: `provenance` absent →
-   * pre-gate entry, verify against host-harness logs via content match;
-   * present → `requestHash` keys the request that authored this summary.
+   * pre-gate entry, verify against host-harness logs via content match, or
+   * an entry whose text came from outside (`external`), which no model
+   * call authored; present → `requestHash` keys the request that authored
+   * this summary.
    *
    * That key is readable, not merely verifiable, WHERE the host opted into
    * preimage persistence (`persistMintPreimages: true`, off by default): the
@@ -3047,9 +3256,130 @@ export interface SummaryEntry {
      * hash keys, because they are what the model actually read.
      */
     requestHash: string;
-    /** Compression model that authored this summary. */
+    /**
+     * The merged summary a recall variant showed as its children, where the
+     * request was refused with it and accepted so. The next refused chunk's
+     * first variant expands it again.
+     */
+    expandedRecallId?: string;
+    /**
+     * The model that authored this summary: the compression model, or
+     * `compressionFallbackModel` where the fallback-model rung wrote it.
+     */
     model?: string;
   };
+  /**
+   * Set on an entry no summarizer call wrote: the id of the summary one
+   * level down that it carries up unchanged (`carryStrandedSummaries`), its
+   * one source. Its text, `responseContent`, `tokens`, `created` and
+   * `provenance` are that summary's own, copied when it was carried, so
+   * `provenance` names the request that authored the text, at the level it
+   * was written for. The copy is not kept in step with the summary: a
+   * compile and a summarizer request read the text from the summary carried
+   * as it stands, so a repair that rewrites a summary in place edits that
+   * summary, not the entries that carry it.
+   *
+   * The entry is a carry only while that summary is its one source. A
+   * topology repair can give it another (an adoption, a re-homed fragment)
+   * and leaves this field: it then reads as any summary of its level over
+   * the sources it lists.
+   */
+  carriedFrom?: string;
+  /**
+   * Set when the text came from outside the strategy's own compression
+   * calls: an operator installed it as the result of the work, or replaced
+   * the text of an existing summary (`importExternalMemory`,
+   * `editSummaryText`). Absent on every other entry. Nothing renders it and
+   * no selection reads it. An entry that has it has no `provenance`: that
+   * records a model's accepted answer, and here there is none. An installed
+   * entry names the request it answers in `external.requestHash`; an edit
+   * drops the `provenance` of the call that wrote the text it replaced,
+   * which the store's history keeps with the old entry.
+   */
+  external?: ExternalMemoryProvenance;
+}
+
+/** Who supplied a summary's text from outside the strategy, and when. */
+export interface ExternalMemoryProvenance {
+  /** The operator's name for who or what wrote the text. */
+  by: string;
+  /** When it was installed (ms since epoch). */
+  at: number;
+  note?: string;
+  /**
+   * On an installed text (`importExternalMemory`): sha256 of the request
+   * the strategy built for the work, the one exported, which the text was
+   * written for and no model answered here. It is hashed, and its preimage
+   * persisted, as `provenance.requestHash` is. Absent on an edit.
+   */
+  requestHash?: string;
+}
+
+/**
+ * One piece of compression work as the strategy holds it: the summary it
+ * would write, and the request it builds for it. `exportMemoryRequest`
+ * returns it beside the request, and `importExternalMemory` takes it back
+ * and installs a text only while the strategy would still produce the same
+ * work from the same request.
+ */
+export interface MemoryWorkItem {
+  /** Level of the summary the work writes. */
+  level: SummaryLevel;
+  /** Level of its sources: 0 for an L1's messages. */
+  sourceLevel: number;
+  /** Message ids for an L1, summary ids above it, in the order the summary lists them. */
+  sourceIds: string[];
+  /** First and last message id the summary covers. */
+  sourceRange: { first: string; last: string };
+  /** For an L1: the chunk record the work compresses. */
+  chunkRecordId?: string;
+  /**
+   * sha256 (hex) of the JSON of the request exported with the work, the
+   * first the strategy would send for it: the hash a native summary's
+   * `provenance.requestHash` carries. A text is installed only as the
+   * answer to this request.
+   */
+  requestHash: string;
+}
+
+/** Which work: the merge the strategy would do next into `level`, or the L1 of a chunk record. */
+export type MemoryWorkTarget = { level: SummaryLevel } | { chunkRecordId: string };
+
+/** What an edit of a summary's text replaced (`editSummaryText`). */
+export interface SummaryTextEdit {
+  id: string;
+  level: SummaryLevel;
+  applied: boolean;
+  /** The text replaced: its sha256 (hex, of the UTF-8 text), its `String.length` (UTF-16 code units) and its token stamp. */
+  prior: { sha256: string; length: number; tokens: number };
+  /** The new text's token stamp: an estimate from its length, as for any summary that comes with no usage. */
+  tokens: number;
+  /** Verbatim response blocks the entry carried, which go with the text they matched (so do its `provenance` and `stitched`). */
+  droppedResponseBlocks: number;
+  /** Summaries merged over the old text, nearest first. They are left as they are. */
+  parents: Array<{ id: string; level: SummaryLevel }>;
+}
+
+/**
+ * Strategy that takes memory text written outside its own compression calls.
+ * Implemented by AutobiographicalStrategy and its subclasses. The methods
+ * are for a strategy with no tick or other compression in progress: nothing
+ * keeps their work apart from compression running beside it.
+ */
+export interface ExternalMemoryStrategy extends ContextStrategy {
+  exportMemoryRequest(target: MemoryWorkTarget, ctx: StrategyContext): Promise<{ item: MemoryWorkItem; request: NormalizedRequest }>;
+  importExternalMemory(
+    item: MemoryWorkItem,
+    body: string,
+    by: Omit<ExternalMemoryProvenance, 'at'>,
+    ctx: StrategyContext,
+    options?: { apply?: boolean },
+  ): Promise<{ item: MemoryWorkItem; applied: boolean; tokens: number; summaryId?: string }>;
+  editSummaryText(id: string, body: string, by: Omit<ExternalMemoryProvenance, 'at'>, options?: { apply?: boolean }): SummaryTextEdit;
+}
+
+export function isExternalMemoryStrategy(s: ContextStrategy): s is ExternalMemoryStrategy {
+  return 'importExternalMemory' in s && typeof (s as ExternalMemoryStrategy).importExternalMemory === 'function';
 }
 
 /**
