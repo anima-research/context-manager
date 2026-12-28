@@ -9,5 +9,10 @@
     parts still brings it sooner, at the next landing.
   - The limit stays three tries on a model. So a group the model refuses every
     time costs two refused calls more than before, spread over that time.
-  - Records already in a store count from 0: where the store holds enough
-    summaries, the next merge that lands brings the group its next try.
+  - The merge instruction counts as changed when the text that is sent changes:
+    also where a release rewords the built-in one, or a strategy's own
+    `getSourceMergeInstruction` does. Before, only the configured templates and
+    reminders counted, also ones the group doesn't use.
+  - Records already in a store count as changed once: a group in them gets its
+    next try, if it has one left, at the next landing, or at once if it wasn't
+    tried again yet.

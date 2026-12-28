@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { ContentBlock } from '@animalabs/membrane';
-import { ContextManager } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
 import { strandedInStore } from '../src/repair/topology.js';
 import type { SummaryEntry } from '../src/types/index.js';
 import {
@@ -819,6 +819,66 @@ describe('a group refused alone is tried again', () => {
     });
   }
 
+  class Reworded extends (Autobiographical as unknown as new (config: never) => AutobiographicalStrategy) {
+    wording = 'zz-trigger';
+    asked = 0;
+    protected getSourceMergeInstruction(): string { this.asked++; return `You have just reviewed these memories. ${this.wording} Merge them.`; }
+  }
+  const reworded = (fx: Fixture): Reworded => fx.strategy as unknown as Reworded;
+
+  it('a release that rewords the instruction a try sends brings the marked groups back: at once before their first try, at the next landing after it', async () => {
+    const fx = await Fixture.grown('reworded', {}, Reworded as never, 60);
+    const l1s = fx.inOrder(1);
+    const trigger = (request: Sent): boolean => request.kind === 'merge' && request.text.includes('zz-trigger');
+    const groups = [l1s.slice(0, 2), l1s.slice(4, 6), l1s.slice(6, 8)];
+    for (const [i, group] of groups.entries()) {
+      fx.state.refuse = REFUSE_MERGES;
+      fx.strategy.queueMerge(2, idsOf(group));
+      await fx.ticks(3);
+      if (i > 0) continue;
+      fx.state.refuse = trigger;
+      fx.strategy.queueMerge(2, idsOf(l1s.slice(2, 4)));
+      await fx.ticks(2);
+    }
+    assert.deepEqual(fx.strategy.records().map((r) => (r.triedAlone as Array<{ tries: number }>)[0]!.tries), [1, 0, 0], 'premise: one had its first try');
+    await fx.close();
+    const next = await Fixture.open(fx.path, {}, Reworded as never);
+    next.state.refuse = trigger;
+    await next.ticks(3);
+    assert.equal(next.sent.length, 0, 'the same wording changes nothing');
+    reworded(next).wording = 'Harmless.';
+    for (let i = 0; i < 6; i++) await next.ticks(1);
+    assert.deepEqual([next.strategy.records(), next.state.refused, next.inOrder(2).length], [[], 0, 4]);
+    await next.close();
+  });
+
+  it('a damaged record that lists no summaries gets no try and stops no tick', async () => {
+    const { fx } = await unchanged('empty', () => () => false);
+    fx.strategy.persistQuarantine(fx.strategy.records().map((record) => ({ ...record, sourceIds: [], triedAlone: asksOf(fx).map((ask) => ({ ...ask, tries: 0 })) })));
+    const calls = fx.sent.length;
+    await fx.ticks(2);
+    assert.equal(fx.sent.length, calls);
+    await fx.close();
+  });
+
+  it('a tick renders no instruction for a group whose next try waits for a landing', async () => {
+    const fx = await Fixture.grown('rendered', {}, Reworded as never, 60);
+    const l1s = fx.inOrder(1);
+    fx.state.refuse = REFUSE_MERGES;
+    fx.strategy.queueMerge(2, idsOf(l1s.slice(0, 2)));
+    await fx.ticks(3);
+    let from = reworded(fx).asked;
+    await fx.ticks(4);
+    assert.equal(reworded(fx).asked - from, 4, 'once a tick before the first try');
+    fx.manager.setSystemPrompt('another prompt');
+    await fx.ticks(2);
+    assert.equal((fx.strategy.records()[0]!.triedAlone as Array<{ tries: number }>)[0]!.tries, 1, 'premise: tried');
+    from = reworded(fx).asked;
+    await fx.ticks(4);
+    assert.equal(reworded(fx).asked, from);
+    await fx.close();
+  });
+
   it('a group that is what the model refuses costs one call once a merge has landed, and none for later ones, after a reopen too', async () => {
     const hostile = (request: Sent): boolean => request.kind === 'merge' && /memory-of-0\.|raw-0 /.test(request.text);
     const { fx, refused, land } = await storm('real', 1, {}, hostile);
@@ -900,12 +960,12 @@ describe('a group refused alone is tried again', () => {
     await fx.close();
   });
 
-  it('a record written before the summaries were counted gets its next try at a landing in a store that holds enough', async () => {
+  it('a record main wrote, whose hash covers other text and which has no count, gets its next try at the next landing', async () => {
     const { fx, group } = await unchanged('older', () => () => false);
-    fx.strategy.persistQuarantine(fx.strategy.records().map((record) => ({ ...record, triedAlone: asksOf(fx).map(({ at: _at, ...ask }) => ask) })));
-    while (fx.strategy.all.length < 45) await landNext(fx, group);
-    assert.equal(retries(fx).length, 0);
-    while (fx.strategy.all.length < 50) await landNext(fx, group);
+    fx.strategy.persistQuarantine(fx.strategy.records().map((record) => ({ ...record, triedAlone: asksOf(fx).map(({ at: _at, ...ask }) => ({ ...ask, parts: 'hashed otherwise' })) })));
+    await fx.ticks(3);
+    assert.deepEqual([retries(fx), fx.strategy.records().length], [[], 1], 'not before');
+    await landNext(fx, group);
     assert.deepEqual(retries(fx), [idsOf(group)]);
     await fx.ticks(1);
     assert.deepEqual(fx.strategy.records(), []);

@@ -637,6 +637,9 @@ function recallHeaderId(message: { participant: string; content: ContentBlock[] 
   return /^\[CM\] Recall memory (.+)\.$/.exec(block.text)?.[1];
 }
 
+const ATTRIBUTION_DISCIPLINE =
+  '\n\nAttribution discipline: preserve who made each claim. Do not turn another participant’s diagnosis, promise, operational status, or forecast into your own first-person fact unless the source includes your own direct confirmation. Preserve corrections and uncertainty explicitly.';
+
 /**
  * Retry-only line for tool_use compression rejections. Summarizer requests
  * declare the agent's live tools (the labclaude reasoning_extraction
@@ -1346,6 +1349,10 @@ function withAsks(asks: readonly MergeAsk[] = [], more: readonly MergeAsk[] = []
   const all = new Map(asks.map((ask) => [ask.model, ask]));
   for (const ask of more) all.set(ask.model, { ...ask, tries: ask.tries + (all.get(ask.model)?.tries ?? 0) });
   return [...all.values()];
+}
+
+function sharedMergeParts(ctx: StrategyContext): string {
+  return sha256Json([ctx.systemPrompt, ctx.tools]);
 }
 
 function refusedMark(of: { refusedAlone?: boolean; triedAlone?: MergeAsk[] } | undefined): Pick<MergeQuarantineRecord, 'refusedAlone' | 'triedAlone'> {
@@ -2629,7 +2636,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected summaryIdCounter = 0;
   protected mergeQueue: Array<{ level: SummaryLevel; sourceIds: string[]; attempts?: number; lastStopReason?: string; lastOutcome?: string; hadRefusal?: boolean; hadNonRefusal?: boolean; hadSafety?: boolean; refusedAlone?: boolean; triedAlone?: MergeAsk[]; fallbackModel?: boolean; blockedModel?: string; refusedRun?: string; again?: MergeAsk }> = [];
 
-  private readonly mergesAskedAlone = new WeakMap<object, MergeAsk>();
+  private readonly mergesAskedAlone = new WeakMap<object, { ask: MergeAsk; runParts?: string }>();
   private noRetryFor?: string;
 
   /**
@@ -8744,7 +8751,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // the entry stands in the queue now.
     this.mergeFailureRuns.delete(mergeFailureKey(merge));
     if (!this.mergeQueue.includes(merge)) return; // queue replaced mid-await; nothing to account
-    const asked = this.mergesAskedAlone.get(merge);
+    const { ask: asked, runParts } = this.mergesAskedAlone.get(merge) ?? {};
     const lastTry = this.refusedMergeAsksAlone(merge);
     const refusedAlone = asked !== undefined && (rejection.outcome === 'refusal' || rejection.errorType === 'safety');
     const queue = this.reconcileMergeQueue();
@@ -8821,6 +8828,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.refreshMergeQuarantine();
       const prior = this.mergeQuarantine.get(updated.refusedRun ?? '');
       const run = prior && this.mergeRecordHolds(prior, this.mergePositionIndex()) ? prior.sourceIds : updated.sourceIds;
+      // The record of the whole run keeps the hash of the run's own request, not of the part's.
+      if (asked && runParts !== undefined && run === prior?.sourceIds) {
+        updated.triedAlone = updated.triedAlone?.map((tried) => tried.parts === asked.parts ? { ...tried, parts: runParts } : tried);
+      }
       const refused = !blocked && !updated.blockedModel && (rejection.outcome === 'refusal' || (updated.fallbackModel === true && (updated.refusedAlone === true || merge.lastOutcome === 'refusal')));
       if (refused && this.config.compressionMergeSplitFallback === true) {
         const next = updated.refusedAlone ? narrowRefusedRun(run, updated.sourceIds) : [{ sourceIds: run, run }];
@@ -8870,22 +8881,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     logCompressionCall({ event: 'merge:refused-alone', operation: `merge_l${record.level}`, metadata: { ...marked } }, this.ns);
   }
 
-  private mergeAsk(model: string, ctx: StrategyContext, again?: MergeAsk): MergeAsk {
-    const { merge, witnessedMerge } = this.config.compressionInstructions?.templates ?? {};
-    const { identityReminder, witnessedIdentityReminder } = this.config;
-    const parts = sha256Json([ctx.systemPrompt, ctx.tools, merge, witnessedMerge, identityReminder, witnessedIdentityReminder]);
+  // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
+  private mergeParts(shared: string, level: SummaryLevel, sources: SummaryEntry[]): string {
+    const instruction = this.getSourceMergeInstruction(level, sources, this.config.summaryTargetTokens ?? 2000);
+    return sha256Json([shared, this.applyIdentityReminder(instruction, sources.every((s) => s.witnessed)) + ATTRIBUTION_DISCIPLINE]);
+  }
+
+  private mergeAsk(model: string, parts: string, again?: MergeAsk): MergeAsk {
     return { model, parts, tries: again?.tries ?? 0, ...(again?.landed && again.model === model ? { landed: true } : {}), at: this.summariesWritten() };
   }
 
   // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
-  private refusedRetryDue(record: MergeQuarantineRecord | undefined, ask: MergeAsk, landed = false): boolean {
-    if (!record?.refusedAlone) return false;
-    const last = record.triedAlone?.find((tried) => tried.model === ask.model);
+  private refusedRetryDue(record: MergeQuarantineRecord | undefined, model: string, shared: string, landed = false): boolean {
+    if (!record?.refusedAlone || record.sourceIds.length === 0) return false;
+    const last = record.triedAlone?.find((tried) => tried.model === model);
     if (!last) return true;
-    if (last.tries >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP) return false;
-    const same = last.parts === ask.parts;
-    if (!landed) return last.tries === 0 && !same;
-    return !same || !last.landed || this.summariesWritten() - (last.at ?? 0) >= RETRY_AFTER_SUMMARIES[last.tries - 1]!;
+    if (last.tries >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP || (!landed && last.tries > 0)) return false;
+    if (landed && (!last.landed || this.summariesWritten() - (last.at ?? 0) >= RETRY_AFTER_SUMMARIES[last.tries - 1]!)) return true;
+    const sources = record.sourceIds.map((id) => this.summaryById(id)).filter((source) => source !== undefined);
+    return sources.length < record.sourceIds.length || last.parts !== this.mergeParts(shared, record.level, sources);
   }
 
   // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
@@ -8893,10 +8907,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const model = this.config.compressionModel;
     if (!model || !this.config.hierarchical || ![...this.mergeQuarantine.values()].some((record) => record.refusedAlone)) return;
     this.refreshMergeQuarantine();
-    const ask = this.mergeAsk(model, ctx, { model, parts: '', tries: 1, landed });
+    const shared = sharedMergeParts(ctx);
     const tries = ({ triedAlone = [] }: MergeQuarantineRecord): number => triedAlone.reduce((sum, tried) => sum + tried.tries, 0);
-    const due = [...this.mergeQuarantine.values()].filter((record) => this.refusedRetryDue(record, ask, landed)).sort((a, b) => tries(a) - tries(b));
-    const look = canonicalJson([model, ask.parts, landed, due.map((record) => record.key)]);
+    const due = [...this.mergeQuarantine.values()].filter((record) => this.refusedRetryDue(record, model, shared, landed)).sort((a, b) => tries(a) - tries(b));
+    const look = canonicalJson([model, shared, landed, due.map((record) => record.key)]);
     if (due.length === 0 || look === this.noRetryFor || this.reconcileMergeQueue().some((merge) => merge.refusedRun !== undefined)) return;
     this.refreshStoreOrder(ctx.messageStore.getAll());
     const position = this.mergePositionIndex();
@@ -8908,8 +8922,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     });
     this.noRetryFor = record || landed ? undefined : look;
     if (!record) return;
+    const parts = this.mergeParts(shared, record.level, record.sourceIds.map((id) => this.summaryById(id)!));
     this.writeMergeQueue([...this.reconcileMergeQueue(), {
-      level: record.level, sourceIds: record.sourceIds, refusedAlone: true, refusedRun: record.key, again: ask,
+      level: record.level, sourceIds: record.sourceIds, refusedAlone: true, refusedRun: record.key,
+      again: this.mergeAsk(model, parts, { model, parts, tries: 1, landed }),
     }]);
   }
 
@@ -8918,7 +8934,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const model = this.config.compressionModel;
     if (!merge.again || !model) return false;
     this.refreshMergeQuarantine();
-    if (this.refusedRetryDue(this.mergeQuarantine.get(merge.refusedRun ?? ''), this.mergeAsk(model, ctx), merge.again.landed)) return false;
+    if (this.refusedRetryDue(this.mergeQuarantine.get(merge.refusedRun ?? ''), model, sharedMergeParts(ctx), merge.again.landed)) return false;
     this.removeMerge(merge);
     if (merge.attempts) this.markRefusedAlone(merge.sourceIds, [merge.again]);
     this._drainProgress++;
@@ -16427,7 +16443,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       sources.length > 0 && sources.every((s) => s.witnessed),
     );
     if (mergeSourceOnly) {
-      mergeInstructionText += '\n\nAttribution discipline: preserve who made each claim. Do not turn another participant’s diagnosis, promise, operational status, or forecast into your own first-person fact unless the source includes your own direct confirmation. Preserve corrections and uncertainty explicitly.';
+      mergeInstructionText += ATTRIBUTION_DISCIPLINE;
     }
     // Retry-only no-tools line. The summarizer request declares the agent's
     // live tools (classifier requirement, see `tools: ctx.tools` below), and
@@ -16581,7 +16597,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
     }
 
-    const askedAlone = alone ? this.mergeAsk(requestModel, ctx, queued?.again) : undefined;
+    const shared = alone ? sharedMergeParts(ctx) : '';
+    const askedAlone = alone ? this.mergeAsk(requestModel, this.mergeParts(shared, targetLevel, sources), queued?.again) : undefined;
+    const refusedRun = alone ? this.mergeQuarantine.get(queued?.refusedRun ?? '')?.sourceIds.map((id) => this.summaryById(id)) : undefined;
+    const runParts = refusedRun?.length && refusedRun.every((source) => source !== undefined)
+      ? this.mergeParts(shared, targetLevel, refusedRun) : undefined;
     const callStart = Date.now();
     let logResponse: string | undefined;
     let logError: string | undefined;
@@ -16638,7 +16658,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let response: NormalizedResponse;
       try {
         sends++;
-        if (queued && askedAlone) this.mergesAskedAlone.set(queued, askedAlone);
+        if (queued && askedAlone) this.mergesAskedAlone.set(queued, { ask: askedAlone, runParts });
         response = await this.callProvider(ctx.membrane, dispatchRequest);
       } catch (error) {
         noteDispatchedModel(error, dispatchRequest);

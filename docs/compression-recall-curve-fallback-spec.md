@@ -469,9 +469,10 @@ prompt, the tool list, the merge instruction and the identity reminder. A
 trigger there, or a spell in which the model refuses everything, gets healthy
 groups marked too. So the mark is provisional, and a marked group is tried
 alone again (`queueRefusedRetry`). For each model it was asked on, the record
-keeps in `triedAlone` a hash of those parts as they were last sent, how many
-tries it had there, whether the last one followed a landing, and how many
-summaries the store had written by then (`at`). A try is due:
+keeps in `triedAlone` a hash of those parts as a try of the group last sent
+them (`mergeParts`), how many tries it had there, whether the last one followed
+a landing, and how many summaries the store had written by then (`at`). A try
+is due:
 
 - **after a merge lands on `compressionModel`**. If the group's last try on that
   model followed a landing too and carried the same parts, the store must have
@@ -501,9 +502,24 @@ same try at the same moment both make the call.
 
 The count is the store's summary-id counter, which only rises and which every
 manager on the store reads and writes, so the waits need no state of their own
-and hold over restarts. A try recorded without `at`, by an earlier version,
-counts from 0: in a store that has written enough summaries, the next landing
-brings the group its next try.
+and hold over restarts.
+
+The hash covers the instruction as it goes out, rendered for the group's level
+and summaries, with its templates, a subclass's `getSourceMergeInstruction` and
+the reminder. So a release that rewords the built-in text, or a strategy that
+gets its own, counts as a change, and a template the group doesn't use doesn't.
+Where a pair cut from a group of three is refused, the group's record keeps the
+hash for all three: the pair's instruction can be another, as when only its two
+summaries are witnessed.
+A line added only after an unusable answer isn't covered, nor is what
+`prepareCompressionRequest` does to a request. While a group refused alone is on
+record, a tick hashes the prompt and tools once, and renders the instruction of
+each group not tried again on the model yet; the others are looked at after a
+landing.
+
+An earlier version hashed the templates instead and kept no `at`. Its records
+count as changed, so each group in them that has tries left gets its next one,
+at once or at the next landing.
 
 A try is an entry of the merge queue that names its record (`refusedRun`). The
 record stands until the try lands, so the group stays out of later requests and
