@@ -470,10 +470,14 @@ trigger there, or a spell in which the model refuses everything, gets healthy
 groups marked too. So the mark is provisional, and a marked group is tried
 alone again (`queueRefusedRetry`). For each model it was asked on, the record
 keeps in `triedAlone` a hash of those parts as they were last sent, how many
-tries it had there, and whether the last one followed a landing. A try is due:
+tries it had there, whether the last one followed a landing, and how many
+summaries the store had written by then (`at`). A try is due:
 
-- **after a merge lands on `compressionModel`**, unless the group's last try on
-  that model followed a landing too and carried the same parts;
+- **after a merge lands on `compressionModel`**. If the group's last try on that
+  model followed a landing too and carried the same parts, the store must have
+  written more summaries since, of any level: 50 for the second try, 400 for
+  the third (`RETRY_AFTER_SUMMARIES`). At the default `mergeThreshold` that is
+  about 8 and 64 merges;
 - **without a landing**, if the group hasn't been tried again on the current
   model yet, and wasn't refused there with the current parts. So a change of
   the model or the parts makes one try due for each such group. After a
@@ -489,12 +493,17 @@ without a landing follow one another, refused or not.
 (`CHUNK_QUARANTINE_SHAPE_CAP`), only the first of them without a merge having
 landed before it, and one refusal ends a try. That holds however often the
 tools, the prompt or the model change. A spell in which no merge lands uses up
-the first at most, which leaves two for after it. If a second spell meets a try
-that followed a landing, later landings bring no other while the parts stay the
-same, and a healthy group stays out until something changes or the record is
-cleared. Past the three, another model
-or `clearMergeQuarantine` tries the group again. Two managers that send the
+the first at most, which leaves two for after it. While the parts stay the same,
+the waits keep one spell from using up all three. A healthy group is out for
+good only if each of its three tries is refused; then another model or
+`clearMergeQuarantine` tries it again. Two managers that send the
 same try at the same moment both make the call.
+
+The count is the store's summary-id counter, which only rises and which every
+manager on the store reads and writes, so the waits need no state of their own
+and hold over restarts. A try recorded without `at`, by an earlier version,
+counts from 0: in a store that has written enough summaries, the next landing
+brings the group its next try.
 
 A try is an entry of the merge queue that names its record (`refusedRun`). The
 record stands until the try lands, so the group stays out of later requests and

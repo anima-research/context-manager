@@ -23,9 +23,8 @@
     change. The group tried least goes first. If its try lands, the group has
     merged and its record goes. If it is refused, the mark stands. A group
     gets at most three such tries on a model, whatever keeps changing, and one
-    refusal ends a try. Once a try that followed a landing is refused, later
-    landings don't bring another until that model or those parts change; if
-    none does, the group stays out until its record is cleared.
+    refusal ends a try. After the third, the group stays out until that model
+    changes or its record is cleared.
     `compressionFallbackModel` isn't asked in these tries.
   - Refused means a refusal by the model, or a policy block or safety error
     of its provider. The summaries of a merge that failed otherwise, or was

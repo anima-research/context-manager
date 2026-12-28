@@ -1339,7 +1339,8 @@ interface MergeQuarantineRecord {
 }
 
 // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
-interface MergeAsk { model: string; parts: string; tries: number; landed?: boolean }
+interface MergeAsk { model: string; parts: string; tries: number; landed?: boolean; at?: number }
+const RETRY_AFTER_SUMMARIES = [50, 400];
 
 function withAsks(asks: readonly MergeAsk[] = [], more: readonly MergeAsk[] = []): MergeAsk[] {
   const all = new Map(asks.map((ask) => [ask.model, ask]));
@@ -7785,11 +7786,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.requireBranchMutation('nextSummaryIdCounter');
     // Every instance on the store mints from the stored counter, which only
     // rises, so no two of them hand out one id.
-    const stored = this.store?.getStateJson(this.counterStateId);
-    if (typeof stored === 'number' && stored > this.summaryIdCounter) this.summaryIdCounter = stored;
-    const value = this.summaryIdCounter++;
+    const value = this.summariesWritten();
+    this.summaryIdCounter = value + 1;
     this.store?.setStateJson(this.counterStateId, this.summaryIdCounter);
     return value;
+  }
+
+  // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
+  private summariesWritten(): number {
+    const stored = this.store?.getStateJson(this.counterStateId);
+    return typeof stored === 'number' && stored > this.summaryIdCounter ? stored : this.summaryIdCounter;
   }
 
   /**
@@ -8868,7 +8874,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const { merge, witnessedMerge } = this.config.compressionInstructions?.templates ?? {};
     const { identityReminder, witnessedIdentityReminder } = this.config;
     const parts = sha256Json([ctx.systemPrompt, ctx.tools, merge, witnessedMerge, identityReminder, witnessedIdentityReminder]);
-    return { model, parts, tries: again?.tries ?? 0, ...(again?.landed && again.model === model ? { landed: true } : {}) };
+    return { model, parts, tries: again?.tries ?? 0, ...(again?.landed && again.model === model ? { landed: true } : {}), at: this.summariesWritten() };
   }
 
   // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
@@ -8878,7 +8884,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!last) return true;
     if (last.tries >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP) return false;
     const same = last.parts === ask.parts;
-    return landed ? !(same && last.landed) : last.tries === 0 && !same;
+    if (!landed) return last.tries === 0 && !same;
+    return !same || !last.landed || this.summariesWritten() - (last.at ?? 0) >= RETRY_AFTER_SUMMARIES[last.tries - 1]!;
   }
 
   // docs/compression-recall-curve-fallback-spec.md#trying-a-refused-group-again
@@ -8889,7 +8896,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const ask = this.mergeAsk(model, ctx, { model, parts: '', tries: 1, landed });
     const tries = ({ triedAlone = [] }: MergeQuarantineRecord): number => triedAlone.reduce((sum, tried) => sum + tried.tries, 0);
     const due = [...this.mergeQuarantine.values()].filter((record) => this.refusedRetryDue(record, ask, landed)).sort((a, b) => tries(a) - tries(b));
-    const look = canonicalJson([ask, due.map((record) => record.key)]);
+    const look = canonicalJson([model, ask.parts, landed, due.map((record) => record.key)]);
     if (due.length === 0 || look === this.noRetryFor || this.reconcileMergeQueue().some((merge) => merge.refusedRun !== undefined)) return;
     this.refreshStoreOrder(ctx.messageStore.getAll());
     const position = this.mergePositionIndex();

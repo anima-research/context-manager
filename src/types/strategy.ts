@@ -2445,8 +2445,10 @@ export interface AutobiographicalConfig {
    * record is cleared (`clearMergeQuarantine`). The group is tried alone
    * again after a later merge lands on `compressionModel` or, the first time,
    * when that model, the system prompt, the tools or the merge instruction
-   * change, at most three times on a model. Once a try after a landing is
-   * refused, later landings don't bring another until one of those changes.
+   * change, at most three times on a model. After a try that followed a
+   * landing is refused, the next waits until one of those changes or the
+   * store has written more summaries (50 before the second try, 400 before
+   * the third), and then for a landing.
    * A merge that only failed
    * otherwise, or was refused only with history in its request, leaves its
    * summaries in the requests.
