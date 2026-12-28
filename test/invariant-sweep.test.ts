@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { KNOWN_FAILURES } from './_harness/sweep-known-failures.js';
 import type { CompressionCallRecord, TurnRecord } from './_harness/strategy-runner.js';
-import { DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed } from './_harness/sweep.js';
+import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed } from './_harness/sweep.js';
 import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
@@ -60,6 +60,8 @@ describe('invariant sweep over generated stores', () => {
   for (const { issue, kind, modes, shownBy } of KNOWN_FAILURES) {
     it(`known failure, ${issue}: ${kind} (${modes.source})`, async () => {
       const { found } = await runStore(shownBy);
+      const others = found.filter((f) => !KNOWN_FAILURES.some((k) => k.kind === f.kind && k.modes.test(shownBy.mode)));
+      assert.deepEqual(others, [], `its store shows a new failure. Run it: ${commandFor(shownBy)}`);
       assert.ok(found.some((f) => f.kind === kind),
         `${issue} no longer shows here. If it is fixed, remove its entry from test/_harness/sweep-known-failures.ts; found: ${JSON.stringify(found)}`);
     });
