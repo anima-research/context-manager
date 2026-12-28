@@ -51,6 +51,7 @@ export interface Probe extends AutobiographicalStrategy {
   queued(store: MessageStoreView): boolean;
   requestLeavesOut(): string[];
   carryUp(summary: SummaryEntry): SummaryEntry;
+  alarm(): void;
 }
 export type ProbeClass = new (config: never) => Probe;
 
@@ -69,6 +70,11 @@ function probe<T extends new (...args: any[]) => AutobiographicalStrategy>(Strat
     head(store: MessageStoreView, pos: number): { start: number; end: number } { return this.headAsOf(store, pos); }
     queued(store: MessageStoreView): boolean { return this.compressionWorkQueued(store, 'hierarchical'); }
     requestLeavesOut(): string[] { return [...(this as unknown as { requestExclusions(q: undefined): { summaryIds: Set<string> } }).requestExclusions(undefined).summaryIds]; }
+    alarm(): void {
+      this.set({ quarantineAlarmIntervalMs: 1 });
+      this.soundMergeQuarantineAlarmIfNeeded();
+      this.set({ quarantineAlarmIntervalMs: 0 });
+    }
     carryUp(summary: SummaryEntry): SummaryEntry {
       const carry = { ...summary, id: `${summary.id}-carried`, level: summary.level + 1, sourceLevel: summary.level, sourceIds: [summary.id], carriedFrom: summary.id };
       this.pushSummary(carry as SummaryEntry);

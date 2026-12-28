@@ -8944,7 +8944,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const { record } of parts) this.mergeQuarantine.set(record.key, record);
     this.persistMergeQuarantine();
     this.writeMergeQueue(queue.flatMap((item, i) => i !== at ? [item] : parts.map(({ sourceIds, record }) =>
-      ({ level: merge.level, sourceIds, ...refusedMark(merge), refusedRun: record.key }))));
+      ({ level: merge.level, sourceIds, ...refusedMark(record), refusedRun: record.key }))));
     this.store?.sync();
     const held = parts.flatMap(({ sourceIds, record }) => record.sourceIds.filter((id) => !sourceIds.includes(id)));
     this.diag.warn(
@@ -9138,7 +9138,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.mergeQuarantineAlarmLastAt = now;
     const keys = [...this.mergeQuarantine.keys()].map((k) => k.slice(0, 12)).join(',');
     const position = this.mergePositionIndex();
-    const waiting = new Set(this.mergeQueue.map((merge) => merge.refusedRun));
+    const waiting = new Set(this.mergeQueue.filter((merge) => !merge.again).map((merge) => merge.refusedRun));
     const tried = [...this.mergeQuarantine.keys()].filter((key) => waiting.has(key)).length;
     const holding = [...this.mergeQuarantine.values()].filter((record) => !waiting.has(record.key) && this.mergeRecordHolds(record, position)).length;
     const refused = [...this.mergeQuarantine.values()].filter((record) => record.refusedAlone === true).length;
@@ -11237,8 +11237,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *                recovering on its own; an operator is needed. A merge
    *                record doesn't count for this where its lineage couldn't
    *                be verified, where it holds nothing out of merges and
-   *                stays only for what requests leave out, or while a try of
-   *                its group waits. Also while
+   *                stays only for what requests leave out, or while a part
+   *                of its group waits (compressionMergeSplitFallback). Also while
    *                the load-time audit found crossed ownership, or a merge
    *                group stands in the merge quarantine because merging it
    *                would have minted a crossed node (`topologyRefusals`).
@@ -11354,7 +11354,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       let topologyRefusals = 0;
       let mergeQuarantinesForEscalation = 0;
       let position: ReadonlyMap<MessageId, number> | undefined;
-      const waiting = new Set(this.mergeQueue.map((merge) => merge.refusedRun));
+      const waiting = new Set(this.mergeQueue.filter((merge) => !merge.again).map((merge) => merge.refusedRun));
       for (const record of this.mergeQuarantine.values()) {
         if (record.lastOutcome === 'topology_violation' && mergeRecordStands(record, (id) => this.summaryById(id))) topologyRefusals++;
         const leftover = record.refusedAlone === true && !(isMergeAuthorizationRefusal(record.lastOutcome)
@@ -16946,6 +16946,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
 
     const level = target.level;
+    this.reconcileMergeQueue();
     this.refreshStoreOrder(ctx.messageStore.getAll());
     this.refreshMergeQuarantine();
     const position = this.mergePositionIndex();

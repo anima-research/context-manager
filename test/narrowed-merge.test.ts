@@ -584,6 +584,8 @@ describe('compressionMergeSplitFallback: two instances sharing a store', () => {
         await quietly(() => other.fx.strategy.clearMergeQuarantine());
         g.fx.state.refuse = () => false;
       } else await settle(other.fx);
+      const { result: work } = await quietly(() => g.fx.manager.exportMemoryRequest({ level: 2 }));
+      assert.deepEqual(places(g.sources, work.item.sourceIds), [1, 2, 3], 'nor is it offered to an external memory before the next tick');
       const from = g.fx.sent.length;
       await g.fx.ticks(3);
       const asked = g.fx.sent.slice(from).map((request) => g.sources.filter((s) => request.text.includes(first(s)) || g.fx.rawUnder(s).some((raw) => request.text.includes(raw))).length);
@@ -627,6 +629,47 @@ describe('compressionMergeSplitFallback: a refused group is tried again', () => 
     await g.fx.close();
   });
 
+  it("a half first asked for on another model than its group is tried again back on the group's, before anything lands", async () => {
+    const g = await group('again-model');
+    refuseMergesShowing(g, [1, 2, 3, 4, 5, 6]);
+    await g.fx.merge(2, g.sources);
+    await g.fx.ticks(1);
+    assert.deepEqual(waiting(g), [[1, 2, 3], [4, 5, 6]], 'premise: the halves wait');
+    g.fx.strategy.set({ compressionModel: 'model-b' });
+    await settle(g.fx);
+    assert.deepEqual(held(g), [[1, 2, 3], [4, 5, 6]], 'premise: both halves held');
+    const from = g.fx.sent.length;
+    g.fx.strategy.set({ compressionModel: 'same-model' });
+    await g.fx.ticks(5);
+    assert.deepEqual(g.fx.sent.slice(from).map((request) => [request.model, g.sources.flatMap((s, i) => request.text.includes(first(s)) ? [i + 1] : [])]),
+      [['same-model', [1, 2, 3]], ['same-model', [4, 5, 6]]]);
+    await g.fx.close();
+  });
+
+  for (const compressionMergeSplitFallback of [false, true]) {
+    it(`and still counts as held while that waits, in the alarm and the debt report (option ${compressionMergeSplitFallback ? 'on' : 'off'})`, async () => {
+      const grown = await group(`again-counts-${compressionMergeSplitFallback}`, { compressionMergeSplitFallback });
+      const [one, two, three, four, five, six] = grown.sources;
+      const g = { ...grown, sources: [one!, two!] };
+      refuseMergesShowing(g, [1, 2]);
+      await g.fx.merge(2, g.sources);
+      await settle(g.fx);
+      assert.deepEqual(held(g), [[1, 2]], 'premise: refused alone');
+      const report = () => g.fx.strategy.getCompressionDebt(Date.now() + 7 * 60 * 60 * 1000);
+      g.fx.strategy.queueMerge(2, [three!.id, four!.id]);
+      g.fx.strategy.queueMerge(2, [five!.id, six!.id]);
+      await g.fx.ticks(1);
+      assert.deepEqual(g.fx.strategy.queue.map((m) => m.sourceIds), [[five!.id, six!.id], g.sources.map((s) => s.id)], 'premise: its retry waits behind another merge');
+      g.fx.add(6);
+      await quietly(() => g.fx.manager.compile());
+      assert.deepEqual([report().state, report().mergeQuarantineCount], ['critical', 1]);
+      const { lines } = await quietly(() => g.fx.strategy.alarm());
+      assert.match(lines.join('\n'), /1 merge\(s\) quarantined; 1 of them hold their sources out of merges.*Operator action required/);
+      assert.doesNotMatch(lines.join('\n'), /being tried/);
+      await g.fx.close();
+    });
+  }
+
   it('a summary left alone is not', async () => {
     const g = await pairWaiting('again-alone', [3]);
     await settle(g.fx);
@@ -665,6 +708,11 @@ describe('compressionMergeSplitFallback: what is no refusal narrows nothing', ()
         return shows(g.fx, request, g.sources[0]!) ? answer('refusal') : undefined;
       };
       await g.fx.merge(2, g.sources);
+      if (what === 'a safety error') {
+        await nextMerge(g.fx);
+        await nextMerge(g.fx);
+        assert.deepEqual({ tried, waiting: waiting(g), held: held(g) }, { tried: 1, waiting: [[4, 5, 6]], held: [[1, 2, 3]] }, 'one ends the try, before the other half is asked for');
+      }
       await settle(g.fx);
       assert.deepEqual({ merged: merged(g), held: held(g) }, { merged: [[4, 5, 6]], held: [[1, 2, 3]] });
       assert.equal(tried, { "a provider's policy block": 1, 'a safety error': 1 + 1 }[what] ?? 2 + 2, 'after its attempts, and after those of one more try once the other half landed');

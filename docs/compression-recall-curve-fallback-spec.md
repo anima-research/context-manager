@@ -407,8 +407,8 @@ The group's quarantine record is written when narrowing starts, marked
 `narrowed`; halves get a record each in its place. Each try is a merge-queue
 entry that names its record (`refusedRun`), and the record is written before
 the entry. So a try that never runs, as when the process stops between the two
-writes, an operator holds a summary of it, or another version opens the store,
-leaves the group quarantined with nothing more to do. A record doesn't hold
+writes, an operator holds a summary of it, or a version without `refusedAlone`
+opens the store, leaves the group quarantined with nothing more to do. A record doesn't hold
 the sources of its own try out of merges, but later requests leave the whole
 group out as soon as it was refused alone. When a pair merges, the record holds the third
 summary, the last one left; it goes once none is left. Where one of the pair

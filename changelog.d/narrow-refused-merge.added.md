@@ -40,6 +40,10 @@
     `clearMergeQuarantine` queues it again.
   - A version without `refusedAlone` that opens the store finds the parts'
     group quarantined and tries none of them. It drops the record of a group that partly merged,
-    so a summary left alone is back in its merges and requests.
+    so a summary left alone is back in its merges and requests. A version with
+    `refusedAlone` but without this option still sends the parts that wait. One
+    that is refused is sent `mergeAttemptLimit` times, then once to
+    `compressionFallbackModel`, where set, and is then quarantined in a record
+    of its own beside the group's.
   - The compression log has a `merge:narrowed` entry for each step, and the
     drain and external-memory scripts read the option from their recipes.
