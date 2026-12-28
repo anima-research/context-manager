@@ -457,7 +457,6 @@ describe('with history folded', () => {
   type FoldCase = { budget: number; pin?: number; body?: boolean; premise: (ref: Cache, manager: Manager) => string | null };
   const FOLDS: Record<string, FoldCase> = {
     'a marker on a recall answer is still credited when nothing changed in place': {
-      // The first third's marker lands on a recall answer.
       budget: 2_000,
       premise: (ref) => (ref.markers.some((m) => unitOf(ref, m)?.kind === 'recall') ? null : 'a marker sits on a recall unit'),
     },
@@ -638,54 +637,65 @@ describe('with history folded', () => {
     assert.ok(found, 'premise: at some budget, a marker sits on the last recall unit');
   });
 
-  it('with the messages of the first of several recall units removed, credits no marker past it', async () => {
-    // The emission renders no pair for a summary none of whose messages remain,
-    // so the rebuild mustn't either, though later pairs share its place.
-    const { dir, strategy, manager } = await folded({}, false);
-    try {
-      const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
-      accept(strategy, one);
-      const ref = reference(strategy)!;
-      assert.deepEqual(ref.layout.units.slice(0, 2).map((unit) => unit.kind), ['recall', 'recall'], 'premise: two recall units open the layout');
-      assert.ok(ref.markers.length > 0 && ref.markers.every((m) => m.unitIndex > 1), 'premise: every marker past the first');
-      const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[]; level: number }> })
-        .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
-      assert.equal(first.level, 1, 'premise: an L1, whose sources are messages');
-      for (const id of first.sourceIds) manager.removeMessage(id);
-      add(manager, [turn(40), turn(41)]);
-      await manager.compile(at(2_000), undefined, HASH);
-      assert.equal(solveMarkers(strategy), 0, 'no marker past the removed pair is credited');
-    } finally {
-      await manager.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  // Seven answers render here. With a group of six the backup marks the
+  // first answer itself. With five, every marker is beyond it. The rebuild
+  // has to detect a missing pair even without a marker on that pair.
+  for (const mergeThreshold of [5, 6]) {
+    const placement = mergeThreshold === 6 ? 'first answer marked' : 'first answer unmarked';
+    const checkPlacement = (ref: Cache) => {
+      assert.ok(ref.markers.some(m => m.unitIndex > 1), 'premise: a marker follows the first pair');
+      assert.equal(ref.markers.some(m => m.unitIndex === 1), mergeThreshold === 6, placement);
+    };
 
-  it('with one message of a recall unit removed, still credits every marker past it', async () => {
-    // The unit renders through its other messages, with its pair unchanged.
-    const { dir, strategy, manager } = await folded({}, false);
-    try {
-      const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
-      accept(strategy, one);
-      const ref = reference(strategy)!;
-      assert.equal(ref.layout.units[0]?.kind, 'recall', 'premise: a recall unit opens the layout');
-      assert.ok(ref.markers.length > 0 && ref.markers.every((m) => m.unitIndex > 1), 'premise: every marker past it');
-      const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[] }> })
-        .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
-      assert.ok(first.sourceIds.length > 1, 'premise: it covers more than one message');
-      manager.removeMessage(first.sourceIds[1]!);
-      add(manager, [turn(40), turn(41)]);
-      const two = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
-      assert.equal(firstChange(one, two), one.length, 'premise: nothing the accepted request sent changes');
-      assert.equal(solveMarkers(strategy), ref.markers.length, 'every marker survives the check');
-      const solve = solved(strategy)!;
-      assert.ok(solve.selected && solve.cacheRelevant, 'premise: a solve that weighs the cache');
-      assert.equal(solve.selected.cacheChurn, wireChurn(one, two, ref, solve.selected.layout));
-    } finally {
-      await manager.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    it(`removing the first recall drops every marker (${placement})`, async () => {
+      // The emission renders no pair for a summary none of whose messages remain,
+      // so the rebuild mustn't either, though later pairs share its place.
+      const { dir, strategy, manager } = await folded({ mergeThreshold }, false);
+      try {
+        const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
+        accept(strategy, one);
+        const ref = reference(strategy)!;
+        assert.deepEqual(ref.layout.units.slice(0, 2).map((unit) => unit.kind), ['recall', 'recall'], 'premise: two recall units open the layout');
+        checkPlacement(ref);
+        const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[]; level: number }> })
+          .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
+        assert.equal(first.level, 1, 'premise: an L1, whose sources are messages');
+        for (const id of first.sourceIds) manager.removeMessage(id);
+        add(manager, [turn(40), turn(41)]);
+        await manager.compile(at(2_000), undefined, HASH);
+        assert.equal(solveMarkers(strategy), 0, 'no marker past the removed pair is credited');
+      } finally {
+        await manager.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it(`removing one source of the first recall keeps every marker (${placement})`, async () => {
+      // The unit renders through its other messages, with its pair unchanged.
+      const { dir, strategy, manager } = await folded({ mergeThreshold }, false);
+      try {
+        const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
+        accept(strategy, one);
+        const ref = reference(strategy)!;
+        assert.equal(ref.layout.units[0]?.kind, 'recall', 'premise: a recall unit opens the layout');
+        checkPlacement(ref);
+        const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[] }> })
+          .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
+        assert.ok(first.sourceIds.length > 1, 'premise: it covers more than one message');
+        manager.removeMessage(first.sourceIds[1]!);
+        add(manager, [turn(40), turn(41)]);
+        const two = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
+        assert.equal(firstChange(one, two), one.length, 'premise: nothing the accepted request sent changes');
+        assert.equal(solveMarkers(strategy), ref.markers.length, 'every marker survives the check');
+        const solve = solved(strategy)!;
+        assert.ok(solve.selected && solve.cacheRelevant, 'premise: a solve that weighs the cache');
+        assert.equal(solve.selected.cacheChurn, wireChurn(one, two, ref, solve.selected.layout));
+      } finally {
+        await manager.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 
   it("with the reference naming a summary that no longer exists, credits the markers before it and none from it on", async () => {
     // The forest check refuses a store whose chunks point at a missing

@@ -71,6 +71,12 @@ class Probe extends AutobiographicalStrategy {
     this.pushSummary(entry);
   }
 
+  checkMerges(): void { this.checkMergeThreshold(); }
+  setListing(rows: ReadonlyArray<{ id: string }>): void { this.refreshStoreOrder(rows); }
+  refuseGroup(sourceIds: string[]): void {
+    this.refuseCrossedMerge(2, sourceIds, 'prior refusal', 'lineage_unverifiable');
+  }
+
   qMerge(level: number, sourceIds: string[]): void {
     this.enqueueMerge({ level, sourceIds });
   }
@@ -93,6 +99,48 @@ function ctx(manager: ContextManager): StrategyContext {
 }
 
 const t = (s: string): ContentBlock => ({ type: 'text', text: s });
+
+for (const removed of ['interior', 'endpoint'] as const) {
+  it(`ordinary threshold merge with a removed historical ${removed}`, async (test) => {
+    const strategy = new Probe({
+      hierarchical: true, mergeThreshold: 2, targetChunkTokens: 100,
+      headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
+      compressionModel: MODEL,
+    });
+    const { membrane } = scripted([{ stop: 'end_turn', text: 'synthetic memory' }]);
+    const dir = mkdtempSync('./test-legacy-merge-');
+    const manager = await ContextManager.open({ path: join(dir, 'store'), strategy, membrane });
+    test.after(async () => {
+      await manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    for (let i = 0; i < 20; i++) {
+      manager.addMessage(i % 2 ? 'Claude' : 'User', [t(`row-${i} ` + 'substance '.repeat(20))]);
+    }
+    for (let i = 0; i < 20 && strategy.mergeQueueView().length === 0; i++) await manager.tick();
+    const pair = strategy.mergeQueueView()[0];
+    assert.ok(pair && pair.level === 2 && pair.sourceIds.length === 2, 'threshold queued two authored L1s');
+    const [first, second] = pair.sourceIds.map((id) => strategy.getSummary(id)!);
+    assert.ok(first!.sourceIds.length >= 3);
+    manager.removeMessage(first!.sourceIds[removed === 'interior' ? 1 : 0]!);
+    for (let i = 0; i < 20 && strategy.mergeQueueView().some((m) => m.sourceIds[0] === first!.id); i++) {
+      await manager.tick();
+    }
+    const parent = strategy.getSummary(first!.id)?.mergedInto;
+    if (removed === 'interior') {
+      assert.ok(parent, 'ordinary pair landed after interior removal');
+      assert.equal(strategy.getSummary(second!.id)?.mergedInto, parent);
+      assert.deepEqual(strategy.getSummary(parent)?.sourceIds, pair.sourceIds);
+      assert.equal(strategy.getMergeQuarantineStatus().count, 0);
+    } else {
+      assert.equal(parent, undefined);
+      assert.equal(strategy.getSummary(second!.id)?.mergedInto, undefined);
+      const record = strategy.getMergeQuarantineStatus().records.find((r) => r.sourceIds[0] === first!.id);
+      assert.equal(record?.lastOutcome, 'topology_violation');
+      assert.equal(record?.attempts, 0, 'unplaceable pair refused before a provider attempt');
+    }
+  });
+}
 
 interface Fixture {
   manager: ContextManager;
@@ -165,6 +213,36 @@ function mergeRun(strategy: unknown, merge: { level: number; sourceIds: readonly
 
 describe('Merge terminal-disposition gate', () => {
   after(cleanup);
+
+  it('a native queue append keeps the in-flight head for retry accounting', async () => {
+    const next = ['L1-102', 'L1-103'];
+    const fx = await fixture({
+      complete: async () => {
+        fx.strategy.qMerge(2, next);
+        return { stopReason: 'max_tokens', content: [t('truncated synthetic memory')] };
+      },
+    });
+    const rows = fx.manager.getAllMessages();
+    for (const [i, id] of next.entries()) {
+      const first = rows[4 + 2 * i]!.id;
+      const last = rows[5 + 2 * i]!.id;
+      fx.strategy.seed({
+        id, level: 1, sourceLevel: 0, content: id, tokens: 20,
+        sourceIds: [first, last], sourceRange: { first, last }, created: 1,
+      });
+    }
+    try {
+      await fx.manager.tick();
+      const expected = [
+        { level: 2, sourceIds: fx.sourceIds, attempts: 1, lastStopReason: 'max_tokens', lastOutcome: 'incomplete', hadNonRefusal: true },
+        { level: 2, sourceIds: next },
+      ];
+      assert.deepEqual(fx.strategy.mergeQueueView(), expected);
+      assert.deepEqual(storedMergeQueue(fx.manager), expected);
+    } finally {
+      fx.manager.close();
+    }
+  });
 
   it('a refusal with plausible text is NEVER persisted as the parent (the L4 incident shape)', async () => {
     const refusalText = 'I cannot help with analyzing this content as it relates to cyber operations.';
@@ -751,6 +829,163 @@ describe('Merge terminal-disposition gate', () => {
       else process.env.CONTEXT_MANAGER_COMPRESSION_LOG = previous;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('does not carry an unprovable root after refusing its queued merge', async () => {
+    const mock = scripted([{ stop: 'end_turn', text: 'merged' }]);
+    const { strategy, manager } = await fixture(mock.membrane, { carryStrandedSummaries: true }, freshPath(), false);
+    try {
+      for (let i = 0; i < 3; i++) manager.addMessage(i % 2 ? 'Claude' : 'User', [t('extra row')]);
+      const row = (i: number) => manager.getAllMessages()[i]!.id;
+      const l1 = (id: string, a: number, b: number, mergedInto?: string): SummaryEntry => ({
+        id, level: 1, sourceLevel: 0, content: id, tokens: 20, created: 1,
+        sourceIds: [row(a), row(b)], sourceRange: { first: row(a), last: row(b) }, mergedInto,
+      });
+      const bad = l1('bad', 0, 1);
+      bad.sourceIds.splice(1, 0, row(0)); // fills its span, but claims a leaf twice
+      strategy.seed(bad);
+      strategy.seed(l1('left', 2, 3, 'tower'));
+      strategy.seed(l1('right', 4, 5, 'tower'));
+      strategy.seed({
+        ...l1('tower', 2, 5), level: 2, sourceLevel: 1, sourceIds: ['left', 'right'],
+      });
+      strategy.seed(l1('later', 6, 7));
+      strategy.seed(l1('tail', 9, 10)); // a raw gap leaves later stranded too
+      strategy.qMerge(2, ['bad', 'later']); // stale queue across the intervening tower
+      await strategy.tick(ctx(manager));
+      assert.equal(mock.calls.length, 0);
+      assert.equal(strategy.getSummary('bad')?.mergedInto, undefined, 'the refusal must not mint a carry');
+      assert.ok(strategy.getSummary('later')?.mergedInto, 'the proven neighbour can still carry');
+      strategy.sweepMergeQuarantineForTest();
+      assert.equal(storedMergeQuarantine(manager).length, 1, 'refusal is not paid off');
+    } finally { await manager.close(); }
+  });
+
+  it('refuses a superseded L1 even when it and its neighbour fill an adjacent span', async () => {
+    const mock = scripted([{ stop: 'end_turn', text: 'merged' }]);
+    const { strategy, manager, sourceIds } = await fixture(mock.membrane);
+    try {
+      const [old, neighbour] = sourceIds.map((id) => strategy.getSummary(id)!);
+      const current = { ...old!, id: 'L1-current' };
+      strategy.seed(current);
+      // A linked newer generation owns the same rows; leave the queued old
+      // generation in the archive and unparented.
+      const rows = new Map(manager.getAllMessages().map((row) => [row.id, row]));
+      Object.assign(strategy, { chunks: [current, neighbour!].map((s, index) => ({
+        index, compressed: true, summaryId: s.id, messages: s.sourceIds.map((id) => rows.get(id)!),
+      })) });
+      await strategy.tick(ctx(manager));
+      assert.equal(mock.calls.length, 0, 'old generation has no authority to merge');
+      assert.equal(strategy.getSummary(old!.id)?.mergedInto, undefined);
+      assert.equal(storedMergeQuarantine(manager)[0]?.lastOutcome, 'lineage_unverifiable');
+    } finally { await manager.close(); }
+  });
+
+  const seedQuartet = ({ strategy, manager }: Fixture, duplicates: boolean): string[] => {
+    const rows = manager.getAllMessages();
+    const names = ['root-A', 'root-B', 'root-C', 'root-D'];
+    for (const [i, id] of names.entries()) {
+      const first = rows[2 * i]!.id, last = rows[2 * i + 1]!.id;
+      strategy.seed({
+        id, level: 1, sourceLevel: 0, content: id, tokens: 20, created: 1,
+        sourceIds: duplicates && i < 2 ? [first, 'deleted', last] : [first, last],
+        sourceRange: { first, last },
+      });
+    }
+    strategy.setListing(rows);
+    return names;
+  };
+
+  it('regroups a rejected threshold group around both roots claiming the same deleted leaf', async () => {
+    const mock = scripted([{ stop: 'end_turn', text: 'merged' }]);
+    const fx = await fixture(mock.membrane, { mergeThreshold: 4 }, freshPath(), false);
+    const { strategy, manager } = fx;
+    try {
+      const names = seedQuartet(fx, true);
+      const warnings: string[] = [];
+      Object.assign(strategy, { warnMergeExclusion: (id: string) => warnings.push(id) });
+      strategy.checkMerges();
+      assert.deepEqual(strategy.mergeQueueView(), [{ level: 2, sourceIds: names.slice(2) }]);
+      assert.deepEqual([...new Set(warnings)].sort(), names.slice(0, 2));
+      await strategy.tick(ctx(manager));
+      assert.equal(mock.calls.length, 1);
+      assert.ok(strategy.getSummary(names[2]!)?.mergedInto);
+      assert.equal(strategy.getSummary(names[0]!)?.mergedInto, undefined);
+      assert.equal(strategy.getSummary(names[1]!)?.mergedInto, undefined);
+    } finally { await manager.close(); }
+  });
+
+  for (const cause of ['durable payload drift', 'live listing missing an endpoint']) {
+    it(`regroups a rejected threshold group after ${cause}`, async () => {
+      const mock = scripted([{ stop: 'end_turn', text: 'merged' }]);
+      const fx = await fixture(mock.membrane, { mergeThreshold: 4 }, freshPath(), false);
+      const { strategy, manager } = fx;
+      try {
+        const names = seedQuartet(fx, false);
+        const warnings: string[] = [];
+        Object.assign(strategy, { warnMergeExclusion: (id: string) => warnings.push(id) });
+        if (cause === 'durable payload drift') {
+          manager.getStore().setStateJson('default/autobio:summaries',
+            strategy.summariesView().map((s) => s.id === names[3] ? { ...s, content: 'edited by sibling' } : s));
+          // Reoffering this exact group requires a durable lineage proof.
+          strategy.refuseGroup(names);
+        } else {
+          // The grammar can infer D's last endpoint from chunk order, but
+          // the live proof cannot use a position not in the listing.
+          const rows = manager.getAllMessages();
+          Object.assign(strategy, { chunks: [{ messages: [rows.at(-1)!] }] });
+          strategy.setListing(rows.slice(0, -1));
+          strategy.checkMerges();
+        }
+        assert.deepEqual(strategy.mergeQueueView(), [{ level: 2, sourceIds: names.slice(0, 3) }]);
+        assert.deepEqual([...new Set(warnings)], [names[3]]);
+      } finally { await manager.close(); }
+    });
+  }
+
+  it('does not scan the archive between alarms with a standing provider refusal', async (t) => {
+    const mock = scripted([{ stop: 'refusal', text: 'nope' }]);
+    const interval = 600_000;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { strategy, manager } = await fixture(mock.membrane, {
+      mergeAttemptLimit: 1, quarantineAlarmIntervalMs: interval,
+    });
+    try {
+      const context = ctx(manager);
+      await strategy.tick(context);
+      const records = storedMergeQuarantine(manager);
+      assert.equal(records[0]?.lastOutcome, 'refusal');
+      const store = manager.getStore();
+      const archive = 'default/autobio:summaries';
+      // Benchmark the actual store read, including materialization and index.
+      const historical = strategy.getSummary('L1-100')!;
+      for (let i = 0; i < 3000; i++) {
+        store.appendToStateJson(archive, {
+          ...historical, id: `history-${i}`, content: 'text'.repeat(1024), mergedInto: 'ancestral',
+        });
+      }
+      const read = store.getStateJson.bind(store);
+      let reads = 0;
+      t.mock.method(store, 'getStateJson', (id: string) => {
+        if (id === archive) reads++;
+        return read(id);
+      });
+      await strategy.tick(context); // first alarm (and sweep)
+      assert.equal(reads, 1);
+      const started = performance.now();
+      const ticks = 100;
+      for (let i = 0; i < ticks; i++) await strategy.tick(context);
+      t.diagnostic(`3002 summaries, 100 ticks: ${(performance.now() - started).toFixed(2)} ms, ${reads - 1} archive reads`);
+      assert.equal(reads, 1, 'no intervening tick reads the archive');
+      // Keep observing the durable record until the next due sweep.
+      store.setStateJson(archive, []);
+      await strategy.tick(context);
+      assert.deepEqual(storedMergeQuarantine(manager), records);
+      t.mock.timers.tick(interval);
+      await strategy.tick(context);
+      assert.equal(reads, 2);
+      assert.deepEqual(storedMergeQuarantine(manager), [], 'due sweep observes the removed sources');
+    } finally { await manager.close(); }
   });
 
   it('quarantine debt is swept once the sources are covered by a parent', async () => {

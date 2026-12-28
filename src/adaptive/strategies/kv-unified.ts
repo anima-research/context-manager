@@ -7,7 +7,7 @@ import type {
 } from '../folding-strategy.js';
 import type { PickerInputs } from '../picker.js';
 import { CanonicalSummaryForest, SparseLabelCeilingError } from '../kv-unified.js';
-import { getSummaryParentId, type SummaryEntry } from '../../types/strategy.js';
+import { getSummaryParentId } from '../../types/strategy.js';
 import {
   ParetoKvUnifiedPolicySolver,
   type ParetoPolicySolveResult,
@@ -28,7 +28,9 @@ export interface KvUnifiedOptions extends Omit<ParetoSolveOptions, 'maxTokens'> 
     mergeThreshold: number;
     fallbackRecallTokens: number;
     maxCandidates: number;
-    /** How producible merges are measured against the live cut.
+    /** Pressure-only what-if cap; 0 disables pressure, absent uses maxCandidates. */
+    pressureMaxCandidates?: number;
+    /** How producible merges are priced for feasible-cut welfare.
      * `individual` (absent): one conservative what-if solve per candidate,
      * each gain measured on its own, plus an expected-cost solve to order
      * the demanded ones (the v1 marginal rule of `unified-solve-design.md`
@@ -37,22 +39,42 @@ export interface KvUnifiedOptions extends Omit<ParetoSolveOptions, 'maxTokens'> 
      * uses are demanded when that cut beats the live one by more than
      * `adoptEpsilon`, in the order of their estimated token reduction (the
      * hysteresis selection may be the carried layout kept within epsilon of
-     * that cut, and is not the cut read). A compile with a merge backlog
-     * then pays one extra solve instead of two per candidate, and the gain
-     * is the set's, measured once, instead of per-candidate differences at
-     * the approximation's noise floor. The strategy built from a recipe
-     * fills in `joint` unless `latentDemandMode` says otherwise. */
+     * that cut, and is not the cut read). The gain is the set's instead of
+     * per-candidate differences at the approximation's noise floor. A
+     * certificate can require a re-solve. A recipe defaults to `joint`.
+     * Pressure ignores this mode: it compares individual minimum-token cuts
+     * for up to `pressureMaxCandidates ?? maxCandidates` shortlisted groups per picker run. The cap
+     * is on evaluations, not candidate discovery or the cost per cut. */
     mode?: 'individual' | 'joint';
     /** Source sets whose merge the host would refuse to build (a merge in
      * its quarantine). Such a candidate never enters a what-if forest: a
      * cut that used it would attribute its gain to a merge that cannot be
-     * made, and in joint mode hide the alternative the cut left out. */
-    blocked?: (sourceIds: readonly string[]) => boolean;
+     * made, and in joint mode hide the alternative the cut left out.
+     * The second argument marks pressure groups vetted by the host. */
+    blocked?: (sourceIds: readonly string[], fromHostPressureGroups?: boolean) => boolean;
+    /** The host's legal demand groups (including runnable queued groups).
+     * Used only when no existing cut fits the nominal budget. */
+    pressureGroups?: () => Iterable<readonly string[]>;
+    /** For a member of a `pressureGroups` group that the inputs list under
+     * another summary: an entry that carries a summary up a level unchanged
+     * is left out of the inputs, and the summary it carries stands in its
+     * place. Returns that summary's id and the entry's own level, or
+     * undefined for a member the inputs list as it is. */
+    standsFor?: (sourceId: string) => { readonly id: string; readonly level: number } | undefined;
   };
   /** Called when the live solve exceeds the label ceiling and the compile
    * takes the minimum-token cut instead (#252), so a host can tell whoever
    * sets the recipe. */
   onCeilingFallback?: (hit: KvUnifiedCeilingHit) => void;
+  /** What any change to the accepted presentation costs beside its score,
+   * in the score's points: a cost that is the same for every cut outside
+   * the carried family, such as the thinking a model that binds it to the
+   * request drops when anything before it changes (the memory strategy's
+   * `thinkingLambda`). It decides whether a change beats staying put, never
+   * which change wins, so the live solve adds it to `adoptEpsilon`. Latent
+   * demand is decided without it: see `demand`. Absent, 0 or not a finite
+   * number above 0: no such cost. */
+  changePenalty?: number;
 }
 
 export interface KvUnifiedTimings {
@@ -127,8 +149,21 @@ export class KvUnifiedStrategy implements FoldingSolver {
   private ceilingGate = false;
   private ceilingJoint = false;
   private signature: string | undefined;
+  /** The options every latent-demand solve runs under, and the base they
+   * are measured against: these options without what a change costs
+   * (`changePenalty`, and the policy's `rewriteLambda`, in whose place the
+   * `cacheLambda` term stands). A merge is worth producing when the layout
+   * the policy would move to is better with it, and that is asked before a
+   * change is due: priced at what a change costs now, the best cut is the
+   * carried one in both pools for as long as staying put is cheaper, no
+   * merge would be demanded until a change is forced, and that change would
+   * find none of the summaries it needs. These options themselves where
+   * they price no change. */
+  private readonly demand: KvUnifiedOptions;
 
-  constructor(private readonly options: KvUnifiedOptions = {}) {}
+  constructor(private readonly options: KvUnifiedOptions = {}) {
+    this.demand = withoutChangeCost(options);
+  }
 
   get lastResult(): ParetoPolicySolveResult | null {
     return this.last;
@@ -160,7 +195,15 @@ export class KvUnifiedStrategy implements FoldingSolver {
     if (reuse) reuse.forest = forest;
     const t1 = performance.now();
     const solver = new ParetoKvUnifiedPolicySolver(inputs, forest);
-    const options = { ...this.options, maxTokens: budget.totalBudget };
+    const penalty = changePenaltyOf(this.options);
+    const options = {
+      // Feasibility (and exhaustion) uses the pre-grace solve budget, not
+      // the compile's grace-expanded hard rejection bound.
+      ...this.options, maxTokens: budget.totalBudget,
+      // The same for every cut outside the carried family, so it is the
+      // tolerance the carried layout is kept within.
+      ...(penalty > 0 ? { adoptEpsilon: adoptEpsilonOf(this.options) + penalty } : {}),
+    };
     let result: ParetoPolicySolveResult;
     let live: KvUnifiedCeilingHit | undefined;
     try {
@@ -168,9 +211,10 @@ export class KvUnifiedStrategy implements FoldingSolver {
     } catch (error) {
       // The ceiling bounds the search, not the compile (#252). Past it, the
       // compile takes the cut with the fewest tokens, which the solve's
-      // feasibility check computes before any search: it fits whenever the
-      // wall can be met. It becomes the carried layout, which the next
-      // compile's certificate or search judges as any other.
+      // feasibility check computes before search. It fits the solve budget;
+      // the compile checks its own rejection bound separately (it floors
+      // the bound, so a fractional cut can still fail). If accepted, it
+      // becomes the carried layout, judged as any other on the next compile.
       if (!(error instanceof SparseLabelCeilingError)) throw error;
       live = { ceiling: error.ceiling, labels: error.labelsCreated, engine: engineOf(options) };
       result = minimumTokenCut(inputs, forest, options);
@@ -191,10 +235,15 @@ export class KvUnifiedStrategy implements FoldingSolver {
       ...(live ? { ceiling: { live, whatIfs: 0, gate: false, joint: false } } : {}),
     };
     if (!result.feasible) {
-      if (result.feasibility.frontier) {
+      const { frontier, floorTokens } = result.feasibility;
+      if (frontier && floorTokens !== null) {
+        const produced = demandMissingL1(inputs);
+        if (!live) produced.push(...this.pressureDemand(inputs, forest, floorTokens, forestOptions));
+        this.requests = produced;
+        this.timings = { ...this.timings, demandMs: performance.now() - t2, demandSolves: this.demandSolves };
         return {
-          frontier: result.feasibility.frontier,
-          produced: demandMissingL1(inputs),
+          frontier,
+          produced,
           exhausted: true,
         };
       }
@@ -209,9 +258,8 @@ export class KvUnifiedStrategy implements FoldingSolver {
       );
     }
     // Demand is gated against the policy's best cut, which a fallback isn't.
-    const produced = this.options.latentDemand && !live
-      ? this.rankLatentDemand(inputs, forest, solver, result, budget)
-      : [];
+    const base = this.options.latentDemand && !live ? this.demandBase(inputs, forest, solver, result, budget) : null;
+    const produced = base ? this.rankLatentDemand(inputs, forest, solver, base, budget) : [];
     this.requests = produced;
     this.timings = {
       ...this.timings, demandMs: performance.now() - t2, demandSolves: this.demandSolves,
@@ -239,6 +287,78 @@ export class KvUnifiedStrategy implements FoldingSolver {
     };
   }
 
+  /** An infeasible base has no welfare score to improve. Compare realizable
+   * whole-cut floors instead, including holes left by pins/locks and cheaper
+   * alternatives to the immediate children. A useful step can still leave
+   * the plan over budget. This uses no label search and never changes the
+   * foreground cut. */
+  private pressureDemand(
+    inputs: PickerInputs,
+    forest: CanonicalSummaryForest,
+    floorTokens: number,
+    forestOptions: ConstructorParameters<typeof CanonicalSummaryForest>[1],
+  ): ProduceRequest[] {
+    const config = this.demand.latentDemand;
+    if (!config) return [];
+    const cap = Math.floor(config.pressureMaxCandidates ?? config.maxCandidates);
+    if (!Number.isFinite(cap) || cap <= 0) return [];
+    const gaps = new Set(forest.gapBearingSummaryIds);
+    const candidates = latentHigherLevelCandidates(inputs, forest, config, config.pressureGroups?.())
+      .filter((candidate) => !candidate.forestSourceIds.some((id) => gaps.has(id)))
+      .slice(0, cap);
+    const relieving: { request: ProduceRequest; relief: number }[] = [];
+    for (const candidate of candidates) {
+      // Never let the hypothetical parent replace a real stored summary.
+      if (inputs.summaries.has(candidate.id)) continue;
+      const hypothetical = withLatentCandidates(inputs, [{ candidate, recallTokens: candidate.conservativeRecallTokens }]);
+      const extended = CanonicalSummaryForest.derive(forest, hypothetical, forestOptions) ??
+        new CanonicalSummaryForest(hypothetical, forestOptions);
+      this.demandSolves++;
+      const cut = extended.minimumTokens();
+      if (!cut.feasible || cut.floorTokens >= floorTokens) continue;
+      relieving.push({
+        request: { ...candidate.request, sourceIds: candidate.sourceIds },
+        relief: floorTokens - cut.floorTokens,
+      });
+    }
+    return relieving.sort((a, b) => b.relief - a.relief).map(({ request }) => request);
+  }
+
+  /** The base solve latent demand is measured against, which is the live
+   * result in every case but one:
+   * - the options price no change;
+   * - the live solve was certified (its pool is the carried family, whose
+   *   churn is zero, so it scores the same under `demand`);
+   * - the only price is a change's fixed cost (`changePenalty`). The ranking
+   *   reads a base's pool, never the layout hysteresis chose from it, and
+   *   `adoptEpsilon` decides only that choice and the certificate, so the
+   *   live solve's pool is the one `demand` would build;
+   * - nothing can be produced this compile, so no base is read at all.
+   * With `rewriteLambda` the pool was built under another cache term, and the
+   * base is solved again under `demand`. Null where the label ceiling stopped
+   * that solve; then nothing is demanded this compile. */
+  private demandBase(
+    inputs: PickerInputs,
+    forest: CanonicalSummaryForest,
+    solver: ParetoKvUnifiedPolicySolver,
+    result: Extract<ParetoPolicySolveResult, { feasible: true }>,
+    budget: FoldingBudget,
+  ): Extract<ParetoPolicySolveResult, { feasible: true }> | null {
+    if (this.demand === this.options || result.certificate) return result;
+    if (!((this.options.policy?.rewriteLambda ?? 0) > 0)) return result;
+    const config = this.demand.latentDemand!;
+    if (Math.floor(config.maxCandidates) <= 0 || latentHigherLevelCandidates(inputs, forest, config).length === 0) return result;
+    this.demandSolves++;
+    try {
+      const base = solver.solve({ ...this.demand, maxTokens: budget.totalBudget });
+      return base.feasible ? base : null;
+    } catch (error) {
+      if (!(error instanceof SparseLabelCeilingError)) throw error;
+      this.ceilingGate = true;
+      return null;
+    }
+  }
+
   /** Score producible higher-level parents with the same bounded solver used
    * for the live cut. Candidates are prefiltered by token reduction, then
    * ranked by the conservative (p80 recall-cost) welfare improvement. */
@@ -249,20 +369,20 @@ export class KvUnifiedStrategy implements FoldingSolver {
     baseline: Extract<ParetoPolicySolveResult, { feasible: true }>,
     budget: FoldingBudget,
   ): ProduceRequest[] {
-    const config = this.options.latentDemand!;
+    const config = this.demand.latentDemand!;
     // Holders of candidates this compile does not score are dropped: their
     // merge exists now, or is no longer producible.
-    const live = this.options.reuse;
+    const live = this.demand.reuse;
     const whatIf: WhatIfReuse = { base: forest, live, carried: live?.whatIf, kept: live ? new Map() : undefined };
     if (live) live.whatIf = whatIf.kept;
     const candidates = latentHigherLevelCandidates(inputs, forest, config)
       .slice(0, Math.max(0, Math.floor(config.maxCandidates)));
-    const policy = normalizePolicy(this.options.policy);
-    const multiplier = normalizeContinuityMultiplier(this.options.continuityMultiplier);
+    const policy = normalizePolicy(this.demand.policy);
+    const multiplier = normalizeContinuityMultiplier(this.demand.continuityMultiplier);
     // Merges worth less than adoptEpsilon are not demanded; that is the
     // hysteresis policy's own tolerance, applied here to best-vs-best.
-    const epsilon = Number.isFinite(this.options.adoptEpsilon) && (this.options.adoptEpsilon ?? 0) > 0
-      ? this.options.adoptEpsilon!
+    const epsilon = Number.isFinite(this.demand.adoptEpsilon) && (this.demand.adoptEpsilon ?? 0) > 0
+      ? this.demand.adoptEpsilon!
       : 0;
     const args = [inputs, whatIf, solver, baseline, budget, candidates, epsilon, policy, multiplier] as const;
     return config.mode === 'joint' ? this.rankJointLatentDemand(...args) : this.rankIndividualLatentDemand(...args);
@@ -285,7 +405,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     // Pass 1: one conservative (p80 recall-cost) what-if solve per candidate.
     const solved = candidates.flatMap((candidate) => {
       const conservative = this.measure(
-        inputs, whatIf, candidate, candidate.conservativeRecallTokens, this.options, budget.totalBudget, failure,
+        inputs, whatIf, candidate, candidate.conservativeRecallTokens, this.demand, budget.totalBudget, failure,
       );
       return conservative?.feasible ? [{ candidate, conservative }] : [];
     });
@@ -351,7 +471,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
         for (const entry of undecided) {
           const full = this.measure(
             inputs, whatIf, entry.candidate, entry.candidate.conservativeRecallTokens,
-            { ...this.options, hysteresisCertificate: false }, budget.totalBudget, failure,
+            { ...this.demand, hysteresisCertificate: false }, budget.totalBudget, failure,
           );
           // The certified pool is a real layout, so its gain is a floor. The
           // uncertified solve prunes and can come back worse: keep the better.
@@ -380,7 +500,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
           const tied = passing.some((other) => other !== entry && gain(other) === conservativeImprovement);
           const expected = this.measure(
             inputs, whatIf, candidate, candidate.expectedRecallTokens,
-            tied ? { ...this.options, hysteresisCertificate: false } : this.options, budget.totalBudget, failure,
+            tied ? { ...this.demand, hysteresisCertificate: false } : this.demand, budget.totalBudget, failure,
           );
           // One the label ceiling stopped leaves the conservative gain to
           // order the request, as when the two costs are the same (#252).
@@ -482,7 +602,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     const remembered = whatIf.carried?.get(key);
     const stopped = remembered?.ceilingFailure;
     if (stopped !== undefined &&
-        (stopped === failure(this.options) || stopped === failure({ ...this.options, hysteresisCertificate: false }))) {
+        (stopped === failure(this.demand) || stopped === failure({ ...this.demand, hysteresisCertificate: false }))) {
       whatIf.kept?.set(key, remembered!);
       this.ceilingJoint = true;
       return this.rankIndividualLatentDemand(inputs, whatIf, solver, baseline, budget, candidates, epsilon, policy, multiplier);
@@ -510,7 +630,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     inputs: PickerInputs, budget: FoldingBudget, policy: KvUnifiedWelfarePolicy, multiplier: number,
   ): (options: KvUnifiedOptions) => string {
     return (options) => {
-      this.signature ??= ceilingFailureSignature(inputs, this.options, budget.totalBudget, policy, multiplier);
+      this.signature ??= ceilingFailureSignature(inputs, this.demand, budget.totalBudget, policy, multiplier);
       return `${this.signature}:${options.hysteresisCertificate ? 'certified' : 'uncertified'}`;
     };
   }
@@ -558,7 +678,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
   private unrestrictedBase(solver: ParetoKvUnifiedPolicySolver, budget: FoldingBudget): ParetoPolicySolveResult | null {
     this.demandSolves++;
     try {
-      return solver.solve({ ...this.options, maxTokens: budget.totalBudget, hysteresisCertificate: false });
+      return solver.solve({ ...this.demand, maxTokens: budget.totalBudget, hysteresisCertificate: false });
     } catch (error) {
       if (!(error instanceof SparseLabelCeilingError)) throw error;
       this.ceilingGate = true;
@@ -579,7 +699,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     solveJoint: (options: KvUnifiedOptions) => ParetoPolicySolveResult,
   ): ProduceRequest[] {
     type Feasible = Extract<ParetoPolicySolveResult, { feasible: true }>;
-    const initial = solveJoint(this.options);
+    const initial = solveJoint(this.demand);
     if (!initial.feasible) return [];
     let joint: Feasible = initial;
     const best = (result: Feasible, cacheFloor: number, continuityFloor: number): number => {
@@ -612,7 +732,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
     const settle = (): void => {
       const slack = joint.certificate?.maxImprovement ?? 0;
       if (joint.certificate && gain <= epsilon && gain + slack > epsilon) {
-        const full = solveJoint({ ...this.options, hysteresisCertificate: false });
+        const full = solveJoint({ ...this.demand, hysteresisCertificate: false });
         if (full.feasible) {
           // The two pools are compared in the shared frame, which the new
           // pool may lower; the frame never rises again.
@@ -660,7 +780,7 @@ export class KvUnifiedStrategy implements FoldingSolver {
           return after ? winner : { score: value, candidate: c };
         }, { score: Infinity, candidate: joint.selected }).candidate
     ).frontier;
-    const used = new Set(candidates.filter((candidate) => candidate.sourceIds.some((sourceId) =>
+    const used = new Set(candidates.filter((candidate) => candidate.forestSourceIds.some((sourceId) =>
       whatIf.base.summary(sourceId)?.leafIds.some((leafId) => frontier.get(leafId) === candidate.level))));
     const approximate = Boolean(
       joint.propagation &&
@@ -688,79 +808,99 @@ export class KvUnifiedStrategy implements FoldingSolver {
 interface LatentCandidate {
   readonly id: string;
   readonly level: number;
+  /** The group's members, as the host names them and the request carries them. */
   readonly sourceIds: readonly string[];
+  /** The summaries the inputs list for `sourceIds`, in order (`standsFor`):
+   * what the candidate is priced and simulated over. */
+  readonly forestSourceIds: readonly string[];
   readonly request: ProduceRequest;
   readonly expectedRecallTokens: number;
   readonly conservativeRecallTokens: number;
   readonly estimatedReduction: number;
 }
 
+/** Standalone solver fallback when there is no host merge queue. */
+function* latentRootGroups(
+  inputs: PickerInputs,
+  forest: CanonicalSummaryForest,
+  threshold: number,
+): Iterable<readonly string[]> {
+  if (!Number.isFinite(threshold)) return;
+  let run: string[] = [];
+  let previous: ReturnType<CanonicalSummaryForest['summary']> = null;
+  for (const root of forest.roots) {
+    const summary = root.kind === 'summary' ? forest.summary(root.id) : undefined;
+    const stored = summary && inputs.summaries.get(summary.id);
+    // A treeified root can still have a stored parent; the queue skips it.
+    if (!summary || !stored || getSummaryParentId(stored)) {
+      run = [];
+      previous = null;
+      continue;
+    }
+    if (previous && (previous.level !== summary.level || previous.lastSequence + 1 !== summary.firstSequence)) run = [];
+    run.push(summary.id);
+    if (run.length === threshold) {
+      yield run;
+      run = [];
+    }
+    previous = summary;
+  }
+}
+
 function latentHigherLevelCandidates(
   inputs: PickerInputs,
   forest: CanonicalSummaryForest,
   config: NonNullable<KvUnifiedOptions['latentDemand']>,
+  groups?: Iterable<readonly string[]>,
 ): LatentCandidate[] {
-  const threshold = Math.max(2, Math.floor(config.mergeThreshold));
-  const runs: Array<Array<NonNullable<ReturnType<CanonicalSummaryForest['summary']>>>> = [];
-  let run: Array<NonNullable<ReturnType<CanonicalSummaryForest['summary']>>> = [];
-  const flush = (): void => { if (run.length > 0) runs.push(run); run = []; };
-  for (const root of forest.roots) {
-    if (root.kind !== 'summary') { flush(); continue; }
-    const summary = forest.summary(root.id);
-    if (!summary) { flush(); continue; }
-    // A root whose stored entry still names a parent is one the forest
-    // treeified away from a crossed parent; the merge queue skips a source
-    // with a parent, so a merge over it would be demanded and never built.
-    const stored = inputs.summaries.get(summary.id);
-    if (stored && getSummaryParentId(stored)) { flush(); continue; }
-    const previous = run.at(-1);
-    if (
-      previous &&
-      (previous.level !== summary.level || previous.lastSequence + 1 !== summary.firstSequence)
-    ) flush();
-    run.push(summary);
+  const rootIds = new Set(forest.roots.filter((root) => root.kind === 'summary').map((root) => root.id));
+  const costsByLevel = new Map<number, number[]>();
+  for (const summary of inputs.summaries.values()) {
+    const cost = inputs.recallPairTokens?.get(summary.id) ?? summary.tokens;
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    let costs = costsByLevel.get(summary.level);
+    if (!costs) costsByLevel.set(summary.level, costs = []);
+    costs.push(cost);
   }
-  flush();
+  for (const costs of costsByLevel.values()) costs.sort((a, b) => a - b);
 
   const candidates: LatentCandidate[] = [];
-  for (const contiguous of runs) {
-    for (let offset = 0; offset + threshold <= contiguous.length; offset += threshold) {
-      const sources = contiguous.slice(offset, offset + threshold);
-      const level = sources[0]!.level + 1;
-      const sourceEntries = sources.map((source) => inputs.summaries.get(source.id)).filter(
-        (entry): entry is SummaryEntry => Boolean(entry),
-      );
-      if (sourceEntries.length !== sources.length) continue;
-      const existingCosts = [...inputs.summaries.values()]
-        .filter((summary) => summary.level === level)
-        .map((summary) => inputs.recallPairTokens?.get(summary.id) ?? summary.tokens)
-        .filter((tokens) => Number.isFinite(tokens) && tokens > 0)
-        .sort((a, b) => a - b);
-      const expectedRecallTokens = quantile(
-        existingCosts, 0.5, Math.max(1, config.fallbackRecallTokens),
-      );
-      const conservativeRecallTokens = quantile(
-        existingCosts, 0.8, Math.max(expectedRecallTokens, config.fallbackRecallTokens),
-      );
-      const childTokens = sources.reduce((sum, source) => sum + source.recallTokens, 0);
-      const sourceIds = sources.map((source) => source.id);
-      if (config.blocked?.(sourceIds)) continue;
-      const firstLeaf = forest.leaf(sources[0]!.leafIds[0]!);
-      const lastLeaf = forest.leaf(sources.at(-1)!.leafIds.at(-1)!);
-      if (!firstLeaf || !lastLeaf) continue;
-      candidates.push({
-        id: `__latent:L${level}:${sourceIds.join('+')}`,
+  for (const sourceIds of groups ?? latentRootGroups(inputs, forest, Math.max(2, Math.floor(config.mergeThreshold)))) {
+    if (sourceIds.length < 2 || config.blocked?.(sourceIds, groups !== undefined)) continue;
+    // A host group can name an entry that carries a summary up a level. The
+    // forest lists the summary it carries, so the member is found there and
+    // read at the level the host merges it at.
+    const stood = groups === undefined ? [] : sourceIds.map((id) => config.standsFor?.(id));
+    const forestSourceIds = sourceIds.map((id, i) => stood[i]?.id ?? id);
+    const sources = forestSourceIds.map((id) => forest.summary(id));
+    const levels = sources.map((source, i) => stood[i]?.level ?? source?.level);
+    const first = sources[0];
+    const last = sources.at(-1);
+    if (!first || !last || sources.some((source, i) =>
+      !source || !rootIds.has(source.id) || levels[i] !== levels[0] || levels[i]! < source.level ||
+      !inputs.summaries.has(source.id) || getSummaryParentId(inputs.summaries.get(source.id)!) ||
+      (i > 0 && sources[i - 1]!.lastSequence + 1 !== source.firstSequence))) continue;
+    const level = levels[0]! + 1;
+    const existingCosts = costsByLevel.get(level) ?? [];
+    const expectedRecallTokens = quantile(existingCosts, 0.5, Math.max(1, config.fallbackRecallTokens));
+    const conservativeRecallTokens = quantile(existingCosts, 0.8, Math.max(expectedRecallTokens, config.fallbackRecallTokens));
+    const childTokens = sources.reduce((sum, source) => sum + source!.recallTokens, 0);
+    const firstLeaf = forest.leaf(first.leafIds[0]!);
+    const lastLeaf = forest.leaf(last.leafIds.at(-1)!);
+    if (!firstLeaf || !lastLeaf) continue;
+    candidates.push({
+      id: `__latent:L${level}:${sourceIds.join('+')}`,
+      level,
+      sourceIds,
+      forestSourceIds,
+      request: {
         level,
-        sourceIds,
-        request: {
-          level,
-          range: { firstChunkId: firstLeaf.id, lastChunkId: lastLeaf.id },
-        },
-        expectedRecallTokens,
-        conservativeRecallTokens,
-        estimatedReduction: childTokens - conservativeRecallTokens,
-      });
-    }
+        range: { firstChunkId: firstLeaf.id, lastChunkId: lastLeaf.id },
+      },
+      expectedRecallTokens,
+      conservativeRecallTokens,
+      estimatedReduction: childTokens - conservativeRecallTokens,
+    });
   }
   return candidates
     .filter((candidate) => candidate.estimatedReduction > 0)
@@ -858,6 +998,35 @@ function solveWithLatentCandidate(
   return solveWithLatentCandidates(inputs, whatIf, [{ candidate, recallTokens }], options, maxTokens);
 }
 
+function withLatentCandidates(
+  inputs: PickerInputs,
+  candidates: readonly { candidate: LatentCandidate; recallTokens: number }[],
+): PickerInputs {
+  const summaries = new Map(inputs.summaries);
+  const recallPairTokens = new Map(inputs.recallPairTokens ?? []);
+  for (const { candidate, recallTokens } of candidates) {
+    const sourceEntries = candidate.forestSourceIds.map((id) => summaries.get(id)!);
+    for (const source of sourceEntries) {
+      summaries.set(source.id, { ...source, parentId: candidate.id, mergedInto: undefined });
+    }
+    summaries.set(candidate.id, {
+      id: candidate.id,
+      level: candidate.level,
+      content: '[latent summary candidate]',
+      tokens: recallTokens,
+      sourceLevel: candidate.level - 1,
+      sourceIds: [...candidate.forestSourceIds],
+      sourceRange: {
+        first: sourceEntries[0]!.sourceRange.first,
+        last: sourceEntries.at(-1)!.sourceRange.last,
+      },
+      created: 0,
+    });
+    recallPairTokens.set(candidate.id, recallTokens);
+  }
+  return { ...inputs, summaries, recallPairTokens };
+}
+
 /** Solve the base inputs with every given candidate present as a summary
  * at the given recall cost. Candidates are disjoint runs of root summaries
  * (see `latentHigherLevelCandidates`), so each re-parents only its own
@@ -869,29 +1038,7 @@ function solveWithLatentCandidates(
   options: KvUnifiedOptions,
   maxTokens: number,
 ): ParetoPolicySolveResult {
-  const summaries = new Map(inputs.summaries);
-  const recallPairTokens = new Map(inputs.recallPairTokens ?? []);
-  for (const { candidate, recallTokens } of candidates) {
-    const sourceEntries = candidate.sourceIds.map((id) => summaries.get(id)!);
-    for (const source of sourceEntries) {
-      summaries.set(source.id, { ...source, parentId: candidate.id, mergedInto: undefined });
-    }
-    summaries.set(candidate.id, {
-      id: candidate.id,
-      level: candidate.level,
-      content: '[latent summary candidate]',
-      tokens: recallTokens,
-      sourceLevel: candidate.level - 1,
-      sourceIds: [...candidate.sourceIds],
-      sourceRange: {
-        first: sourceEntries[0]!.sourceRange.first,
-        last: sourceEntries.at(-1)!.sourceRange.last,
-      },
-      created: 0,
-    });
-    recallPairTokens.set(candidate.id, recallTokens);
-  }
-  const candidateInputs: PickerInputs = { ...inputs, summaries, recallPairTokens };
+  const candidateInputs = withLatentCandidates(inputs, candidates);
   // The what-if forest is the base forest plus parents over existing
   // summaries, which is what merges arriving between compiles look like:
   // derive it the same way instead of building every leaf again.
@@ -1013,6 +1160,26 @@ function demandMissingL1(inputs: PickerInputs): ProduceRequest[] {
   }
   flush();
   return produced;
+}
+
+/** A change's fixed cost under these options (see `KvUnifiedOptions.changePenalty`). */
+function changePenaltyOf(options: KvUnifiedOptions): number {
+  const value = options.changePenalty;
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function adoptEpsilonOf(options: KvUnifiedOptions): number {
+  const value = options.adoptEpsilon;
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** These options without what a change costs, or the options themselves
+ * where they price none (see `KvUnifiedStrategy.demand`). */
+function withoutChangeCost(options: KvUnifiedOptions): KvUnifiedOptions {
+  const priced = (options.policy?.rewriteLambda ?? 0) > 0;
+  if (!priced && changePenaltyOf(options) === 0) return options;
+  const { changePenalty: _penalty, ...rest } = options;
+  return priced ? { ...rest, policy: { ...options.policy, rewriteLambda: 0 } } : rest;
 }
 
 // Kept as a function to avoid making the validation path depend on mutable

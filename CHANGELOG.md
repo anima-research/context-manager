@@ -12,6 +12,820 @@ Releases up to and including 0.6.2 predate this file; for their contents see
 
 ## Unreleased
 
+## 0.30.2 — 2026-12-21
+
+### Changed
+
+- **Hosts:** context-manager accepts `@animalabs/chronicle`
+  `^0.6.0 || ^0.7.0 || ^0.8.0 || ^0.9.0` (was `^0.6.0 || ^0.7.0 || ^0.8.0`),
+  so a host whose own chronicle is 0.9.0 shares it with context-manager, where
+  before context-manager installed its own 0.8 beside it. A lockfile's 0.6,
+  0.7 or 0.8 is still admitted. A host with no chronicle of its own now gets
+  0.9.0 on a fresh install, where it got 0.8. chronicle 0.9.0's store opens
+  both ways with older releases. Its breaking changes reach the history
+  queries (`queryStateIndexRange`, `queryStateIndexEq`,
+  `getStateIndexValueCounts`): they now throw where the log can't be read,
+  and a range query with a NaN bound is an error. context-manager's handling
+  of a `null` answer (register the field again, ask once more) is unchanged.
+  The full notes are in
+  [chronicle 0.9.0's release](https://github.com/anima-research/chronicle/releases/tag/v0.9.0).
+
+- The kv-unified receipt (format 3) no longer rewrites the whole leaf table on
+  every accepted call: the table moves to `<ns>/kvunified:presentation-leaf-base`,
+  written at compaction and when a chain has no base there yet. Formats 1 and 2
+  still load. If another instance on the namespace has replaced a receipt's
+  base, the store reopens with a fresh chain and logs an error. To go
+  back to a release without this, stop the host and set
+  `<ns>/kvunified:presentation-receipt` to null in every namespace on every
+  branch. Otherwise releases from 0.14.0 refuse the receipt at load, and earlier
+  ones load it as an empty leaf table. Clearing does not reach history: a
+  rollback or a child agent that starts from an earlier point meets the format-3
+  receipt again, with the same result.
+
+- `getCompressionDebt` (asked on every `/healthz`) no longer rescans every
+  chunk for the held-back edge while the chunk list and store order are
+  unchanged, and one compression shares a single read of the persisted
+  summary list per slot head (`findExactL1`,
+  `persistedCanonicalSummariesById`) instead of re-reading it whole.
+
+### Fixed
+
+- **Under `foldingStrategy: 'kv-stable'`, the shape prior now measures age in lengths of the attended tail alone, as `docs/kv-stable-context-control.md` describes it.** It used to count the head and every chunk pinned raw as well. So a store with a head window outside the tail, or with pins kept raw outside it, gave some of its other chunks shallower soft fold-depth caps than the same store with those chunks locked raw instead. Such stores can now plan differently wherever the shape prior binds.
+
+- `kv-unified`: a compile whose subtree search meets many exact ties no longer
+  builds a text and a map over the whole history for each tied label, which
+  could take tens of seconds and gigabytes on a long history (#541). The cuts
+  chosen are the same.
+
+- Pressure relief no longer drops a merge group that includes a summary
+  carried up a level by `carryStrandedSummaries`. kv-unified now prices such
+  a member over the summary it carries, at the carry's level, and requests
+  the merge under the group's own ids. `latentDemand.standsFor` is the new
+  option the host uses to supply that mapping. A group whose member the
+  planner can't find is still dropped.
+
+## 0.30.1 — 2026-12-14
+
+### Changed
+
+- A branch switch to a branch whose messages slot sits at the same chain
+  head as the materialized cache (a branch cut at the newest message, as a
+  suppress or fork cuts one) keeps the cache instead of re-reading the whole
+  slot: 1.3-1.9 s of blocked event loop per switch on a 275k-message store.
+
+## 0.30.0 — 2026-12-10
+
+### Breaking
+
+- **Host strategy authors:** `CompressionQuarantineRecordView.recordedCategory`
+  widens from `null` to `string | null`. It reads `cyber` on a record a
+  provider's policy block ended, and `null` otherwise. **Migration:** code
+  that assigned the field's type to a `null`-only slot, or narrowed on it,
+  needs updating. **Unchanged:** the view's other fields, including
+  `recordedProvider`, which stays `null`; records written before this
+  version, which read `null`; and records of a model's own refusal.
+
+### Changed
+
+- A provider's policy block of an L1 or merge compression request (membrane's
+  error with `providerErrorCode` `cyber_policy`, typed `safety`,
+  `invalid_request` or `unknown`) is now a refusal of category `cyber`, not a
+  provider error or a transient failure (#516). The blocked model is not sent
+  that chunk or merge again, best-effort, while the block is recorded, and the
+  work goes to `compressionFallbackModel` on its normal ladder. Models are
+  compared as configured strings, and a merge's block is recorded against
+  its rung's configured model, so a `prepareCompressionRequest` override that
+  rewrites the model can send the merge to the model that blocked it. With no
+  fallback, a fallback equal to the blocked model, or a fallback that blocks
+  too, the work is quarantined: an L1 record's `recordedCategory` and a merge
+  record's `lastRefusalCategory` read `cyber`. A model's own refusal is
+  handled as before, and so is a transition summary
+  (`generateTransitionSummary`, as `resetHeadWindow` asks for one): its block
+  reaches the caller unchanged, with no fallback, and the next one goes to the
+  compression model again.
+  - **What a block can cost.** After a block, the fallback runs the same full
+    ladder the compression model would, on the content the provider just
+    blocked: the canonical request and its tool-call retries, recall variants,
+    tool-prose hoists, a carrier-stripped resend of each request the transport
+    rejects for its reasoning blocks, source-only-final, split pieces and the
+    plain-prose resend of an answer that strips to empty. So the fallback's
+    sends for one blocked chunk are those of a full ladder, not one or two,
+    and can reach dozens. As an example of a bad configuration, one observed
+    schedule made 48 sends (the blocked one included) with three admitted
+    recall variants, both tool-prose hoists, split with placeholders at the
+    default cap of 40 split calls, and every answer a refusal; other outcomes
+    can send more. A block from the fallback ends its sends, best-effort (see
+    the known limits below), and the work is quarantined. Before this change
+    the same `invalid_request` was an ordinary provider error, and its ladder
+    ended after the canonical and source-only-final requests. For a merge,
+    `mergeAttemptLimit` counts its rejected attempts on the fallback, not its
+    sends. Each run of the merge sends its request and,
+    if the transport rejects the reasoning it carries, that request once more
+    without it. A transient provider failure (a 529, a timeout) pauses the
+    lane, and the same request is sent again on a later tick; it counts a
+    rejected attempt only if it persists on that merge while other compression
+    lands on its route, so these resends are not bounded by
+    `mergeAttemptLimit`. But a fallback failure that holds the model past the
+    lane's longest backoff (a `retry-after` over ten minutes) pauses nothing
+    and is not resent: it counts one rejected attempt and quarantines the
+    merge at once. Nothing counts these sends or caps them across chunks.
+    The fallback goes through the same membrane as the compression model, so
+    it is on another account only if the host's adapter routes that model to
+    other credentials, and the first-party hosts don't: there, a
+    policy-sensitive chunk can be resent many times on the account that was
+    blocked, and the provider's revocation risk falls on that account.
+  - **How long the block is recorded.** For an L1, with the chunk's ladder
+    progress, through its quarantine. The chunk's model is chosen from the
+    blocks of all its families, and each family that runs while a block is
+    recorded copies it, so the block lasts while any family of the chunk
+    records it. A family's record goes when the chunk mints, when the
+    progress sweep finds it 30 days old or its span paid off, or when that
+    family's quarantine is cleared (by an operator or by the paid-off sweep).
+    Clearing one family's quarantine leaves a block another family recorded.
+    Clearing every quarantine record can leave it too: the family that met
+    the compression model's block and handed the chunk to the fallback, or
+    one a transient failure stopped, has no quarantine to clear and keeps its
+    record. For a merge, on its queue entry, until the entry leaves the queue.
+    Clearing a merge's quarantine forgets the block, and the group is sent to
+    the configured models again.
+  - **Known limits.** Merges are not coalesced across instances. With two
+    instances on one store, both can send the head merge to the compression
+    model; when the first one's block moves the entry to the fallback, the
+    second one's late block of the same model quarantines the group, and its
+    warning names the fallback as the model that blocked. In one observed
+    schedule the late block came before the fallback was asked, so the
+    fallback never saw the request; that is not a guarantee, and the fallback
+    can be asked, and refuse, before the late block lands. Nothing more goes to
+    the blocked model; the cost is a quarantine to clear, and clearing it
+    forgets the block. An L1 block is noted against the model read through
+    its error object, so a host that rejects two concurrent calls with one
+    error object can have a block recorded against the other call's model,
+    and the model that blocked can be sent the chunk again.
+  - **What a host sees.** The in-band block (typed `unknown`) no longer
+    pauses the compression lane: the work moves to the fallback or is
+    quarantined. A merge moved by a block gets `mergeAttemptLimit` attempts
+    on the fallback, not the single fallback attempt given after refusals.
+    A long hold of the fallback model on work a block moved there pauses no
+    lane, as on the fallback-model rung: it decides the L1 rung it met, and
+    quarantines the merge at once.
+    An L1 or merge the fallback writes stores no reasoning blocks
+    (`responseContent`), since the fallback signed them. The L1 quarantine
+    alarm's text changed: it now says that clearing a record a policy block
+    ended forgets that family's block, on every host, block or not.
+  - **Persisted state.** New optional fields: `blockedModels` in L1 family
+    progress, `blockedModel` on merge queue entries, `category` on L1
+    quarantine records and `lastRefusalCategory` on merge quarantine
+    records. Older versions ignore them, so an L1 can be sent to the blocked
+    model again at once, and they may drop the fields on a rewrite. An older
+    version reads a merge a block moved (`fallbackModel` with its attempts
+    reset) as on its one fallback attempt, and sends that request to the
+    fallback up to `mergeAttemptLimit` times before the quarantine.
+
+- When no current cut fits the nominal budget, kv-unified can request legal
+  merges estimated to lower the token floor, including under grace and in a
+  production-budget shadow pick. Set `kvUnified.pressureMergeMaxCandidates`
+  to cap the evaluations per pick (default 16) or to 0 to turn pressure
+  merges off. Feasible-cut welfare, the selected cut and the rejection
+  bound are unchanged. Queued work is not a guarantee of eventual fit.
+
+- **Host operators:** Hierarchical merges now recheck live leaf ownership,
+  durable lineage and holds before sending, retrying or landing a merge.
+  Sources whose ownership cannot be proved are logged and skipped; healthy
+  adjacent runs can still merge. Historical child order is accepted if
+  surviving ownership proves it. A refused queued merge may appear in
+  `getMergeQuarantineStatus()` as `lineage_unverifiable` (degraded debt, not
+  a crossed-node refusal); a geometry violation can still report
+  `critical`. Inspect the source IDs and restore a verifiable view or
+  repair the source data if needed. Use `clearMergeQuarantine` to dismiss
+  a reviewed record; clearing it does not bypass authorization. A refusal
+  does not alter rendering, stored summaries or their lineage.
+- Unprovable roots also stay out of carries, stray lists and repair projections.
+  Merge selection excludes conflicting roots by name and can regroup their
+  neighbours; superseded L1s cannot authorize coverage. Standing merge
+  refusals trigger archive sweeps on the alarm interval, not on every tick.
+- Knowledge merge discovery reads the current message order. It checks L1
+  generations in the summary archive, so a change in semantic chunk
+  boundaries alone does not disqualify an otherwise valid L1.
+
+## 0.29.0 — 2026-11-28
+
+### Breaking
+
+- **Hosts matching adaptive plan-check refusal text or relying on dry compile
+  outcomes:** replace matches on “Adaptive picker exhausted” or “still exceed”
+  for this refusal with the prefix `Adaptive plan check (` (#496). Prefer `instanceof OverBudgetError`
+  with `diagnostics.solver !== undefined` for plan checks, and the class alone
+  for budget refusals generally. Other refusals keep their text and diagnostics;
+  keep any existing non-plan matches. The error class, `budget`, `actual`,
+  and clearance advice are unchanged.
+  - The message starts with the solver and the plan's token count and hard
+    budget so they survive excerpting. The plan-only `pickerExhausted`
+    (printed as `exhausted=`) preserves a supplied solver flag; otherwise
+    it means no production was requested and the applied tokens are above
+    the soft target. It is not proof that nothing remains to fold.
+  - Only kv-unified reports `labelCeilingFallback` (#252), and the message
+    prints it only when true. It identifies a minimum-token cut taken after
+    hitting the search ceiling, not the reason for refusal. For example,
+    with zero grace and no request limit, a 100.25-token cut can fit a
+    100.5-token solve budget but exceed the floored rejection bound of 100,
+    yielding a true fallback flag with false exhaustion.
+  - Dry compiles used to bypass the adaptive plan check. With an over-budget
+    plan, a dry compile could succeed if the emitted context fit, refuse at
+    emission with an estimator-drift label (#300), or refuse at a different
+    gate, such as tool-pairing repair. A dry compile can now refuse at the
+    plan check with the plan's token figures and solver diagnostics instead.
+    Catch `OverBudgetError` from dry compiles even if those calls previously
+    succeeded, or use `previewContext` and inspect `fits`. If matching refusal
+    text, handle the plan-check prefix as well as any still-applicable non-plan
+    matches. On a final budget refusal, `previewContext` reports `fits: false`
+    without `entries` or `stats`, even with `render: true`.
+  - A dry plan-check refusal can now trigger a provisional-calibration retry
+    at multiplier 1. If the retry passes the remaining gates, the dry compile
+    returns normally; otherwise the final refusal stands. Without an
+    eligible retry, the first refusal stands. If a stub-room retry's plan
+    exceeds its reduced budget, dry compilation throws the original stub
+    refusal, as live compilation does. A preview reports that original
+    refusal and its fitting plan's exhaustion flag.
+  - If a live compile's dry leave probe fails the plan check, the fallback
+    warning now includes the bounded plan-check error instead of the fixed
+    “its plan is over the budget” explanation.
+
+- **Strategy subclass authors:** `AutobiographicalStrategy` reserves two new
+  protected hook names, `getCompressionOpening` and
+  `getSourceMergeInstruction`; rename any member of your own with one of
+  these names before upgrading. Overrides now receive optional arguments the
+  base class always passes on their paths: `getMergeInstruction` and
+  `getReadingMergeInstruction` the shown source level as a final argument,
+  and, when building the canonical L1 request, `separateRecallAnswers` a
+  second `recallHeadersEnd` and `applyMintCacheSeams` a fourth
+  `recallPairsEnd`. An override of either of the last two that calls `super`
+  without the bound reads recall pairs through the whole request, as before.
+
+### Added
+
+- Opt-in compression attempt logs add an `admission` breakdown for gated
+  recall expansions and both tool-prose hoists that answer, are deterministically
+  rejected by the provider, or are rejected by the admission gate. The breakdown
+  includes the base rung, provider input tokens (or unknown), accounting source,
+  added sent-form tokens, bounded input, output reserve, admitted total and budget.
+  Source-only-final accounting is distinguished from canonical accounting.
+- Provider-rejected hoists and rejected canonical-stage, source-only-final and
+  split-part requests now emit attempt traces. Provider-rejection traces describe
+  the request handed to Membrane, including a carrier-stripped retry when used;
+  if it cannot be serialized, the trace can instead report the planned request
+  as `planned-fallback`. Admission rejections report the planned request with
+  zero call latency. Interrupted calls do not emit an attempt or admission trace.
+- **Compression log consumers:** `compression:canonical-rejected` now carries the
+  rejected stage's attempt trace when available and the durable outcome otherwise.
+  Use `curveLabel` to identify the stage; the trace's request hash can differ
+  from the planned-rung hash in the durable outcome.
+- Set `CONTEXT_MANAGER_COMPRESSION_LOG` before compression starts and keep it
+  fixed until compression finishes. Changing it mid-run can omit parts of the
+  trace.
+
+- Add a JSON-compatible `compressionInstructions` option to
+  `AutobiographicalStrategy`: per-phase templates (`opening`, `chunk`,
+  `witnessedChunk`, `readingChunk`, `merge`, `witnessedMerge`, `readingMerge`,
+  `transition`) with a fixed set of placeholders, validated at construction.
+  Omitting the option, `{}`, or `preset: 'default'` keeps today's requests
+  byte-for-byte. See `docs/compression-instructions.md`.
+  - Export `validateCompressionInstructions` and the `CompressionInstructions`,
+    `CompressionInstructionTemplates` and `CompressionInstructionValues` types.
+    Validation errors are `TypeError`s that name only an allowlisted path and
+    reason, never a supplied value, key or placeholder name. Combining a
+    nonempty `witnessedInstruction` with `templates.witnessedChunk` throws
+    `Conflicting witnessed instruction configuration` at construction; an
+    empty `witnessedInstruction` is ignored.
+  - New protected hooks for subclass authors: `getCompressionOpening`, and
+    `getSourceMergeInstruction` for the source-level merge retry (its base
+    implementation uses `merge`/`witnessedMerge`, ignoring reading mode).
+  - With a custom `opening` (any configured `templates.opening`, even one
+    equal to the built-in text, or a `getCompressionOpening` override
+    returning other text), L1 requests read a recall pair only when its
+    header and answer both lie before the opening, for the resume separator,
+    the cache seams and the refusal-curve retry. The zero-recall surgery
+    script refuses a `strategyConfig` that sets `templates.opening`. The
+    autobiographical drain and external-memory scripts forward
+    `compressionInstructions` from their recipes; hosts must forward and
+    validate the option themselves.
+
+- **A memory whose text was written outside the strategy's own compression
+  calls can be installed or edited**, for work the provider refuses on every
+  attempt. `scripts/external-memory.ts` does it on a stopped resident's
+  store, a dry run unless `--apply` is given:
+  - `export-request` writes the request the strategy would send now for one
+    piece of work, the next merge into a level or the L1 of a chunk record
+    (quarantined or not), with a descriptor of the work. Nothing is sent or
+    written to the memory: work the strategy would only reach by changing
+    its own state first (say a group with a held source, which it would
+    skip, queuing the merge beside it) is refused, and the change isn't
+    made.
+  - `import` installs a text as the summary of that work, and only while the
+    strategy would still do the same work and builds the same request for
+    it (the descriptor carries the request's sha256): the tree's shape stays
+    the strategy's, and a text written for a request whose history or
+    recalled memories have changed since is refused. A dry run builds the
+    request and makes the same checks. The text takes the place of the
+    provider's answer, so the summary is written as a native one is
+    (lineage, its sources' parent, the chunk record, tokens stamped from the
+    text, the quarantine of its chunk or merge paid off). It is stored as
+    the file holds it, less the whitespace that ends it: no thinking wrapper
+    is read out of it as out of a model's answer. It carries no reasoning.
+  - `edit` replaces the text of one summary by id, with the file's text
+    stored the same way: lineage untouched, tokens stamped from the new
+    text, and what described the call that wrote the old text dropped (its
+    verbatim response blocks, its `provenance`, its split-stitch record).
+    The summaries merged over the old text are reported and left as they
+    are.
+
+  `SummaryEntry.external` (`{ by, at, note?, requestHash? }`, optional)
+  records who supplied such a text, and for an installed one the sha256 of
+  the request it answers. An entry that has it has no `provenance`, which
+  stays what it was: the record of a model's accepted answer. Entries
+  without `external` are unchanged, nothing renders it and no selection
+  reads it. The operations are also methods:
+  `ContextManager.exportMemoryRequest`, `importExternalMemory` and
+  `editSummaryText`, over the strategy's methods of the same names
+  (`isExternalMemoryStrategy`), with the types `MemoryWorkItem`,
+  `MemoryWorkTarget`, `ExternalMemoryProvenance` and `SummaryTextEdit`. They
+  are for a resident that isn't running, called with no tick or other
+  compression in progress on the manager: none waits for compression in
+  flight, or is kept apart from it.
+
+- Add optional metadata-only inspection and generation/load-bound single-key L1
+  compression-quarantine waiver APIs on the loaded autobiographical strategy,
+  through `inspectCompressionRefusalQuarantine` and
+  `releaseCompressionRefusalQuarantine`, with explicit stale/unreadable/legacy
+  outcomes. Export `isKeyedCompressionQuarantineStrategy` for feature detection
+  and the `KeyedCompressionQuarantineStrategy`, `CompressionQuarantineBinding`,
+  `CompressionQuarantineRecordView`, `CompressionQuarantineInspection`,
+  `CompressionQuarantineReleaseSelection` and `CompressionQuarantineReleaseResult`
+  types. The capability guard accepts ordinary or callable objects that have
+  both methods, and narrows only to those two methods.
+  - Inspection validates native digest metadata, reports coarse unreadable
+    reasons without store error text, and includes per-record current-config
+    shape-cap participation and same-regime counts. Historical source-only cap
+    accounting is not a prediction of today's prepared request hash.
+    Unexpected projection errors propagate.
+  - Inspection and release ignore history superseded by a checkpoint, even
+    before redaction, while resolving earlier legacy claims referenced by later
+    exhaustion events. Both report `branchUnavailable` when the branch lookup
+    fails, and both report a load lost during their projection reads rather
+    than returning results from it.
+  - A selected waiver requires a valid native family digest, compares and
+    clears under one native lock, and runs lossless checkpoint hygiene before
+    acknowledging. The branch/load binding is rechecked before progress
+    mutation and after reentrant reads, hygiene, sync and the post-read, and
+    `released` is returned only when the post-read no longer shows the
+    selected generation; a failure after mutation is reported as uncertain.
+    Raw store-handle switches the manager does not track (for example inside
+    a store adapter's own branch read) are outside this guard: writes and the
+    post-read can land on another branch, so no result says other branches
+    are untouched, and with such an adapter `released` does not prove the
+    bound branch was cleared. A waiver is not coverage or a promise of a
+    provider attempt. Short damaged ledgers have no immediate
+    repair through inspection or release. The existing optional-key
+    `clearCompressionRefusalQuarantine` remains available.
+
+### Changed
+
+- **Hosts:** context-manager accepts `@animalabs/chronicle`
+  `^0.6.0 || ^0.7.0 || ^0.8.0` (was `^0.6.0 || ^0.7.0`), so a host whose own
+  chronicle is 0.8.0 shares it with context-manager, where before
+  context-manager installed its own 0.7 beside it. A manager that opens a
+  store by its path then opens it with 0.8.0. A lockfile's 0.6 or 0.7 is still
+  admitted. A host with no chronicle of its own now gets 0.8.0 on a fresh
+  install, where it got 0.7, and opens its existing store with it: 0.8.0 opens
+  and reads a store that 0.6 or 0.7 wrote. 0.8.0 adds saved length checks to
+  `state.bin`, which 0.6 and 0.7 don't read, so a store that context-manager
+  writes on 0.8.0 still opens on them, and opens again on 0.8.0 after it took
+  writes there. chronicle 0.8.0's breaking changes reach a host through
+  context-manager: an open fsyncs the log before it returns, and refuses a
+  used store that has lost its log; a write first retries a failed fsync of
+  the log; and a branch call whose checkpoint fails undoes its change. Their
+  full notes are in
+  [chronicle 0.8.0's release](https://github.com/anima-research/chronicle/releases/tag/v0.8.0).
+  context-manager's code checks for none of the errors that these changes add
+  or change, so none of its own handling depends on them.
+- **Branch calls on chronicle 0.8.0:** when the store's switch throws in
+  `switchBranch` or `fork`, the store stays on the branch that it was on
+  before the call. When the store's branch creation throws in `derive`, `fork`
+  or `branchAt`, no new branch is left behind. A `fork` whose switch throws
+  keeps the branch that it created. With chronicle 0.6 or 0.7, the store can
+  still hold the switch or the new branch after such a throw.
+
+- **Existing compression-quarantine callers:** shared native hygiene checkpoints
+  the gate's tolerant projection at 256 events even after damaged history, and
+  retains all active holds above 1,024 rather than silently truncating them.
+  Hygiene failures, and losses of branch currency it notices mid-pass, are
+  logged at most once per load, and an earlier load's stale work can use up
+  the current load's warning. Work already stale on entry is skipped
+  silently, as is a loss during the ledger-length read when no checkpoint is
+  due; store/mutation failures still propagate. Ignored damage can be discarded by checkpoint redaction.
+- Compression-quarantine episode-end logs replace `✅ ALL CLEAR — quarantine
+  empty, debt paid` with `quarantine empty; coverage and debt payment not
+  established; alarm stands down` (or `quarantine empty after operator waiver
+  request; coverage and debt payment not established; alarm stands down`).
+  Callbacks add optional `clearReason: 'quarantine-empty' |
+  'operator-waiver-requested'` only at episode end; existing fields remain
+  compatible. Empty quarantine is not evidence of coverage or paid debt.
+- Native paid-off and success-clear loops retain the load that decided coverage
+  and each observed exhaustion generation across earlier asynchronous clears,
+  leaving replacement holds for a fresh decision. Success-clear logs branch-read
+  failures as maintenance failures rather than rejecting on them.
+  These automatic clears now use a private generation-bound
+  helper rather than the public `clearCompressionRefusalQuarantine` method;
+  overrides/wrappers of that public method no longer intercept automatic clears.
+  Checkpoints supersede legacy snapshots even when the
+  obsolete snapshot is damaged; retained checkpoint entries still validate.
+- Quarantine status and automatic-clear failure diagnostics no longer include
+  thrown error payloads (which can contain private paths or content), and no
+  longer assert that an incomplete clear left holds intact. Status alarms log
+  a fixed failure message at most once per interval, where 0.17.0 logged the
+  read's error. Maintenance warnings describe an unspecified failure, not
+  necessarily a store failure, and the former `paid-off sweep failed` and
+  `success-clear failed` lines now report incomplete maintenance whose clear
+  may have landed; inspect before retrying.
+- Alarm text formerly saying `their spans stay raw and WILL eventually exhaust
+  the context budget` now says unresolved raw spans may exhaust the budget and
+  stale holds may remain after coverage: retained quarantine records are not
+  proof of raw debt. The quarantine span and alarm-interval type docs say the
+  same (`closedAgeMs` is time since the chunk closed, and holds from earlier
+  request regimes stay active), clarifying the 0.17.0 description.
+
+- **Strategies with only `onNewMessage`:** when the `onNewMessage` delivery
+  adapter can't read the store's branch or the window mode to deliver a stored
+  row's notification, `addMessage` (and the other notifying calls) no longer
+  throw after storing. The add listener's own window-mode read runs before
+  that adapter and is not guarded: if it throws, `addMessage` still throws
+  after storing (`WriteLandedError`, or `WriteOutcomeUnknownError` when the
+  row can't be read back) and the row is not queued. Queued rows wait in
+  memory, on this manager, until a later notification finds the scope
+  readable; the retry then delivers, once each and in window order, the
+  queued rows still in the window, and a row that left the window meanwhile
+  gets no call. Close discards the rows waiting when it runs. Each
+  notification makes one attempt, and the failure is logged once per failure
+  episode, including window reads in the presentation
+  retry drain, with one recovery line on a successful adapter observation. A
+  strategy member lookup (`onPresented`, `onNewMessage`, `onRetracted`) that
+  throws is logged as a hook failure rather than failing the stored operation;
+  a retraction whose `onRetracted` lookup throws is consumed, not queued for a
+  later notification as it was when the throw propagated.
+  `stats()` adds `pendingStrategyNotifications: { presented, retracted,
+  presentationScopeFailing }` so a host can see an adapter that is stuck. A
+  custom strategy that compresses from `onNewMessage` makes no progress while
+  the lookup keeps failing. `AutobiographicalStrategy` and
+  `KnowledgeStrategy` implement `onPresented` and don't take this path;
+  `PassthroughStrategy` and `WindowedPassthroughStrategy` deliberately
+  implement only `onNewMessage` (a no-op), so their rows can wait too.
+
+### Fixed
+
+- Attribute counted compression failures to the stripped or unstripped run per
+  attempt, rather than by thrown error identity. The flag is set at stripped
+  dispatch, stays set through rejection handling (including local errors there),
+  and clears on answer. A counted failure uses the stripped key only while the
+  flag is set; local failures after an answer use the unstripped key.
+  Deterministic provider rejections end the rung's runs instead of counting
+  toward them, and aborts start none. Shared error objects no longer cause
+  cross-attempt misattribution, and primitive errors are handled. This can
+  change retry counts and when persistent failures contribute to quarantine.
+- Keep each answered canonical-stage attempt's own logged outcome when a later
+  retry succeeds, fails or is interrupted. Final attempt traces report recall
+  expansion, hoist and source-only answers that extract to empty as
+  `unusable_empty`. The early recall `compression:curve-attempt` classifies
+  the assessment snapshot, so it can report success even if final extraction
+  is empty. Split-part traces classify the trimmed raw text accepted by the fold.
+  Canonical extraction errors now report `provider_error` with
+  `malformed_content`. These trace corrections do not change which answers
+  are accepted.
+- Build L1 ladder attempt and final log receipts only when logging is enabled
+  and on a best-effort basis, so a receipt construction failure does not replace
+  the ladder's result.
+
+- Label adaptive floor warnings as dry or live and deduplicate the two lanes
+  independently, including when a warning handler calls `renderAsNewest`
+  or `previewContext`.
+  Each lane retains up to 64 fixed-size keys in FIFO order and clears only
+  its own keys on recovery. An evicted cause can warn again. Normalization
+  (including of changing UUIDs) affects only the keys, not the logged cause.
+- Shadow production warnings report the selected plan's token count, that
+  no production was requested, and whether the plan exceeds the shadow
+  rejection bound. They identify the provisional multiplier used for that
+  attempt, without predicting a live refusal stage or claiming no other
+  cut can fit. Selection behavior is unchanged.
+
+- Compression-quarantine appends, family-progress writes and checkpoint
+  hygiene stay bound to the branch the caller checked, across reentrant store
+  reads and branch changes the manager tracks or its branch reads observe, so
+  stale work can no longer write an old branch's holds or progress into a
+  branch that is initializing. A store adapter that hides raw handle switches
+  can still redirect those writes and the release's post-write reread.
+  Progress sync stays on the store that received the write, and branch guards
+  recheck the strategy generation after reentrant branch lookups. No new locks or cross-process guarantees.
+- Topology repair no longer reads or warns about a legacy quarantine snapshot
+  that a checkpoint superseded, or one beside a ledger that holds no list.
+- `switchBranch()` and `fork()` invalidate the loaded strategy as soon as the
+  store has switched, before the bookkeeping that can fail or reenter. A
+  selection that a reentrant switch superseded is rejected, as is one whose
+  branch reconciliation finds another name; an uncertain one says so and
+  names the recovery (`switchBranch()` or `setStrategy()`). Initialization no
+  longer reports success when its final branch reads close the manager or
+  start a newer initialization. Branch observation reconciles a switch made
+  inside the store's own branch read, and refuses one that never stabilizes
+  instead of looping.
+- A notification whose hook context can't be built because the manager closed
+  is no longer queued after close, and its log line says the manager is closed
+  rather than promising a later delivery. A retraction retry that encounters
+  close also discards undelivered work instead of requeuing it. A strategy-detach diagnostic whose
+  strategy name or log sink throws no longer escapes as an unhandled
+  rejection.
+
+- If a reentrant switch starts a newer initialization while `switchBranch()` or `fork()` reconciles its branch, the call rejects with `InitializationSupersededError` naming the requested branch and creation flag, instead of the generic "Branch changed during strategy initialization" error. This holds when reconciliation's branch observation stabilizes; if it never stabilizes, the call rejects with the uncertain-selection error even when a newer initialization started.
+
+## 0.28.0 — 2026-11-19
+
+### Added
+
+- **`carryStrandedSummaries` lets a summary no merge can take fold deeper**
+  (off unless set; a strategy that doesn't set it merges as before). Merges
+  take only neighbours of one level, so a summary left between higher
+  summaries never merged again and parted the runs on its two sides, and so
+  did one left out of merges as too wide for its level
+  (`mergeMaxSourceSpanMessages`). With the option set, the merge check gives
+  each such summary a parent one level up that is the same memory: its text,
+  verbatim response blocks, token count, range, date and authoring request,
+  with that summary as its one source and `carriedFrom` naming it
+  (`SummaryEntry.carriedFrom`). No model is called. At the new level the
+  entry joins a run and merges as any summary does, with an ordinary
+  summarizer call over the run, or it is carried again; it stops at the
+  level of the highest summary beside it.
+  - A summary is carried only where an unparented summary of a higher level
+    stands strictly beside it, nothing that held-up work could still fill
+    stands beside it (a quarantined chunk, a quarantined merge, a hold: the
+    `beside` of a stranded summary), and it is the one form of every message
+    in its span. So a summary with another's messages inside its span, which
+    the span limit exists to keep out of merges, is never carried to a level
+    where that limit would pass it, nor is a superseded L1 generation.
+  - A resident's own merge check reads each level's last run as the newest,
+    which waits to grow, so a summary alone in it is not carried there.
+    `drain-autobiographical` reads a run with a higher summary after it as
+    one that can't grow, and carries it, when its recipe sets the option.
+  - A compile never renders a carried entry. The selects read the summaries
+    without them, the summary carried standing in the entry's place, so the
+    window is what it was before the carry until a merge over the entry
+    lands, and that merge's summary is then the next level those messages
+    fold to. `searchSummaries` and `listSummariesInRange` read them the same
+    way, so no memory is listed twice. A summarizer request names a carried
+    entry by its own id, as it names any summary of that level, and answers
+    with the text of the summary it carries as that summary stands. The
+    entry's own copy of the text is not kept in step with it, so a repair
+    that rewrites a carried summary in place edits that summary, and not the
+    entries that carry it. The request for a transition summary leaves
+    carried entries out, since they repeat a summary's text.
+  - What reads the stored entries as they are: `getSummary` returns a
+    carried entry for its id, names it as the parent of the summary it
+    carries, and lists it among the sources of the merge that took it, where
+    the two lists above name the summary carried in its place (so there a
+    source can sit more than one level below its parent). The counts by
+    level (`getStats`, `getProgressSnapshot`, the debt report's
+    `unmergedFrontier`, `audit-topology`) count a carried entry at its level
+    and the summary it carries as merged, as the merge check reads them, so
+    a carry moves one from a level's count to the next with no change in
+    what a compile sends. A carried L1 no longer counts toward
+    `maxSpeculativeL1s`, as one a merge took doesn't.
+  - A store that holds carried entries needs a context-manager that knows
+    them. An earlier release reads each as an ordinary summary of its level,
+    a deeper fold of those messages: it lists the entry, and can render it
+    under its own id and level, where the summary it carries stood, and
+    kv-stable re-plans around the new level. So going back to one can change
+    what a compile sends. Turning the option off does not: the entries stay,
+    and are read as above.
+  - `getStrandedSummaries()` no longer lists a summary the next merge check
+    carries when the option is set. It reads the store as it stands, in one
+    pass: a summary that check reaches only after carrying another beside it
+    stays listed until the check has run, and `previewCarries()` follows
+    every step.
+  - `previewCarries()` lists what the rule would do to a store as it stands,
+    writing nothing: each carry and each merge that would then land, in
+    order, with the merge's sources and their tokens. The `--carry-preview`
+    flag of `audit-topology` prints it, as the resident's own merge check
+    reads the store, and `--carry-preview=drain` as a drain does. A drain
+    compresses the chunks that wait before it carries or merges, and the
+    preview doesn't project the L1s they land: read as a drain it counts
+    those chunks (`chunksWaiting`, and a `provisional` line in the text
+    output), and its steps are provisional until they have landed. Preview
+    again then.
+  - `repair-topology`, `audit-topology` and the planner
+    (`RepairRunsConfig.carryStrandedSummaries`) take the setting as
+    `--carry-stranded-summaries`. A rebuild planned with it projects the
+    carries the drain makes, so it dissolves no tower to partner a summary
+    the drain will carry. With or without it, a repair no longer dissolves a
+    parent that carries its one source as it dissolves a merge left with
+    one. A carried entry a repair gives a second source (an adoption, a
+    re-homed fragment) keeps `carriedFrom` and is read from then as a
+    summary of its level over both, by the selects and the lists too.
+    `inspect-store` marks carried entries in its summary tree, and
+    `export-picker-inputs` exports the summaries as a select reads them.
+
+- **`compressionFallbackModel`** (unset by default; a deployment that leaves
+  it unset compresses as before) names a model to ask once the compression
+  model has refused on every rung that keeps it writing the memory in full.
+  For an L1 the rung comes after the canonical request, the tool-prose hoist,
+  the recall variants and source-only-final with its hoist, and before the
+  split rung and quarantine; for a merge it comes after the last of
+  `mergeAttemptLimit` attempts, in place of quarantine, as one more attempt.
+  It sends the canonical request (a merge's first attempt) with only the
+  model changed, so the fallback model takes the same `max_tokens`, tools and
+  reasoning carriers, and nothing is added to what either model reads.
+  - Only refusals lead to it: where any rung or merge attempt ended in a
+    provider error or a truncated or empty generation, the ladder runs as
+    before, and an overload interrupts it as before. A recall variant that admission kept from
+    being sent doesn't stand in the way.
+  - An overload of the fallback model, or any other failure of its call that
+    says nothing about the request, pauses the compression lane as the
+    compression model's does, and the rung is asked again once the pause
+    ends, where the wait is short: none stated, or one that ends within the
+    lane's backoff ceiling of 10 minutes. Where a provider's stated wait or
+    the caller's provider admission holds the fallback model for longer, or
+    with no end, the rung gives up for that request instead: nothing is
+    paused, the outcome is recorded as `provider_error:persistent-<class>`,
+    and the request goes on as after the fallback model's refusal, so a hold
+    on the fallback model never stops other compression.
+  - Its memory is stored as text alone: the reasoning blocks of its answer
+    aren't kept (the entry has no `responseContent`), since a memory's
+    reasoning is replayed to the agent's model and to the compression model,
+    and neither can be given reasoning another model signed. The entry's
+    existing `provenance.model` names the fallback model. If it refuses too,
+    the split rung (where on) and quarantine follow as before.
+  - Setting or changing it is a new request regime for L1 compression, so a
+    chunk already in the compression quarantine gets a fresh bounded attempt,
+    which runs the compression model's rungs again first. A merge in the
+    merge quarantine is not retried by it: `clearMergeQuarantine` is.
+  - It logs `compression:fallback-model` with the outcome for an L1, and
+    `merge:fallback-model` when a merge's rung runs; each attempt's receipt
+    names the model it was sent to, and the receipt that carries the
+    summary's id names the model that wrote it.
+  - The memory is then written in the agent's voice by another model, which
+    this library never does unless told to: set it knowing that.
+
+- **kv-unified can price what a change of layout costs** (all off unless
+  set; a deployment that sets none solves as before):
+  - `kvUnified.policy.rewriteLambda` prices cache churn linearly, per
+    `cacheScale`, in place of the quadratic `cacheLambda` term, which at the
+    scales in use is nearly flat where layouts differ by a few hundred
+    thousand tokens of rewrite. With it the layout last accepted is cheaper
+    than any change by that change's whole rewrite, and a change that keeps
+    the earlier cache breakpoints is cheaper by what stands before them, so
+    a transition folds new history without also re-leveling old summaries
+    or folding a stray old message, unless that is worth its rewrite (old
+    history still returns to a shallower level where it is). On a copy of
+    one resident's store, with a transition forced by a steeper over-budget
+    penalty than deployments run, the first changed token moved from 3k to
+    232k (a rewrite of 262k tokens instead of 505k), and the layout held
+    four turns longer, moving at 590k instead of 564k. The same copy kept its first
+    change at the new fold with `cacheScale` lowered to 10,000 or 20,000
+    and no code change, so the quadratic's scale is the other remedy; it
+    was not measured what that does to which merges are demanded.
+  - `kvUnified.thinkingLambda` (with `thinkingHalfLifeTokens`, 50,000
+    unless set) prices the thinking a change would drop, on a compile for a
+    model that binds thinking (`SelectOptions.thinkingBinding.binds`). Any
+    change of layout drops all of the thinking still in play, wherever the
+    change begins, so the cost is the same for every change and is added
+    to `adoptEpsilon` for that compile: it decides whether to change, never
+    which change. It is counted from what the branch's binding record still
+    vouches for, weighted by how far back each reply is, so it is zero
+    once the thinking is gone anyway (another system text or tool list),
+    and a transition that was waiting comes then. A reply stored past the
+    record's end doesn't count: until a host notes it as a row its stream
+    sent (`noteRequestSent`), the next compile sends it without its
+    thinking whatever it selects. `[plan-vs-actual]` shows the cost as
+    `changePenalty=`, and `RenderStats.planVsActual.changePenalty` carries
+    it. It is an upper bound: a change that begins after some raw replies
+    keeps their thinking, and they are priced all the same. A
+    `thinkingLambda` that isn't a finite number of 0 or more is refused at
+    the compile, not read as off, and so is a half-life that isn't above 0
+    while thinking is priced.
+  - The context manager gives the select of a binding compile what the
+    record says of its replies' thinking before anything is selected
+    (`SelectOptions.thinkingStanding`, a new `ThinkingStanding`), as it
+    gives `messageInjections`: a caller's value is dropped. It does so
+    only for a strategy that says it reads it
+    (`ContextStrategy.readsThinkingStanding`, which the memory strategy
+    answers true to while `thinkingLambda` is set), and a binding preview
+    always gets it, priced under the record's own head, since its overrides
+    may be what prices thinking. It changes nothing about what a compile
+    leaves out.
+  - The binding record says how far it reaches: `through`, the sequence of
+    the newest stored body its compile sent, and `continuedThrough`, the
+    newest row a note vouches for after that, counted only while each row
+    the note names is the window's next one (a message another writer
+    stored mid-stream ends it). Both are new and optional,
+    are written for every binding compile whether or not thinking is
+    priced, and an earlier release reads a record that has them.
+  - Latent demand is decided without either price, so the same merges are
+    demanded as without them. A change's fixed cost alone costs demand no
+    solve: the ranking reads the live solve's pool, which that cost
+    doesn't alter. With `rewriteLambda`, where the live solve was not
+    certified and a merge can be produced, demand solves the base once
+    more without the rewrite's price.
+  - The hysteresis certificate counts the least rewrite a change pays
+    (`certificate.rewriteFloor`), which is the rewrite of the recent
+    window, so it decides more of the compiles in which a priced layout
+    holds. A compile it can't decide runs the full solve, as before, and
+    its bound is well under what a change really costs: on the copy above
+    the full solve ran, at about half a second more per compile, on each
+    turn between where the unpriced policy would have moved and where the
+    priced one did.
+  - Not changed: where a transition lands (`budgetHighRatio`), the hard
+    wall, and which summaries may be taken (a summary over messages a
+    window sends raw has been left out since 0.24.1).
+
+### Changed
+
+- **Hosts:** context-manager accepts `@animalabs/chronicle`
+  `^0.6.0 || ^0.7.0` (was `^0.6.0`), so a host whose own chronicle is 0.7.0
+  shares it with context-manager, where before context-manager installed its
+  own 0.6.0 beside it. A lockfile's 0.6.0 is still admitted. A host with no
+  chronicle of its own now gets 0.7.0 on a fresh install, where it got
+  0.6.0, and opens its existing store with it: 0.7.0 opens and reads a store
+  0.6.0 wrote, and context-manager stores no chunked blob, so a store it
+  writes on 0.7.0 still opens on 0.6.0. chronicle 0.7.0's notes say what its
+  breaking changes ask of a host. context-manager's own code checks no
+  chronicle error's `code`, and matches none of the messages those changes
+  rename.
+
+- **The `beforeUser` position of `ContextInjection` is deprecated**
+  (anima-research/agent-framework#171). `compile()` places a `beforeUser`
+  injection again before the last user message at every compile, so it moves
+  as newer user messages arrive: the request misses the prompt cache from its
+  old place on, a model that binds a reply's thinking to everything before it
+  drops the thinking of every reply after that place, and since a tool's
+  result is carried in a user message, after a tool call it lands between the
+  call and its result. Store such content as an ordinary message
+  (`addMessage`) instead. Behavior is unchanged: `beforeUser` injections are
+  still accepted and placed as before. `system` and `afterUser` injections
+  remain supported, and `ContextInjection.position` now says what each costs:
+  a `system` injection's changed text misses the cache from the system prompt
+  on and, on a model that binds thinking, drops the thinking of every earlier
+  reply, and an `afterUser` one moves as `beforeUser` does, which suits text
+  that must stay near the end, such as instructions.
+
+- **No live image is stripped by default.** `maxLiveImages` (was 6),
+  `imageStripDepthTokens` (was 30000) and `maxLiveImageBytes` (was 20 MiB)
+  now default to 0 in the memory strategy and in windowed passthrough, so an
+  image stays in the window until its message is folded or leaves the
+  window. Replacing an already-sent image with the placeholder edits the
+  prompt mid-history: the request misses the prompt cache from that message
+  on, and a model that binds a reply's thinking to everything before it
+  drops the thinking of every later reply, at each new image once a limit
+  binds. The ceilings are unchanged (`imageCeiling` 500 images,
+  `imageByteCeiling` 24 MiB) and still strip when a window reaches them. An
+  image costs about 1,600 tokens of the budget while it is live. A host that
+  wants the old behavior sets the three options to their old values;
+  `imageStripHysteresisRatio` still spaces the strips of any limit that is
+  set.
+
+### Fixed
+
+- **A recalibration no longer moves a window's edge over messages a chunk
+  owns.** The head window's end and the recent window's start are counted in
+  tokens at the live calibration multiplier, so a fall of a few percent let
+  either count reach one more message, one a chunk already owned. Sent raw
+  from the window, that message left out every summary over it (the rule of
+  0.24.1): the rest of its chunk went out raw, and each summary above gave way
+  to the ones it had merged. At the head's end that changed the request from
+  the head on, so it missed the prompt cache there, and a model that binds a
+  reply's thinking to everything before it dropped the thinking of every
+  reply. Chunks are only cut outside both windows, so chunk records say
+  where each edge was when they were cut, and both edges now hold there: the
+  head ends at the first message a chunk owns (it already extended to that
+  message when a rise left it short, #122), and the recent window starts
+  after the last. Each hold is bounded by a factor of two of the window's
+  setting, so a window that was really widened takes what its count says: a
+  `headWindowTokens` or `recentWindowTokens` raised to more than twice what
+  the chunks left applies at once. A smaller raise of `recentWindowTokens`
+  now fills from new messages, and a smaller change of `headWindowTokens`
+  moves nothing. Neither hold parts a tool call from its result, and the
+  head's doesn't apply where it would move a message no chunk owns out of
+  the head, to be chunked late. A subclass turns the holds off by
+  overriding `windowsHoldAtCoverage`.
+
+## 0.27.0 — 2026-11-09
+
+### Changed
+
+- System changes: a `system_change` block carrying only `effort` (`SystemChangeContent.effort`, added in membrane 0.10.0) changes, from its place on, the effort the model answers with. membrane 0.10.0 sends one only through its native formatter and Anthropic adapter, at its place, or right after the turn its place falls inside where membrane merges turns. On any other formatter or adapter it refuses the whole request, and it refuses an effort change that would end a request after an assistant turn. Every strategy keeps it as it keeps any system change: compiled unaltered, in its place among the raw messages, never dropped, and left out of what compression reads. A write refuses a change carrying `effort` beside a change of tools or system text (a non-empty `removeTools`, `defineTools` or `addSystem`), or beside another block in its message, and one whose `effort` isn't `low`, `medium`, `high`, `xhigh` or `max`, each by name; a read leaves such a change out. An effort-only change between a tool call and its result is refused like any other change: kept raw, it would part the call from its result in the same way. The refusal now gives membrane's placement as its reason for a change of tools or system text only: membrane sends one of those after the call's result anyway.
+
+- **Hosts:** context-manager accepts `@animalabs/membrane`
+  `^0.8.0 || ^0.9.0 || ^0.10.0` (was `^0.8.0 || ^0.9.0`), so a host whose
+  own membrane is 0.10.0 shares it with context-manager, where before
+  context-manager installed its own 0.9.0 beside it. A lockfile's 0.8.0 or
+  0.9.0 is still admitted. membrane 0.10.0 is the release whose system
+  changes carry `effort`, which an effort-only system change needs to reach
+  the model; membrane 0.9.0 leaves such a block out as empty. membrane's
+  changelog for 0.10.0 lists its other changes.
+
 ## 0.26.0 — 2026-11-09
 
 ### Added

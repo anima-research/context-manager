@@ -27,6 +27,7 @@ class Probe extends AutobiographicalStrategy {
   }
   setSummaries(summaries: SummaryEntry[]): void {
     (this as unknown as { summaries: SummaryEntry[] }).summaries = summaries;
+    this.store?.setStateJson(this.summariesStateId, summaries);
   }
   allSummaries(): SummaryEntry[] {
     return (this as unknown as { summaries: SummaryEntry[] }).summaries;
@@ -50,6 +51,7 @@ class Probe extends AutobiographicalStrategy {
     this.soundMergeQuarantineAlarmIfNeeded();
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
+    this.setSummaries(unmerged);
     return this.contiguousMergeCandidates(unmerged, threshold);
   }
   index(): Map<string, number> {
@@ -62,7 +64,8 @@ class Probe extends AutobiographicalStrategy {
     return (this as unknown as { mergeQueue: Array<{ level: number; sourceIds: string[] }> }).mergeQueue;
   }
   setQueue(queue: Array<{ level: number; sourceIds: string[] }>): void {
-    (this as unknown as { mergeQueue: unknown[] }).mergeQueue = queue;
+    this.mergeQueue = queue;
+    this.store?.setStateJson(this.mergeQueueStateId, queue);
   }
   quarantine(): Map<string, { lastOutcome: string; lastErrorType?: string }> {
     return (this as unknown as { mergeQuarantine: Map<string, { lastOutcome: string; lastErrorType?: string }> }).mergeQuarantine;
@@ -229,6 +232,7 @@ describe('merges that would cross a raw pin', () => {
     const { manager, p, six, ctx } = await openAroundRawPin(STORES[5], membrane, false);
     // L1-5's last covered message is one the store never held.
     six[5].sourceRange = { ...six[5].sourceRange, last: 'gone' };
+    p.setSummaries(six);
     const group = { level: 2, sourceIds: ['L1-4', 'L1-5'] };
     p.setQueue([group]);
     await p.merge(2, group.sourceIds, ctx);

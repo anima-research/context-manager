@@ -1,5 +1,6 @@
+import { terminalCatch } from './terminal-catch.js';
 import { JsStore } from '@animalabs/chronicle';
-import type { Membrane, NormalizedMessage, ContentBlock, ToolDefinition } from '@animalabs/membrane';
+import type { Membrane, NormalizedMessage, NormalizedRequest, ContentBlock, ToolDefinition } from '@animalabs/membrane';
 import type {
   MessageId,
   Sequence,
@@ -36,6 +37,7 @@ import type {
   HotContextSettingsUpdate,
   RequestIdentity,
   SelectOptions,
+  ThinkingStanding,
   PreviewResult,
   HotContextSettingsStatus,
 } from './types/index.js';
@@ -48,8 +50,9 @@ import {
   isHotConfigurableStrategy,
   isRenderingFrontierStrategy,
   isDerivationManifestStrategy,
+  isExternalMemoryStrategy,
 } from './types/index.js';
-import type { DerivationManifestOptions } from './types/index.js';
+import type { DerivationManifestOptions, ExternalMemoryProvenance, ExternalMemoryStrategy, MemoryWorkItem, MemoryWorkTarget, SummaryTextEdit } from './types/index.js';
 import { isStateExistsFor } from './state-registration.js';
 import { NoFoldPlanToPreviewError } from './types/strategy.js';
 import type { RenderStats } from './types/index.js';
@@ -70,7 +73,8 @@ import { attributeEntries, buildRenderedLayout, rawBodiesOf } from './compile-pr
 import { FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity } from './fold-journal.js';
 import { describeThrown, logThrown } from './describe-thrown.js';
 import {
-  UNVOUCHED, bindThinking, continueRecord, isThinkingBlock, markThinkingLeftOut, messageDigest, readBindingRecord,
+  IDENTITY_KEYS, UNVOUCHED, bindThinking, continueRecord, isThinkingBlock, markThinkingLeftOut, messageDigest, readBindingRecord,
+  recordedThrough,
   bindingStateId, refuseUnboundBinding, refuseUnreadableIdentity, registerBindingState, thinkingAsSent, thinkingSent, withoutThinking, writeBindingRecord,
   type BindOutcome, type BindingRecord,
 } from './thinking-binding.js';
@@ -669,6 +673,8 @@ export class ContextManager {
    * however often a row entered, it is heard once if the window holds it.
    */
   private presentedUnheard = new Map<MessageId, boolean>();
+  /** From a failed onNewMessage adapter scope/mode observation until one succeeds: its failure is logged once (tellPresented). */
+  private presentationObservationFailing = false;
   /**
    * Calls of onRetracted made while the strategy wasn't initialized, in
    * order, for it to hear once it is (notifyRetracted). Each keeps its rows'
@@ -1175,7 +1181,7 @@ export class ContextManager {
           // shard is stored, where the last shard's listeners left the store:
           // on another branch they wait, as rows a hook stopped do.
           this.writingShards = null;
-          if (onBranch()) this.notifyPresented(heard);
+          if (onBranch()) this.notifyPresented(heard, true);
           else this.deferPresented(heard, true);
         } catch (err) {
           this.writingShards = null;
@@ -1249,7 +1255,7 @@ export class ContextManager {
             }
             waitInLegacyWindow(unread);
             try {
-              if (here && unread.length === 0) this.notifyPresented(rows);
+              if (here && unread.length === 0) this.notifyPresented(rows, true);
               else this.deferPresented(rows, true);
             } catch (error) {
               this.waitToBeHeard(rows, true);
@@ -2129,7 +2135,7 @@ export class ContextManager {
       try {
         this.tellPresentation(left, entered, (id) => record[positionOf(id)!]!);
       } catch (error) {
-        logThrown('[context-manager] presentRows presented its rows, and telling the strategy of them failed; it is told at its next notification:', error, this.diag);
+        logThrown(`[context-manager] presentRows presented its rows, and telling the strategy of them failed; ${this.closed ? 'the manager is closed' : 'it is told at its next notification'}:`, error, this.diag);
       }
       return ordinals;
     });
@@ -2146,9 +2152,8 @@ export class ContextManager {
    * (deferPresented): for the rows the window holds when it is made.
    * Where the manager's own work around a
    * call throws (the rows' reading, the context it builds), no hook of
-   * that call has run: the call's rows wait, as rows a delivery that
-   * failed to read left waiting do, to be heard at the strategy's next
-   * notification, and the error is thrown on.
+   * that call has run: while the manager remains open, the rows wait to
+   * be heard at the strategy's next notification. The error is thrown on.
    */
   private tellPresentation(left: readonly LeftRow[], entered: readonly MessageId[], rowOf: (id: MessageId) => StoredMessage): void {
     let leftTold = left.length === 0;
@@ -2170,11 +2175,13 @@ export class ContextManager {
           return false;
         }
       };
-      if (scope === null || (this.inHookScope(scope) && stillIn())) this.notifyPresented(enteredRows);
+      if (scope === null || (this.inHookScope(scope) && stillIn())) this.notifyPresented(enteredRows, false);
       else this.deferPresented(enteredRows, false);
     } catch (error) {
-      if (!leftTold) this.retractedUnheard.push({ left: left.map(({ id, ordinal, by }) => ({ id, ordinal, by })), info: { undone: false, removed: false } });
-      for (const id of entered) this.presentedUnheard.set(id, this.presentedUnheard.get(id) === true);
+      if (!this.closed) {
+        if (!leftTold) this.retractedUnheard.push({ left: left.map(({ id, ordinal, by }) => ({ id, ordinal, by })), info: { undone: false, removed: false } });
+        for (const id of entered) this.presentedUnheard.set(id, this.presentedUnheard.get(id) === true);
+      }
       throw error;
     }
   }
@@ -2275,7 +2282,7 @@ export class ContextManager {
           return at === undefined ? undefined : record[at];
         });
       } catch (error) {
-        logThrown('[context-manager] retractRows took its rows out, and telling the strategy of them failed; it is told at its next notification:', error, this.diag);
+        logThrown(`[context-manager] retractRows took its rows out, and telling the strategy of them failed; ${this.closed ? 'the manager is closed' : 'it is told at its next notification'}:`, error, this.diag);
       }
     });
   }
@@ -2287,9 +2294,9 @@ export class ContextManager {
    * own. Both calls' rows are found before either hook runs, and the
    * second call is made where the first's hook leaves it (deferRetracted),
    * as presentRows makes its second. Where the manager's own work around a
-   * call throws, what it was for waits, as tellPresentation's rows do (a
-   * waiting call tells a row the store no longer holds by its id, in a
-   * call of its own), and the error is thrown on.
+   * call throws, what it was for waits if the manager is still open, as
+   * tellPresentation's rows do (a waiting call tells a row the store no
+   * longer holds by its id, in a call of its own). The error is thrown on.
    */
   private tellRetraction(left: readonly LeftRow[], info: Retraction, rowOf: (id: MessageId) => StoredMessage | undefined): void {
     const removed: Retraction = { undone: info.undone, removed: true };
@@ -2308,7 +2315,7 @@ export class ContextManager {
       if (scope === null || this.inHookScope(scope)) this.notifyRetracted(gone, removed);
       else this.deferRetracted(gone, removed);
     } catch (error) {
-      if (waiting.left.length > 0) this.retractedUnheard.push(waiting);
+      if (!this.closed && waiting.left.length > 0) this.retractedUnheard.push(waiting);
       throw error;
     }
   }
@@ -2433,7 +2440,7 @@ export class ContextManager {
       try {
         this.tellGone(left);
       } catch (error) {
-        logThrown(`[context-manager] ${operation} took its rows out, and telling the strategy of them failed; it is told at its next notification:`, error, this.diag);
+        logThrown(`[context-manager] ${operation} took its rows out, and telling the strategy of them failed; ${this.closed ? 'the manager is closed' : 'it is told at its next notification'}:`, error, this.diag);
       }
       return left.map((row) => row.id);
     });
@@ -2442,8 +2449,8 @@ export class ContextManager {
   /**
    * Tell the strategy rows retractGone took out, by their ids, with
    * `removed`. Where the manager's own work around the call throws, no hook
-   * of it has run: the call waits, to be made at the strategy's next
-   * notification, and the error is thrown on.
+   * of it has run: the call waits for the strategy's next notification if
+   * the manager is still open. The error is thrown on.
    */
   private tellGone(left: readonly LeftRow[]): void {
     const told = left.map(({ id, ordinal, by }): RetractedRow => ({ id, ordinal, by }));
@@ -2451,7 +2458,7 @@ export class ContextManager {
     try {
       this.notifyRetracted(told, info);
     } catch (error) {
-      if (told.length > 0) this.retractedUnheard.push({ left: told, info });
+      if (!this.closed && told.length > 0) this.retractedUnheard.push({ left: told, info });
       throw error;
     }
   }
@@ -2801,9 +2808,30 @@ export class ContextManager {
   }
 
   private async selectBranch(name: string, created: boolean): Promise<void> {
+    // On chronicle 0.8.0, a rejected native selection leaves the loaded
+    // branch usable. An earlier chronicle can keep the switch when only its
+    // checkpoint failed. Once the switch succeeds, invalidate BEFORE
+    // fallible/reentrant bookkeeping.
     this.store.switchBranch(name);
-    const requested = markStoreBranchSwitch(this.store);
-    await this.initializeStrategy(requested, { branch: requested.name, created });
+    const attempt = ++this.initializationAttempt;
+    this.initializedAttempt = null;
+    let requested: StoreBranchGeneration;
+    try {
+      requested = markStoreBranchSwitch(this.store);
+    } catch (cause) {
+      throw new Error(
+        `Branch selection ${name}${created ? ' (created)' : ''} uncertain: earlier effects may have completed; ` +
+        `inspect the store and selected branch before retrying; recover with switchBranch() or setStrategy(): ` +
+        `${cause instanceof Error ? cause.message : String(cause)}`, { cause },
+      );
+    }
+    if (attempt !== this.initializationAttempt) {
+      throw new InitializationSupersededError({ branch: name, created });
+    }
+    if (requested.name !== name) {
+      throw new Error(`Branch selection requested ${name}, but reconciliation found ${requested.name}; no strategy initialization ran for this selection; recover with switchBranch() or setStrategy()`);
+    }
+    await this.initializeStrategy(requested, { branch: name, created });
   }
 
   /**
@@ -3171,6 +3199,14 @@ export class ContextManager {
    * `SelectOptions.thinkingBinding`).
    *
    * It awaits nothing, so it doesn't wait for the strategy's background work.
+   *
+   * The `beforeUser` position is DEPRECATED (anima-research/agent-framework#171):
+   * placed again before the last user message at every compile, it moves as
+   * newer user messages arrive, and after a tool call it lands between the
+   * call and its result, which is carried in a user message. Store such
+   * content as an ordinary message (`addMessage`) instead. `system` and
+   * `afterUser` injections are supported, at the costs
+   * {@link ContextInjection.position} gives.
    */
   async compile(
     budget?: TokenBudget,
@@ -3216,6 +3252,7 @@ export class ContextManager {
       const { messageInjections: _callers, ...rest } = opts;
       selectOpts = rest;
     }
+    selectOpts = this.withThinkingStanding(selectOpts, false);
     const entries = this.strategy.select(view, this.contextLog.createView(), effectiveBudget, selectOpts);
     const selectionCause = this.strategy.takeSelectionCause?.();
     // Read now, before anything else selects: these are this select's own.
@@ -3460,6 +3497,60 @@ export class ContextManager {
         pending = null;
       },
     });
+  }
+
+  /**
+   * `SelectOptions.thinkingStanding` for a binding compile: which stored
+   * replies' thinking the branch's record still has as sent, read before
+   * the select. It follows `bindThinking`'s rules for what no compile could
+   * keep (another head, a record that vouches for nothing, no record and no
+   * drop control, a body already sent without its thinking or noted as set
+   * aside, a reply stored before the record began), and leaves the rest to
+   * the comparison `bindThinking` makes of what the select returns. A
+   * record that can't be read is read as none, without a line: the
+   * compile's own read (bindThinkingIn) says so.
+   */
+  private thinkingStandingFor(opts: SelectOptions, sameHeadAssumed = false): ThinkingStanding {
+    const dropBlock = opts.thinkingBinding?.dropBlock === true;
+    let record: BindingRecord | null = null;
+    try {
+      record = readBindingRecord(this.store, this.strategyNamespace).record;
+    } catch {
+      record = null;
+    }
+    if (record === null) return { none: !dropBlock, without: new Set() };
+    const identity = opts.identity;
+    const sameHead = sameHeadAssumed || (identity !== undefined && IDENTITY_KEYS.every((key) => identity[key] === record.identity[key]));
+    if (!sameHead || record.sent[0] === UNVOUCHED) return { none: true, without: new Set() };
+    return {
+      none: false,
+      without: new Set([...record.without, ...(record.dropped ?? [])]),
+      ...(dropBlock ? {} : { recordedAfter: record.recordedAfter }),
+      recordedThrough: recordedThrough(record),
+    };
+  }
+
+  /**
+   * `opts` as a select takes them: with what the branch's record says of
+   * its replies' thinking where the request binds it and the strategy reads
+   * that (`ContextStrategy.readsThinkingStanding`), and without the field
+   * otherwise. It is the manager's to give, as the injections are: a
+   * caller's value is dropped. A preview names no head (`identity`), and is
+   * priced as the next compile under the record's own head would be; it
+   * gets the standing `whatever` the strategy says of its live config, since
+   * the preview's overrides may be what prices thinking.
+   */
+  private withThinkingStanding<T extends { thinkingBinding?: SelectOptions['thinkingBinding']; thinkingStanding?: ThinkingStanding }>(
+    opts: T | undefined,
+    sameHeadAssumed: boolean,
+    whatever = false,
+  ): T | undefined {
+    if (opts?.thinkingBinding?.binds === true && (whatever || this.strategy.readsThinkingStanding?.() === true)) {
+      return { ...opts, thinkingStanding: this.thinkingStandingFor(opts as SelectOptions, sameHeadAssumed) };
+    }
+    if (opts?.thinkingStanding === undefined) return opts;
+    const { thinkingStanding: _callers, ...rest } = opts;
+    return rest as T;
   }
 
   /**
@@ -3739,7 +3830,11 @@ export class ContextManager {
   private detachStrategy(strategy: ContextStrategy): void {
     // The manager lets go either way: a replacement still initializes and
     // close() still closes the store.
-    const failed = (err: unknown) => this.diag.error('Strategy detach failed:', strategy.name, err);
+    const failed = terminalCatch((err: unknown) => {
+      let name = '<unavailable>';
+      try { name = strategy.name; } catch { /* diagnostic only */ }
+      this.diag.error('Strategy detach failed:', name, err);
+    });
     try {
       // detach() is synchronous by contract. A promise or other thenable one
       // returns anyway isn't awaited, and its rejection is logged rather than
@@ -3883,10 +3978,19 @@ export class ContextManager {
     const rendered = ids.length > 0 ? this.renderAsNewest(ids) : [];
     let next = 0;
     const continued: string[] = [];
+    // How far the note vouches, for `BindingRecord.continuedThrough`: the
+    // rows it names, in order, for as long as each is the window's next row
+    // after the newest body the record's compile sent. It ends at the first
+    // row it can't vouch for, and at the first window row it doesn't name (a
+    // message another writer stored mid-stream sits where the record has
+    // the row after it, and the next compile diverges there).
+    const vouchedRows: StoredMessage[] = [];
+    let unvouched = false;
     for (const row of rows) {
       const stored = typeof row === 'string' ? view.get(row) : null;
       if (stored === null) {
         continued.push(UNVOUCHED);
+        unvouched = true;
         continue;
       }
       // With no renderAsNewest, a row is its stored content, which for a body
@@ -3895,15 +3999,31 @@ export class ContextManager {
       next++;
       if (content === null || content === undefined) {
         continued.push(UNVOUCHED);
+        unvouched = true;
         continue;
       }
       // As the compile turns it into messages: a tool result under another
       // participant goes as the user's, and a bundled tool cycle as each of
       // its parts.
       for (const part of splitMixedToolMessages([{ participant: stored.participant, content }])) continued.push(messageDigest(part));
+      if (!unvouched) vouchedRows.push(stored);
+    }
+    let continuedThrough: Sequence | undefined;
+    if (record.through !== undefined && vouchedRows.length > 0) {
+      const window = view.getAll();
+      // The window's first row after the newest body that compile sent.
+      let at = window.length;
+      while (at > 0 && window[at - 1]!.sequence > record.through) at--;
+      for (const row of vouchedRows) {
+        if (window[at]?.id !== row.id) break;
+        continuedThrough = row.sequence;
+        at++;
+        // A body stored as shards is one row of the note and several of the window.
+        while (row.bodyGroupId !== undefined && window[at]?.bodyGroupId === row.bodyGroupId) at++;
+      }
     }
     return this.writeBindingRecordFor(
-      continueRecord(record, continued, identity),
+      continueRecord(record, continued, identity, continuedThrough),
       'this note is lost: the record stands as the last one written, so the rows this note adds go without their thinking unless a later note of the stream writes',
     );
   }
@@ -4018,7 +4138,11 @@ export class ContextManager {
 
   /**
    * Non-committing preview of the layout at a hypothetical budget and/or
-   * settings. Commits nothing — see `AutobiographicalStrategy.previewContext`.
+   * settings. With AutobiographicalStrategy this does not save layout or
+   * queue compression, but can update dry floor-warning deduplication.
+   * That strategy reports selection budget refusals as `fits: false` without
+   * `entries` or `stats`, even with `opts.render: true`; an over-budget plan
+   * is refused before rendering.
    * Returns null when the active strategy has no fold plan to preview: one
    * without `previewContext`, or `AutobiographicalStrategy`'s hierarchical
    * path when its select succeeds, where the strategy's own method throws
@@ -4059,7 +4183,7 @@ export class ContextManager {
         this.contextLog.createView(),
         budget,
         overrides,
-        opts,
+        this.withThinkingStanding(opts, true, true),
       );
     } catch (err) {
       if (err instanceof NoFoldPlanToPreviewError) return null;
@@ -4475,6 +4599,42 @@ export class ContextManager {
     return summary;
   }
 
+  // ==========================================================================
+  // External memories: text written outside the strategy's compression calls
+  // (see AutobiographicalStrategy). For a resident that isn't running: call
+  // them only with no tick, compression or other such call in progress on
+  // this manager. None of them waits for, holds off or is kept apart from
+  // compression in flight, whose summaries would take the work's stamp, and
+  // none is checked again after a branch switch or a strategy replaced
+  // while it waited.
+  // ==========================================================================
+
+  private externalMemoryStrategy(operation: string): ExternalMemoryStrategy {
+    this.requireInitialized(operation);
+    if (!isExternalMemoryStrategy(this.strategy)) throw new Error('Active strategy does not take external memories');
+    return this.strategy;
+  }
+
+  /** The request the strategy would send now for one piece of work, and the work it is for. Nothing is sent or written. */
+  exportMemoryRequest(target: MemoryWorkTarget): Promise<{ item: MemoryWorkItem; request: NormalizedRequest }> {
+    return this.externalMemoryStrategy('exportMemoryRequest').exportMemoryRequest(target, this.createStrategyContext());
+  }
+
+  /** Install `body` as the summary of a work item `exportMemoryRequest` gave, if the strategy would still do that work from the same request. */
+  importExternalMemory(
+    item: MemoryWorkItem,
+    body: string,
+    by: Omit<ExternalMemoryProvenance, 'at'>,
+    options?: { apply?: boolean },
+  ): Promise<{ item: MemoryWorkItem; applied: boolean; tokens: number; summaryId?: string }> {
+    return this.externalMemoryStrategy('importExternalMemory').importExternalMemory(item, body, by, this.createStrategyContext(), options);
+  }
+
+  /** Replace the text of one summary, leaving its lineage and the summaries merged over it as they are. */
+  editSummaryText(id: string, body: string, by: Omit<ExternalMemoryProvenance, 'at'>, options?: { apply?: boolean }): SummaryTextEdit {
+    return this.externalMemoryStrategy('editSummaryText').editSummaryText(id, body, by, options);
+  }
+
   /**
    * Trigger background maintenance work.
    * Call this periodically to allow strategies to do compression, etc.
@@ -4528,6 +4688,12 @@ export class ContextManager {
     }
     const current = observeStoreBranch(this.store);
     const currentBranchId = this.store.currentBranch().id;
+    // Both final store reads can synchronously start a newer initialization.
+    if (this.closed) throw new Error('ContextManager closed during strategy initialization');
+    if (attempt !== this.initializationAttempt || strategy !== this.strategy) {
+      if (strategy !== this.strategy) this.detachStrategy(strategy);
+      throw new InitializationSupersededError(selection);
+    }
     if (
       current.name !== expectedBranch.name ||
       current.generation !== expectedBranch.generation ||
@@ -4828,10 +4994,10 @@ export class ContextManager {
       this.notifyRetracted(left, info);
     } catch (err) {
       // No hook of the call has run: the manager's own work around it threw.
-      this.retractedUnheard.push({ left, info });
+      if (!this.closed) this.retractedUnheard.push({ left, info });
       const rows = told.length === 1 ? `removed message ${told[0]!.id}` : `${told.length} removed messages`;
       logThrown(
-        `[context-manager] telling the strategy that ${rows} left the window failed; the removal stands, and it is told at its next notification:`.replaceAll('%', '%%'),
+        `[context-manager] telling the strategy that ${rows} left the window failed; the removal stands; ${this.closed ? 'the manager is closed' : 'it is told at its next notification'}:`.replaceAll('%', '%%'),
         err,
         this.diag,
       );
@@ -4856,7 +5022,7 @@ export class ContextManager {
     // its presentRows, and the strategy hears it then.
     if (this.windowIndex.mode() === 'legacy') {
       if (this.writingShards) this.writingShards.heard.push(message);
-      else this.notifyPresented([message]);
+      else this.notifyPresented([message], true);
     }
   }
 
@@ -4891,15 +5057,18 @@ export class ContextManager {
    * rejection. It can also return no promise, which isn't a failure. Either
    * way the rows stay stored and in the window, as do a sharded body's
    * remaining shards, and the strategy isn't offered them again. Only the
-   * strategy's call is caught: the manager's own work around it, the
-   * context it hands the strategy among it, still fails an add, as
-   * onMessage's note says. A presentRows or retractRows, whose window
+   * strategy's member lookups and call, plus the onNewMessage adapter's
+   * mode/scope observation, are caught. A failed adapter observation leaves
+   * the rows pending in memory on this manager until a later notification
+   * (close discards them), logged once per failure episode and counted by
+   * stats(); the manager's other work, including creating the strategy
+   * context, still fails an add, as onMessage's note says. A presentRows or retractRows, whose window
    * write has landed by then, logs it instead, and the rows wait to be
    * heard at the strategy's next notification (tellPresentation). The
    * log is logThrown's, which survives a thrown value that can't be
    * formatted.
    */
-  private notifyPresented(rows: readonly StoredMessage[]): void {
+  private notifyPresented(rows: readonly StoredMessage[], legacy: boolean): void {
     if (rows.length === 0 || this.closed) return;
     // The rows wait for the manager's strategy, whichever instance that is
     // once it is initialized, so they wait while one without a row hook
@@ -4913,25 +5082,17 @@ export class ContextManager {
     // tellPresentation's second call is. So too where the store can't say
     // its branch before the retry, and a move can't be seen.
     const scope = this.retryScope();
-    // Whether the rows entered a legacy window: read before a retried hook
-    // can move the store, where one may run; otherwise only if they wait.
-    let legacy: boolean | undefined;
-    if (scope !== null) {
-      try {
-        legacy = this.windowIndex.mode() === 'legacy';
-      } catch {
-        legacy = undefined;
-      }
-    }
+    // Callers know which window admitted these rows. Keep that provenance even
+    // when a later mode/scope observation fails or a retried hook moves branches.
     if (this.callWaits()) {
-      this.waitToBeHeard(rows, legacy ?? this.windowIndex.mode() === 'legacy');
+      this.waitToBeHeard(rows, legacy);
       return;
     }
     if (!this.leftInScope(scope) || (scope !== null && legacy === false && !this.allInWindow(rows))) {
-      this.deferPresented(rows, legacy ?? false);
+      this.deferPresented(rows, legacy);
       return;
     }
-    this.tellPresented(rows);
+    this.tellPresented(rows, legacy);
   }
 
   /** Whether the window holds every row; false where the index can't be read to tell. */
@@ -4976,25 +5137,71 @@ export class ContextManager {
     }
   }
 
-  /** Make notifyPresented's call of the initialized strategy, now. */
-  private tellPresented(rows: readonly StoredMessage[]): void {
-    if (rows.length === 0 || this.closed) return;
+  /**
+   * Make notifyPresented's call of the initialized strategy, now. False means
+   * the onNewMessage adapter couldn't observe its scope or window mode, no hook
+   * ran, and the rows remain pending (a first delivery queues them itself; a
+   * drain restores its own waiting map).
+   */
+  private tellPresented(rows: readonly StoredMessage[], enteredLegacy: boolean | ReadonlyMap<MessageId, boolean>): boolean {
+    if (rows.length === 0 || this.closed) return true;
     const strategy = this.strategy;
-    if (!strategy.onPresented && !strategy.onNewMessage) return;
+    let onPresented: ContextStrategy['onPresented'];
+    try {
+      onPresented = strategy.onPresented;
+      if (!onPresented && !strategy.onNewMessage) return true;
+    } catch (err) {
+      // A strategy's member lookup is hook work too. The rows are already
+      // stored; don't fail the add and invite a duplicate retry.
+      terminalCatch((error: unknown) => logThrown(`Strategy presentation hook lookup failed for ${describeRows(rows)}:`, error, this.diag))(err);
+      return true;
+    }
     const ctx = this.createStrategyContext();
-    if (strategy.onPresented) {
-      const failed = (err: unknown) => logThrown(`Strategy onPresented failed for ${describeRows(rows)}:`, err, this.diag);
+    if (onPresented) {
+      const failed = terminalCatch((err: unknown) => logThrown(`Strategy onPresented failed for ${describeRows(rows)}:`, err, this.diag));
       try {
-        Promise.resolve(strategy.onPresented(rows, ctx)).catch(failed);
+        Promise.resolve(onPresented.call(strategy, rows, ctx)).catch(failed);
       } catch (err) {
         failed(err);
       }
-      return;
+      return true;
     }
     // The strategy, initialization and branch the calls are made under, and
     // the window the rows entered, before any hook runs.
-    const scope = this.hookScope();
-    const legacy = this.windowIndex.mode() === 'legacy';
+    let scope: ReturnType<ContextManager['hookScope']>;
+    let legacy: boolean;
+    try {
+      legacy = this.windowIndex.mode() === 'legacy';
+      scope = this.hookScope();
+    } catch (err) {
+      // Publish a failed first delivery before formatting the diagnostic:
+      // formatting can reenter with another notification. waitToBeHeard
+      // skips closed managers. A retry drain restores its own waiting map.
+      if (typeof enteredLegacy === 'boolean') this.waitToBeHeard(rows, enteredLegacy);
+      this.reportPresentationObservationFailure(
+        () => `Strategy presentation scope lookup failed for ${describeRows(rows)}; these and later rows wait in memory on this manager until a later notification finds the scope readable (close discards them; stats().pendingStrategyNotifications counts them):`,
+        err,
+      );
+      return false;
+    }
+    if (this.presentationObservationFailing) {
+      this.presentationObservationFailing = false;
+      terminalCatch(() => this.diag.warn('[context-manager] strategy presentation scope lookup recovered; pending rows are delivered now'))(undefined);
+      // The log sink is host code too: after a close() there nothing is
+      // delivered, and after any other change of scope the rows wait as
+      // they do behind a hook that made it (below).
+      if (this.closed) return true;
+      let unchanged: boolean;
+      try {
+        unchanged = this.inHookScope(scope);
+      } catch {
+        unchanged = false;
+      }
+      if (!unchanged) {
+        this.deferPresented(rows, enteredLegacy);
+        return true;
+      }
+    }
     // Whether a presented row is in the window still: a hook can take it
     // out. A read that throws can't tell, so the row waits, as below.
     const inWindow = (id: MessageId) => {
@@ -5022,18 +5229,26 @@ export class ContextManager {
         // presented while an initialization runs do, and are heard once
         // the strategy is initialized (at once where it is), those the
         // window of the branch it initialized on holds.
-        this.deferPresented(rows.slice(i), legacy);
-        return;
+        this.deferPresented(rows.slice(i), enteredLegacy);
+        return true;
       }
       const message = rows[i]!;
-      const failed = (err: unknown) =>
-        logThrown(`Strategy onNewMessage failed for ${describeStoreEvent({ type: 'add', message })}:`, err, this.diag);
+      const failed = terminalCatch((err: unknown) =>
+        logThrown(`Strategy onNewMessage failed for ${describeStoreEvent({ type: 'add', message })}:`, err, this.diag));
       try {
         Promise.resolve(strategy.onNewMessage!(message, ctx)).catch(failed);
       } catch (err) {
         failed(err);
       }
     }
+    return true;
+  }
+
+  /** A failed window read in the retry drain belongs to the same lookup episode. */
+  private reportPresentationObservationFailure(message: () => string, error: unknown): void {
+    if (this.presentationObservationFailing) return;
+    this.presentationObservationFailing = true;
+    terminalCatch((err: unknown) => logThrown(message(), err, this.diag))(error);
   }
 
   /**
@@ -5044,15 +5259,19 @@ export class ContextManager {
    * initialized on, unless a hook moved the store itself). Nothing after
    * close().
    */
-  private deferPresented(rows: readonly StoredMessage[], legacy: boolean): void {
+  private deferPresented(rows: readonly StoredMessage[], legacy: boolean | ReadonlyMap<MessageId, boolean>): void {
     if (this.closed) return;
     this.waitToBeHeard(rows, legacy);
     if (this.initializedAttempt === this.initializationAttempt) this.deliverUnheard();
   }
 
   /** Rows that wait to be heard entering the window (presentedUnheard), with whether they entered a legacy window. */
-  private waitToBeHeard(rows: readonly StoredMessage[], legacy: boolean): void {
-    for (const row of rows) this.presentedUnheard.set(row.id, legacy || this.presentedUnheard.get(row.id) === true);
+  private waitToBeHeard(rows: readonly StoredMessage[], legacy: boolean | ReadonlyMap<MessageId, boolean>): void {
+    if (this.closed) return;
+    for (const row of rows) {
+      const enteredLegacy = typeof legacy === 'boolean' ? legacy : legacy.get(row.id) === true;
+      this.presentedUnheard.set(row.id, enteredLegacy || this.presentedUnheard.get(row.id) === true);
+    }
   }
 
   /**
@@ -5127,7 +5346,9 @@ export class ContextManager {
     // moved the store's branch itself, it is made for the rows that left
     // the window of the branch the store is on (deferRetracted).
     const scope = this.retryScope();
-    if (this.callWaits()) {
+    const waits = this.callWaits();
+    if (this.closed) return;
+    if (waits) {
       // A row the store holds is read when the call is made; one a removal
       // took is kept, since the store no longer has it to give.
       this.retractedUnheard.push({ left: left.map(({ id, row, ordinal, by }) => (info.removed && row ? { id, row, ordinal, by } : { id, ordinal, by })), info });
@@ -5144,13 +5365,20 @@ export class ContextManager {
   private tellRetracted(left: readonly RetractedRow[], info: Retraction): void {
     if (left.length === 0 || this.closed) return;
     const strategy = this.strategy;
-    if (!strategy.onRetracted) return;
+    const failed = terminalCatch((err: unknown) => logThrown(`Strategy onRetracted failed for ${describeLeft(left)}:`, err, this.diag));
+    let onRetracted: ContextStrategy['onRetracted'];
+    try {
+      onRetracted = strategy.onRetracted;
+    } catch (err) {
+      failed(err);
+      return;
+    }
+    if (!onRetracted) return;
     const rows = left.flatMap((l) => (l.row ? [l.row] : []));
     const ids = left.map((l) => l.id);
     const ctx = this.createStrategyContext();
-    const failed = (err: unknown) => logThrown(`Strategy onRetracted failed for ${describeLeft(left)}:`, err, this.diag);
     try {
-      Promise.resolve(strategy.onRetracted(rows, ctx, { ...info, ids })).catch(failed);
+      Promise.resolve(onRetracted.call(strategy, rows, ctx, { ...info, ids })).catch(failed);
     } catch (err) {
       failed(err);
     }
@@ -5326,7 +5554,7 @@ export class ContextManager {
     } finally {
       this.drainingRetracted = false;
       // What wasn't made waits, ahead of any call made while these were.
-      if (i < queued.length) this.retractedUnheard = [...queued.slice(i), ...this.retractedUnheard];
+      if (!this.closed && i < queued.length) this.retractedUnheard = [...queued.slice(i), ...this.retractedUnheard];
     }
   }
 
@@ -5359,23 +5587,36 @@ export class ContextManager {
         .getAll()
         .filter((m) => unheard.has(m.id));
     } catch (err) {
-      logThrown('[context-manager] reading the window to tell the strategy of rows presented while it initialized failed; it is told at its next notification:', err, this.diag);
+      this.reportPresentationObservationFailure(
+        () => 'Strategy presentation scope lookup failed while reading the retry window; pending rows wait for the next notification (close discards them; stats().pendingStrategyNotifications counts them):',
+        err,
+      );
       return false;
     }
     this.presentedUnheard = new Map();
     this.drainingPresented = true;
     try {
-      this.tellPresented(rows);
+      if (this.tellPresented(rows, waiting)) return true;
+      // Observation failed before any hook ran. Restore the original per-row
+      // provenance, not just the mode observed during this delivery attempt,
+      // unless the failing observation closed the manager: close drops them.
+      this.restorePresentedUnheard(waiting);
+      return false;
     } catch (err) {
       // The manager's own work before the strategy's call failed, so no
-      // hook ran: the rows wait again.
-      for (const [id, legacy] of waiting) this.presentedUnheard.set(id, legacy || this.presentedUnheard.get(id) === true);
+      // hook ran: the rows wait again (not after a close).
+      this.restorePresentedUnheard(waiting);
       logThrown('[context-manager] telling the strategy of rows presented while it initialized failed; it is told at its next notification:', err, this.diag);
       return false;
     } finally {
       this.drainingPresented = false;
     }
-    return true;
+  }
+
+  /** Put a drain's rows back to wait, with their provenance; nothing after close(). */
+  private restorePresentedUnheard(waiting: ReadonlyMap<MessageId, boolean>): void {
+    if (this.closed) return;
+    for (const [id, legacy] of waiting) this.presentedUnheard.set(id, legacy || this.presentedUnheard.get(id) === true);
   }
 
   private handleMessageEdit(messageId: MessageId, newContent: ContentBlock[]): void {
@@ -5546,11 +5787,24 @@ export class ContextManager {
     messageCount: number;
     contextEntryCount: number;
     branches: number;
+    /**
+     * Strategy notifications this manager holds in memory, not yet heard:
+     * `presented` rows and `retracted` calls. They wait for the next
+     * notification (close discards them). `presentationScopeFailing` is true
+     * after a failed onNewMessage adapter scope/mode observation or retry
+     * window read, until an onNewMessage adapter observation succeeds.
+     */
+    pendingStrategyNotifications: { presented: number; retracted: number; presentationScopeFailing: boolean };
   } {
     return {
       messageCount: this.messageStore.length(),
       contextEntryCount: this.contextLog.length(),
       branches: this.listBranches().length,
+      pendingStrategyNotifications: {
+        presented: this.presentedUnheard.size,
+        retracted: this.retractedUnheard.length,
+        presentationScopeFailing: this.presentationObservationFailing,
+      },
     };
   }
 }

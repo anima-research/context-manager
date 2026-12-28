@@ -23,11 +23,13 @@ class Probe extends AutobiographicalStrategy {
   }
   setSummaries(summaries: SummaryEntry[]): void {
     (this as unknown as { summaries: SummaryEntry[] }).summaries = summaries;
+    this.store?.setStateJson(this.summariesStateId, summaries);
   }
   allSummaries(): SummaryEntry[] {
     return (this as unknown as { summaries: SummaryEntry[] }).summaries;
   }
   pick(unmerged: SummaryEntry[], threshold: number): SummaryEntry[] | null {
+    this.setSummaries(unmerged);
     return this.contiguousMergeCandidates(unmerged, threshold);
   }
   demand(level: number, first: string, last: string): void {

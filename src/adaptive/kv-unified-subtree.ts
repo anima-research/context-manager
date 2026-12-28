@@ -15,7 +15,6 @@ import {
   bandedAge,
   continuityLeafBase,
   fidelityLeafBase,
-  frontierSignature,
   normalizePolicy,
   withBestScoreUnder,
   type KvUnifiedWelfarePolicy,
@@ -72,7 +71,7 @@ interface PendingEmission {
   readonly sequence: number;
 }
 
-type TraceNode =
+export type TraceNode =
   | { readonly parent: TraceNode | null; readonly ids: readonly ChunkId[]; readonly level: number }
   | { readonly parent: TraceNode | null; readonly delta: TraceNode | null };
 
@@ -887,22 +886,14 @@ export class SubtreeMemoSolver {
       else groups.set(key, label);
     }
     const result: Label[] = [];
-    const signatures = new Map<Label, string>();
-    const signature = (label: Label): string => {
-      let value = signatures.get(label);
-      if (value === undefined) {
-        value = frontierSignature(reconstructFrontier(label.trace), this.leafIds);
-        signatures.set(label, value);
-      }
-      return value;
-    };
+    const indexOf = (id: ChunkId): number => this.forest.leaf(id)!.index;
     const cacheRelevant = this.cacheRelevant;
     const order = (a: Label, b: Label): number =>
       a.fidelity - b.fidelity ||
       a.continuity - b.continuity ||
       a.tokens - b.tokens ||
       (cacheRelevant ? b.extension - a.extension : 0) ||
-      signature(a).localeCompare(signature(b));
+      compareTraces(a.trace, b.trace, indexOf);
     for (const pool of groups.values()) {
       if (!Array.isArray(pool)) { result.push(pool); continue; }
       const representatives = this.kBucket > 0 && this.fBucket > 0
@@ -1028,10 +1019,37 @@ function traceSource(trace: TraceNode | null): FrontierTraceSource {
   return { forEachAssignment: (visit) => visitTrace(trace, visit) };
 }
 
-function reconstructFrontier(trace: TraceNode | null): Map<ChunkId, number> {
-  const frontier = new Map<ChunkId, number>();
-  visitTrace(trace, (ids, level) => { for (const id of ids) frontier.set(id, level); });
-  return frontier;
+/** The order of two cuts' `frontierSignature`s, without building them: both
+ * name the same leaves in the same places, so the first leaf whose level
+ * differs decides, by its level as text. A trace assigns a leaf once, since
+ * each has one owner in the forest, so that leaf is outside the parts the two
+ * share. Both are walked back in step, by leaves assigned, to meet a shared
+ * part together and skip it whole. */
+export function compareTraces(a: TraceNode | null, b: TraceNode | null, indexOf: (id: ChunkId) => number): number {
+  const walk = (trace: TraceNode | null) => ({ stack: (trace ? [trace] : []) as TraceNode[], assigned: 0, levels: new Map<number, number>() });
+  const left = walk(a), right = walk(b);
+  // The side with fewer leaves assigned goes first; at equal counts, the one with a composed part to open.
+  const turn = ({ stack, assigned }: typeof left): number =>
+    stack.length === 0 ? Number.POSITIVE_INFINITY : 2 * assigned + ('ids' in stack[stack.length - 1] ? 1 : 0);
+  const step = (side: typeof left): void => {
+    const node = side.stack.pop()!;
+    if (node.parent) side.stack.push(node.parent);
+    if ('ids' in node) {
+      side.assigned += node.ids.length;
+      for (const id of node.ids) side.levels.set(indexOf(id), node.level);
+    } else if (node.delta) side.stack.push(node.delta);
+  };
+  while (left.stack.length > 0 || right.stack.length > 0) {
+    if (left.stack.at(-1) === right.stack.at(-1)) { left.stack.pop(); right.stack.pop(); continue; }
+    const l = turn(left), r = turn(right);
+    if (l <= r) step(left);
+    if (r <= l) step(right);
+  }
+  let first = Number.POSITIVE_INFINITY;
+  for (const { levels } of [left, right]) for (const index of levels.keys()) {
+    if (index < first && (left.levels.get(index) ?? 0) !== (right.levels.get(index) ?? 0)) first = index;
+  }
+  return String(left.levels.get(first) ?? 0).localeCompare(String(right.levels.get(first) ?? 0));
 }
 
 function sameFrontier(a: ReadonlyMap<ChunkId, number>, b: ReadonlyMap<ChunkId, number>): boolean {

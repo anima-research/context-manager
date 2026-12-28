@@ -118,6 +118,11 @@ export type {
   KnowledgeConfig,
   KnowledgeOptions,
   ResettableStrategy,
+  ExternalMemoryStrategy,
+  ExternalMemoryProvenance,
+  MemoryWorkItem,
+  MemoryWorkTarget,
+  SummaryTextEdit,
   TimeRangeSummaryEntry,
   SummaryOverviewStrategy,
   AddMessageOptions,
@@ -126,6 +131,7 @@ export type {
   RenderedSummaryInfo,
   ImageCeilings,
   ThinkingBinding,
+  ThinkingStanding,
   RequestIdentity,
 } from './types/index.js';
 
@@ -154,8 +160,23 @@ export type {
 export {
   DEFAULT_AUTOBIOGRAPHICAL_CONFIG,
   isResettableStrategy,
+  isExternalMemoryStrategy,
   isSummaryOverviewStrategy,
   isHotConfigurableStrategy,
   isRenderingFrontierStrategy,
   isDerivationManifestStrategy,
 } from './types/index.js';
+
+// JSON-compatible compression instruction selection and recipe validation.
+export { validateCompressionInstructions } from './compression-instructions.js';
+export type { CompressionInstructions, CompressionInstructionTemplates, CompressionInstructionValues } from './compression-instructions.js';
+
+export type {
+  CompressionQuarantineBinding,
+  CompressionQuarantineRecordView,
+  CompressionQuarantineInspection,
+  CompressionQuarantineReleaseSelection,
+  CompressionQuarantineReleaseResult,
+  KeyedCompressionQuarantineStrategy,
+} from './types/compression-quarantine.js';
+export { isKeyedCompressionQuarantineStrategy } from './types/compression-quarantine.js';

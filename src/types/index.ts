@@ -77,6 +77,11 @@ export type {
   KnowledgeConfig,
   KnowledgeOptions,
   ResettableStrategy,
+  ExternalMemoryStrategy,
+  ExternalMemoryProvenance,
+  MemoryWorkItem,
+  MemoryWorkTarget,
+  SummaryTextEdit,
   ProtectedRange,
   PinLevelOptions,
   SearchQuery,
@@ -92,12 +97,14 @@ export type {
   RenderedSummaryInfo,
   ImageCeilings,
   ThinkingBinding,
+  ThinkingStanding,
   RequestIdentity,
 } from './strategy.js';
 
 export {
   DEFAULT_AUTOBIOGRAPHICAL_CONFIG,
   isResettableStrategy,
+  isExternalMemoryStrategy,
   isPinnableStrategy,
   isSearchableStrategy,
   isSummaryOverviewStrategy,
@@ -106,3 +113,13 @@ export {
   isRenderingFrontierStrategy,
   isDerivationManifestStrategy,
 } from './strategy.js';
+
+export type {
+  CompressionQuarantineBinding,
+  CompressionQuarantineRecordView,
+  CompressionQuarantineInspection,
+  CompressionQuarantineReleaseSelection,
+  CompressionQuarantineReleaseResult,
+  KeyedCompressionQuarantineStrategy,
+} from './compression-quarantine.js';
+export { isKeyedCompressionQuarantineStrategy } from './compression-quarantine.js';
