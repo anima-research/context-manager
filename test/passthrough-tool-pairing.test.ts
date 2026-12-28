@@ -390,6 +390,64 @@ describe('passthrough strategies send no tool result without its call', () => {
     });
   });
 
+  describe('10a. passthrough without system changes, the newest message over the budget', () => {
+    const build = (cm: ContextManager) => [
+      cm.addMessage('User', [text('hi')]),
+      cm.addMessage('Claude', [text(`CALLING ${'word '.repeat(400)}`), call('t1')]),
+      cm.addMessage('User', [result('t1', `FILE ${'line '.repeat(100)}`)]),
+    ];
+
+    it('a result that fits alone but not with its call refuses, counting the pair, and a newer message that fits clears it', async () => {
+      const strategy = priced(new PassthroughStrategy());
+      const cm = await open(strategy);
+      const [, callId, resultId] = build(cm);
+      try {
+        await cm.compile(OPEN);
+        const tight = budget(cost(strategy, resultId!) + 20);
+        await assert.rejects(cm.compile(tight), (err: unknown) => {
+          assert.ok(err instanceof OverBudgetError, String(err));
+          assert.equal(err.actual, cost(strategy, callId!, resultId!));
+          assert.deepEqual(err.clearedBy, ['newer-message']);
+          assert.match(err.message, /^Passthrough: the newest message, back to the latest start that keeps every tool result with its call but/);
+          return true;
+        });
+        const preview = await cm.compile(tight, undefined, { dryRun: true });
+        assert.deepEqual(preview.messages, [], 'a dry compile refuses nothing');
+        cm.addMessage('User', [text('go on')]);
+        assert.deepEqual(shape((await cm.compile(tight)).messages), ['User: go on']);
+      } finally {
+        cm.close();
+      }
+    });
+
+    it('a result too large on its own refuses too', async () => {
+      const strategy = priced(new PassthroughStrategy());
+      const cm = await open(strategy);
+      const [, callId, resultId] = build(cm);
+      try {
+        await cm.compile(OPEN);
+        await assert.rejects(cm.compile(budget(cost(strategy, resultId!) - 10)), (err: unknown) => {
+          assert.ok(err instanceof OverBudgetError, String(err));
+          assert.equal(err.actual, cost(strategy, callId!, resultId!));
+          return true;
+        });
+      } finally {
+        cm.close();
+      }
+    });
+
+    it('a newest message that holds no result for an earlier call sends a request with no message', async () => {
+      const cm = await open(new PassthroughStrategy());
+      build(cm);
+      cm.addMessage('User', [text(`LONG ${'word '.repeat(2000)}`)]);
+      try {
+        assert.deepEqual((await cm.compile(budget(1000))).messages, []);
+      } finally {
+        cm.close();
+      }
+    });
+  });
+
   it('11. windowed: renderAsNewest renders what select sends, the call a moved-back start holds and a stripped result included', async () => {
     const strategy = new WindowedPassthroughStrategy();
     const cm = await open(strategy);
@@ -410,7 +468,7 @@ describe('passthrough strategies send no tool result without its call', () => {
     }
   });
 
-  it('12. where the start main would take is clean and the view holds every call, both send the stored messages from that start', async () => {
+  it('12. where the budget\'s cut already falls on a clean start and the view holds every call, both send the stored messages from there', async () => {
     for (const make of [() => new PassthroughStrategy(), () => new WindowedPassthroughStrategy({ reAnchorFraction: 0.5 })]) {
       const cm = await open(make());
       const ids = [

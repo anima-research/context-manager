@@ -29,7 +29,8 @@ export class PassthroughStrategy implements ContextStrategy {
    * Renders history raw; when it cannot all fit, the oldest is not rendered,
    * but for its system changes, and when those alone, or those and the
    * newest conversation message, can't fit, a committing select refuses with
-   * OverBudgetError.
+   * OverBudgetError. It refuses the same way without changes where the newest
+   * message holds a tool result that doesn't fit with its call.
    */
   readonly renderedForms = ['raw', 'omitted'] as const;
 
@@ -98,15 +99,17 @@ export class PassthroughStrategy implements ContextStrategy {
    * them a committing select refuses too, as the windowed strategy does: a
    * budget refusal, which a newer conversation message that fits clears
    * while they leave room, unless a tool result in it answers a call in what
-   * was refused. Without changes, a select that fits no message
-   * sends nothing, as on main. Where a change can go in a request is
-   * membrane's to say (after a user turn): this strategy can't tell a user
-   * participant from another, and membrane refuses a request holding a
-   * change it can't place. The window starts only where no tool_result it
-   * sends has its tool_use left out (cleanStarts), so a cut across a call
-   * and its result leaves both out, and the newest conversation message
-   * counts with every message back to the latest start that keeps every
-   * tool result with its call.
+   * was refused. Without changes, it refuses only where the newest message
+   * holds a tool result whose call is before it: the two don't fit together,
+   * and the result doesn't go out alone. Any other newest message that
+   * doesn't fit leaves a request with no message. Where a change can go in a
+   * request is membrane's to say (after a user turn): this strategy can't
+   * tell a user participant from another, and membrane refuses a request
+   * holding a change it can't place. The window starts only where no
+   * tool_result it sends has its tool_use left out (cleanStarts), so a cut
+   * across a call and its result leaves both out, and the newest conversation
+   * message counts with every message back to the latest start that keeps
+   * every tool result with its call.
    */
   private selectFromEnd(store: MessageStoreView, messages: readonly StoredMessage[], maxTokens: number, opts?: SelectOptions): ContextEntry[] {
     const clean = cleanStarts(messages);
@@ -141,22 +144,24 @@ export class PassthroughStrategy implements ContextStrategy {
     // A store of changes alone gets here only when they're over the budget:
     // select() sends every message when all fit. A committing select refused
     // them above, and a dry one skips this refusal too.
-    if (start === messages.length && changes.length > 0 && !opts?.dryRun) {
+    if (start === messages.length && !opts?.dryRun) {
       let newest = messages.length - 1;
       while (holdsSystemChange(messages[newest]!.content)) newest--;
       let unit = newest;
       while (unit > 0 && (!clean[unit] || holdsSystemChange(messages[unit]!.content))) unit--;
-      let unitTokens = 0;
-      for (let i = unit; i < messages.length; i++) if (!holdsSystemChange(messages[i]!.content)) unitTokens += store.estimateTokens(messages[i]!);
-      throw new OverBudgetError({
-        budget: maxTokens,
-        actual: changeTokens + unitTokens,
-        stage: unit === newest
-          ? 'Passthrough: its system changes and the newest conversation message'
-          : 'Passthrough: its system changes and the newest conversation message, back to the latest start that keeps every tool result with its call',
-        clearedBy: changeTokens < maxTokens ? ['newer-message'] : [],
-        diagnostics: { headTokens: changeTokens, tailTokens: unitTokens, middleTokens: 0, middleChunkCount: 0, deepestLevel: 0 },
-      });
+      if (changes.length > 0 || unit < newest) {
+        let unitTokens = 0;
+        for (let i = unit; i < messages.length; i++) if (!holdsSystemChange(messages[i]!.content)) unitTokens += store.estimateTokens(messages[i]!);
+        const what = changes.length > 0 ? 'its system changes and the newest conversation message' : 'the newest message';
+        const back = unit < newest ? ', back to the latest start that keeps every tool result with its call' : '';
+        throw new OverBudgetError({
+          budget: maxTokens,
+          actual: changeTokens + unitTokens,
+          stage: `Passthrough: ${what}${back}`,
+          clearedBy: changeTokens < maxTokens ? ['newer-message'] : [],
+          diagnostics: { headTokens: changeTokens, tailTokens: unitTokens, middleTokens: 0, middleChunkCount: 0, deepestLevel: 0 },
+        });
+      }
     }
 
     const entries: ContextEntry[] = [];
