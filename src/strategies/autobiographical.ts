@@ -99,10 +99,10 @@ import type {
 } from '../adaptive/folding-strategy.js';
 import { chunkMessage, DEFAULT_CHUNKER_OPTIONS } from '../adaptive/chunker.js';
 import { observeStoreBranch } from '../branch-generation.js';
-import { bodyBoundsIn, bodyEnd, bodyStart, continuesBody } from '../body-runs.js';
+import { bodyBoundsIn, bodyEnd, bodyStart } from '../body-runs.js';
 import { canonicalJson } from '../canonical-json.js';
 import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
-import { carriesRawItem, releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
+import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
 import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
 import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
@@ -3539,42 +3539,25 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * StoredMessage, and the render path concatenates them back into one
    * API message at compile time (preserving KV cache structure).
    *
-   * A message with a block that carries a provider item (an object
-   * `rawItem`, as a Responses reply's message parts and reasoning do) is
-   * never split: it is stored whole, however long, with every item in its
-   * place.
-   *
    * Multi-block content: text blocks are concatenated for chunking, then
-   * the resulting shards are emitted as text blocks. Non-text blocks are
-   * passed through unchanged, after their shard's text: every one from the
-   * message's first tool_use on goes on the last shard, or, in a message
-   * that holds a tool_use, from its first thinking on, and the others on
-   * the first, so a reply's call sits on the shard next to the message
-   * holding its result, with the thinking that led to it. Joining the
-   * shards (joinBodyParts) sends the non-text blocks in the order the
-   * message held them. A body stored before this held every non-text block
-   * on its first shard (see turnStart).
+   * the resulting shards are emitted as text blocks. Non-text blocks
+   * (images, tool results) are passed through unchanged on the first
+   * shard only — they don't get split.
    *
    * See `docs/adaptive-resolution-design.md` §3.6.
    */
   chunkIngressMessage(participant: string, content: ContentBlock[]): IngressChunkResult | null {
     if (!this.config.adaptiveResolution) return null;
-    if (content.some(carriesRawItem)) return null;
 
     // Separate text and non-text blocks, the latter by whether they go with
     // the message's call.
     const textParts: string[] = [];
-    const leading: ContentBlock[] = [];
-    const fromCall: ContentBlock[] = [];
-    const holdsCall = content.some((block) => block.type === 'tool_use');
+    const nonTextBlocks: ContentBlock[] = [];
     for (const block of content) {
       if (block.type === 'text') {
         textParts.push(block.text);
-      } else if (block.type === 'tool_use' || fromCall.length > 0
-        || (holdsCall && (block.type === 'thinking' || block.type === 'redacted_thinking'))) {
-        fromCall.push(block);
       } else {
-        leading.push(block);
+        nonTextBlocks.push(block);
       }
     }
     if (textParts.length === 0) return null;
@@ -3595,11 +3578,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const sharded = chunkMessage(combined, chunkerOpts);
     if (!sharded.wasSharded) return null;
 
-    const last = sharded.shards.length - 1;
+    // Build IngressChunkResult. Non-text blocks (if any) go on shard 0
+    // so the agent doesn't lose attachments. They're outside the chunker's
+    // concern but should still be available on the first shard.
     const shards = sharded.shards.map((s) => ({
       content: ([{ type: 'text', text: s.content }] as ContentBlock[]).concat(
-        s.index === 0 ? leading : [],
-        s.index === last ? fromCall : [],
+        s.index === 0 ? nonTextBlocks : []
       ),
       shardIndex: s.index,
     }));
@@ -17705,12 +17689,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // structural repair refuses a compile to leave out. For a body split
       // into shards at ingress, its newest shard is all that must stay raw,
       // since the earlier shards can close into chunks and fold, unless the
-      // body holds a tool_result: ingress puts a split message's results
-      // before its first call on its first shard (chunkIngressMessage), and a
-      // result whose call isn't raw just before it is blanked as an orphan
-      // (enforceToolPairing), without a refusal. So when the newest body holds a tool_result, the
-      // turn is the whole body and the call before it, from the call's turn
-      // start (turnStart), as holdBoundary counts it. A hold inside the head leaves every window's
+      // body holds a tool_result: ingress puts a
+      // split message's non-text blocks on its first shard
+      // (chunkIngressMessage), and a result whose call isn't raw just before
+      // it is blanked as an orphan (enforceToolPairing), without a refusal.
+      // So when the newest body holds a tool_result, the turn is the whole
+      // body and the whole call before it, from the call's first shard, as
+      // holdBoundary counts it. A hold inside the head leaves every window's
       // tail starting at the head's end, so a floor counted from the hold
       // covers at least the tail, and nothing is named, as it should be. So
       // does a newest turn that starts inside the head.
@@ -17723,7 +17708,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         while (newest > 0 && holdsSystemChange(messages[newest].content)) newest--;
         const newestBody = bodyStart((k) => messages[k], newest);
         const newestTurn = newestBody > 0 && this.hasToolResult(messages[newestBody])
-          ? this.turnStart(messages, newestBody)
+          ? bodyStart((k) => messages[k], newestBody - 1)
           : newest;
         const floorStart = Math.min(newestTurn, this.holdBoundary(store));
         for (let i = floorStart; i < messages.length; i++) {
@@ -18561,8 +18546,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     while (newestAt > 0 && holdsSystemChange(messages[newestAt].content)) newestAt--;
     const newest = messages[newestAt];
     if (newest) {
+      const newestBody = bodyBoundsIn(messages, newestAt);
+      const newestBodyIds = new Set(messages.slice(newestBody.from, newestBody.to + 1).map(m => m.id));
       const newestRetained = merged.some(
-        entry => entry.sourceMessageId === newest.id || (entry.sourceMessageIds ?? []).includes(newest.id),
+        entry => (entry.sourceMessageId !== undefined && newestBodyIds.has(entry.sourceMessageId)) ||
+          (entry.sourceMessageIds ?? []).some(id => newestBodyIds.has(id)),
       );
       if (!newestRetained) {
         throw this.overBudgetError(budget, {
@@ -22464,7 +22452,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // pairing guard below still apply.
       if (
         currentChunk.length >= 4 &&
-        !this.chunkEndsOnCall(currentChunk, listing, livePosition) &&
+        !this.lastMessageContainsToolUse(currentChunk) &&
         this.chunkBoundaryHint(currentChunk[currentChunk.length - 1], msg, currentChunk)
       ) {
         closeCurrent(i);
@@ -22484,7 +22472,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // by one iteration so the result rides along in the same chunk.
       // The stripUnpairedToolBlocks runtime pass is a safety net for the
       // rare case where a tool_use is the very last message in the store.
-      if (shouldClose && this.chunkEndsOnCall(currentChunk, listing, livePosition)) {
+      if (shouldClose && this.lastMessageContainsToolUse(currentChunk)) {
         continue;
       }
 
@@ -22598,39 +22586,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!last) return false;
     return last.content.some((b) => b.type === 'tool_use');
   }
-
-  /**
-   * Whether a chunk may not close after its last message: that message
-   * holds a call (lastMessageContainsToolUse), or is a later shard of a body
-   * whose first shard holds one, as turnStart reads it (`listing` is the
-   * store's messages, `position` each one's place in it).
-   */
-  protected chunkEndsOnCall(
-    chunk: StoredMessage[],
-    listing: readonly StoredMessage[],
-    position: ReadonlyMap<MessageId, number>,
-  ): boolean {
-    if (this.lastMessageContainsToolUse(chunk)) return true;
-    const last = chunk[chunk.length - 1];
-    if (!last) return false;
-    const at = position.get(last.id);
-    if (at === undefined || listing[at]?.id !== last.id) return false;
-    let starts = this._bodyStarts.get(listing);
-    if (!starts) this._bodyStarts.set(listing, starts = new Map());
-    const known = (k: number): number | undefined => {
-      const seen = starts!.get(k);
-      return seen && seen.id === listing[k]?.id ? seen.start : undefined;
-    };
-    let start = known(at);
-    for (let k = at; start === undefined;) {
-      if (k > 0 && continuesBody(listing[k - 1], listing[k])) start = known(--k);
-      else start = k;
-    }
-    starts.set(at, { id: last.id, start });
-    return start < at && this.hasToolUse(listing[start]!);
-  }
-
-  private readonly _bodyStarts = new WeakMap<readonly StoredMessage[], Map<number, { id: MessageId; start: number }>>();
 
   protected createChunk(
     index: number,
@@ -23691,9 +23646,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   protected holdBoundaryScans = 0;
 
   /**
-   * Index where the hold region begins: the turn of the earliest held
-   * message (turnStart). `store.length()` when nothing is held — and then
-   * without scanning the timeline.
+   * Index where the hold region begins: the earliest held message, stepped
+   * back onto the tool_use a held tool_result answers. `store.length()` when
+   * nothing is held — and then without scanning the timeline.
    */
   protected holdBoundary(store: MessageStoreView): number {
     const isHeld = store.isCompressionHeld;
@@ -23703,7 +23658,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.holdBoundaryScans++;
     const messages = store.getAll();
     for (let i = 0; i < messages.length; i++) {
-      if (isHeld.call(store, messages[i].id)) return this.turnStart(messages, i);
+      if (isHeld.call(store, messages[i].id)) {
+        let b = i;
+        if (b > 0 && this.hasToolResult(messages[b])) {
+          b--;
+          // Adaptive-resolution ingress puts a sharded message's tool_use on
+          // its FIRST shard: step back to the start of that body (not over an
+          // earlier ingestion of the same text, which shares the group id).
+          b = bodyStart((k) => messages[k], b);
+        }
+        return b;
+      }
     }
     return messages.length;
   }
@@ -23780,7 +23745,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (let i = messages.length - 1; i >= 0; i--) {
       tokens += pse[i];
       if (tokens > this.config.recentWindowTokens) {
-        boundary = this.turnStart(messages, i + 1);
+        boundary = i + 1;
+        // Don't split a tool_use/tool_result pair: if the message at the boundary
+        // is a tool_result, include the preceding tool_use with it (retreat by 1).
+        if (boundary > 0 && boundary < messages.length && this.hasToolResult(messages[boundary])) {
+          boundary--;
+        }
         break;
       }
     }
@@ -23815,9 +23785,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * (recentWindowTokens raised, or a store chunked with a smaller window)
    * takes what its count says: when the messages after the last owned one
    * come to less than half of recentWindowTokens, the stock boundary stands.
-   * A start that would part a call from what answers it, as turnStart reads
-   * an edge, moves back as turnStart moves it, to the latest edge before it
-   * that parts nothing, which is never before the stock boundary.
+   * So does one that would start the window on a tool_result whose call the
+   * middle has.
    */
   private anchorRecentToCoverage(messages: StoredMessage[], pse: ArrayLike<number>, boundary: number): number {
     if (!this.windowsHoldAtCoverage()) return boundary;
@@ -23828,45 +23797,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (owned.has(messages[i].id)) {
         const start = i + 1;
         if (tokens * 2 < this.config.recentWindowTokens) return boundary;
-        return this.turnStart(messages, start);
+        if (start < messages.length && this.hasToolResult(messages[start])) return boundary;
+        return start;
       }
       tokens += pse[i];
     }
     return boundary;
-  }
-
-  /**
-   * Where an edge at `b` moves so that it doesn't part a tool_use from its
-   * tool_result: back one, onto the call, from a message holding a result;
-   * then, if that message is a later shard of a body whose first shard holds
-   * a tool_use, back to that first shard. Then again from there while the
-   * message it lands on holds a result whose call is in another message, so
-   * a run of messages that each answer the call before them moves back to
-   * its first, and one that answers its own call doesn't move it further.
-   * Ingress puts a split reply's call on its last shard
-   * (chunkIngressMessage), so only a body stored with its call on its first
-   * shard moves whole. The recent window's start, the hold boundary and the
-   * refusal's newest-turn floor read it.
-   */
-  protected turnStart(messages: readonly StoredMessage[], b: number): number {
-    for (let first = true; ; first = false) {
-      if (b <= 0 || b >= messages.length) return b;
-      const at = (first ? this.hasToolResult(messages[b]!) : this.answersElsewhere(messages[b]!)) ? b - 1 : b;
-      const start = bodyStart((k) => messages[k], at);
-      const next = start < at && this.hasToolUse(messages[start]!) ? start : at;
-      if (next === b) return b;
-      b = next;
-    }
-  }
-
-  private answersElsewhere(message: StoredMessage): boolean {
-    const calls = new Set(message.content.flatMap((block) => (block.type === 'tool_use' ? [block.id] : [])));
-    return message.content.some((block) => block.type === 'tool_result' && !calls.has(block.toolUseId));
-  }
-
-  private callsElsewhere(message: StoredMessage): boolean {
-    const results = new Set(message.content.flatMap((block) => (block.type === 'tool_result' ? [block.toolUseId] : [])));
-    return message.content.some((block) => block.type === 'tool_use' && !results.has(block.id));
   }
 
   /**
@@ -24071,11 +24007,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
       tokens += store.estimateTokens(messages[i]);
       if (tokens > this.config.headWindowTokens) {
-        const boundary = this.headEdge(messages, startIdx, i);
-        for (let k = i; k > boundary; k--) tokens -= store.estimateTokens(messages[k]);
+        let boundary = i;
+        // Don't split a tool_use/tool_result pair: if the boundary message's
+        // predecessor has tool_use, pull back by one so the pair stays together.
+        if (boundary > startIdx && this.hasToolUse(messages[boundary - 1])) {
+          boundary--;
+          tokens -= store.estimateTokens(messages[i]);
+        }
         if (covered >= 0 && covered < boundary &&
             this.headHoldsAtCoverage(messages, startIdx, covered, tokensBeforeCovered, unownedAfterCovered, boundary)) return covered;
-        return this.anchorHeadToCoverage(store, messages, startIdx, boundary, tokens);
+        return this.anchorHeadToCoverage(store, messages, boundary, tokens);
       }
     }
 
@@ -24085,31 +24026,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /**
-   * Where a head window ending at `b` ends so that it doesn't part a tool_use
-   * from what answers it: back one from a message after a call; if that
-   * message is a later shard of a body whose first shard holds one (as
-   * turnStart reads it), back to that first shard. Then again from there,
-   * until the message before holds no call answered after it. Never before
-   * `startIdx`.
-   */
-  private headEdge(messages: readonly StoredMessage[], startIdx: number, b: number): number {
-    let boundary = b;
-    for (let first = true; boundary > startIdx; first = false) {
-      const calls = (m: StoredMessage): boolean => (first ? this.hasToolUse(m) : this.callsElsewhere(m));
-      const body = Math.max(startIdx, bodyStart((k) => messages[k], boundary - 1));
-      const back = calls(messages[body]!) ? body : calls(messages[boundary - 1]!) ? boundary - 1 : boundary;
-      if (back === boundary) break;
-      boundary = back;
-    }
-    return boundary;
-  }
-
-  /**
    * The other direction of the head-boundary guard (anchorHeadToCoverage):
    * whether a head whose token boundary passed the first message a chunk
    * owns ends at that message instead. It does while the head that remains
-   * is at least half of headWindowTokens, and doesn't end between a call and
-   * what answers it (headEdge).
+   * is at least half of headWindowTokens, and doesn't end between a tool_use
+   * and what follows it.
    *
    * And only while every message from there to the token boundary is owned,
    * or kept raw by a pin: a message there that no chunk owns would leave the
@@ -24128,7 +24049,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): boolean {
     if (covered <= startIdx || !this.windowsHoldAtCoverage()) return false;
     if (tokensBeforeCovered * 2 < this.config.headWindowTokens) return false;
-    if (this.headEdge(messages, startIdx, covered) !== covered) return false;
+    if (this.hasToolUse(messages[covered - 1])) return false;
     const released = unownedAfterCovered.filter((at) => at < boundary);
     if (released.length === 0) return true;
     const keptRaw = this.forceRawPinPositions(messages);
@@ -24145,8 +24066,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * later: the messages in between are the head's own tail that a calibration
    * rise pushed out. They were never chunked, and chunking them now would
    * mint out-of-order L1s (the ratchet of issue #122). Keep them in the head:
-   * extend the boundary to the first owned message after it at which the
-   * head parts no call from what answers it (headEdge).
+   * extend the boundary to the first owned message after it.
    *
    * A boundary that passed the first owned message (headWindowEndFrom reads
    * this before it gets here, headHoldsAtCoverage): a calibration fall let
@@ -24176,7 +24096,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private anchorHeadToCoverage(
     store: MessageStoreView,
     messages: StoredMessage[],
-    startIdx: number,
     boundary: number,
     tokensThroughBoundary: number,
   ): number {
@@ -24186,7 +24105,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const cap = 2 * this.config.headWindowTokens;
     let tokens = tokensThroughBoundary;
     for (let j = boundary + 1; j < messages.length; j++) {
-      if (owned.has(messages[j].id) && this.headEdge(messages, startIdx, j) === j) return j;
+      if (owned.has(messages[j].id)) return j;
       tokens += store.estimateTokens(messages[j]);
       if (tokens > cap) return boundary;
     }

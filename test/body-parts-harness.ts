@@ -65,9 +65,6 @@ export class Probe extends AutobiographicalStrategy {
     this.rebuildChunks(store);
     return this.chunks.map((chunk) => chunk.messages.map((m) => m.id));
   }
-  endsOnCall(chunk: StoredMessage[], listing: readonly StoredMessage[], position: ReadonlyMap<string, number>): boolean {
-    return this.chunkEndsOnCall(chunk, listing, position);
-  }
 }
 
 export const freshObjects = (view: MessageStoreView): MessageStoreView => new Proxy(view, {

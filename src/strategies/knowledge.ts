@@ -198,7 +198,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       const shouldClose =
         currentChunk.length >= 2 &&
         (phaseChanged || sizeExceeded) &&
-        !this.chunkEndsOnCall(currentChunk, all, position);
+        !this.lastMessageContainsToolUse(currentChunk);
 
       if (shouldClose) closeAt(i);
 

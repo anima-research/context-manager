@@ -201,7 +201,7 @@ Solvers shipped:
 
 ### 3.6 Sub-message chunking via `bodyGroupId`
 
-Any message whose text blocks together exceed twice `targetChunkTokens` (6,000 tokens at the default 3,000) is split into shards at ingestion, unless a block of it carries a provider item (an object `rawItem`, as a Responses reply's items do), which keeps the message whole. Each shard is its own `MessageEntry` with:
+Any message whose token count exceeds `chunkThreshold` (default 8192 tokens) is split into shards at ingestion. Each shard is its own `MessageEntry` with:
 
 - A stable `bodyGroupId` shared with its sibling shards.
 - A `shardIndex` (0-based position within the group) for byte-faithful ordering at render time.
