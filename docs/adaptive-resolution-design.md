@@ -221,7 +221,7 @@ the same shard boundaries.
 - **Unfolded run** of consecutive same-`bodyGroupId` shards at L0 → one composite API message (`joinBodyParts`): the shards' non-text blocks in order, then their text, the byte-faithful concatenation of the shards' text where no `maxMessageTokens` cut applies, since each region cuts a shard at the cap before joining it. The role is the group's role. KV cache preserved across the run.
 - **Folded run** (consecutive shards under the same L_k ancestor) → emitted as a standard Q+A recall pair (one Context Manager question + one summaryParticipant answer carrying the summary text). The same format used for chat summaries elsewhere — consistent agent experience.
 
-A bodyGroup with mixed resolutions therefore renders as multiple alternating entries: raw composite User message → recall pair → raw composite User message → recall pair → … The KV cache breaks at the fold boundaries (where the byte sequence changes anyway), but raw runs between folds stay cache-stable.
+A bodyGroup with mixed resolutions therefore renders as multiple alternating entries: raw composite message → recall pair → raw composite message → recall pair → … The KV cache breaks at the fold boundaries (where the byte sequence changes anyway), but raw runs between folds stay cache-stable.
 
 This was a deliberate departure from rev 2 of this doc, which proposed one composite message with inline `[Section summary (...)]` markers for folded portions. The Q+A format won out because:
 1. The agent's existing experience of "remembered" content is the Q+A format — using the same format inside docs keeps semantics consistent.
@@ -231,7 +231,7 @@ This was a deliberate departure from rev 2 of this doc, which proposed one compo
 ### 3.6.1 BodyGroup rendering algorithm
 
 Within a single bodyGroup, walk shards in source order accumulating "runs":
-- `raw` run = consecutive shards at L0; flushed as one User message with concatenated text.
+- `raw` run = consecutive shards at L0; flushed as one message in the group's role (`joinBodyParts`): the shards' other blocks in stored order, then their text, each shard cut at `maxMessageTokens` first.
 - `summary` run = consecutive shards under the same L_k ancestor; flushed as a Q+A pair (deduped: same ancestor never emits twice).
 
 A run breaks (and the previous run flushes) when:
