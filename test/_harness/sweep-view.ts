@@ -48,7 +48,11 @@ export interface Reading {
   memories: ReadonlySet<number>; twice: readonly number[]; stubbed: ReadonlySet<string>;
 }
 
+const readings = new WeakMap<readonly unknown[], Reading>();
+
 export function read(messages: readonly unknown[]): Reading {
+  const known = readings.get(messages);
+  if (known) return known;
   const texts: string[] = [];
   const called = new Map<string, string>();
   const answered = new Map<string, string>();
@@ -66,7 +70,9 @@ export function read(messages: readonly unknown[]): Reading {
   const stubbed = new Set([...answered].flatMap(([id, content]) => (content.startsWith(STUB) ? [id] : [])));
   const recalled = [...text.matchAll(MEMORY)].map((m) => Number(m[1]));
   const memories = new Set(recalled);
-  return { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
+  const reading = { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
+  readings.set(messages, reading);
+  return reading;
 }
 
 export interface Part { key: string; type: 'text' | 'call' | 'result'; id: string; text: string }

@@ -9,7 +9,7 @@ export interface KnownFailure {
 }
 
 type Mark = 'refused' | 'refused once recalled';
-const say = (tokens: number, mark?: Mark): SweepOp => ({ op: 'say', tokens, ...(mark ? { mark } : {}) });
+export const say = (tokens: number, mark?: Mark): SweepOp => ({ op: 'say', tokens, ...(mark ? { mark } : {}) });
 const together = (calls: number, tokens: number, text: number): SweepOp => ({ op: 'round', calls, apart: false, tokens, text });
 const apart = (calls: number, tokens: number, text: number): SweepOp => ({ op: 'round', calls, apart: true, tokens, text });
 const pin = (back: number): SweepOp => ({ op: 'pin', back });
@@ -17,10 +17,10 @@ const pinHalf = (back: number): SweepOp => ({ op: 'pin', back, alone: true });
 const remove = (back: number): SweepOp => ({ op: 'remove', back });
 const reopen = (head?: number): SweepOp => ({ op: 'reopen', ...(head === undefined ? {} : { head }) });
 const image = (tokens: number, from?: 'a URL' | 'a Responses item'): SweepOp => ({ op: 'image', tokens, ...(from ? { from } : {}) });
-const document = (pages: number, text?: number): SweepOp => ({ op: 'document', pages, ...(text === undefined ? {} : { text }) });
+export const pdf = (text?: number): SweepOp => ({ op: 'file', type: 'document', bytes: 3_000, ...(text === undefined ? {} : { text }) });
 const newTopic: SweepOp = { op: 'new topic' };
 
-const inStore = (mode: string, ops: SweepOp[], settings: Partial<SweepStore> = {}): SweepStore =>
+export const inStore = (mode: string, ops: SweepOp[], settings: Partial<SweepStore> = {}): SweepStore =>
   ({ mode, head: 0, budget: 20_000, calls: 2, sourceOnlyFallback: false, ...settings, ops });
 
 const AUTOBIOGRAPHICAL = /^autobiographical/;
@@ -112,7 +112,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
   },
   {
     issue: '#459', kind: 'old messages are in no chunk: the text of a result given in blocks is not counted', modes: AUTOBIOGRAPHICAL,
-    shownBy: inStore('autobiographical/hierarchical', [document(1, 400), ...Array.from({ length: 6 }, () => say(20)), say(120), say(120)]),
+    shownBy: inStore('autobiographical/hierarchical', [pdf(400), ...Array.from({ length: 6 }, () => say(20)), say(120), say(120)]),
   },
   {
     issue: '#456', kind: 'a merge is held: its request is too long with the head window in it', modes: FOLDING,
@@ -156,7 +156,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/kv-stable', [image(100)]),
   },
   {
-    issue: '#459', kind: 'an image given by URL is priced, and the native formatter leaves it out', modes: EVERY,
+    issue: '#459', kind: 'an image given by URL in a message is priced, and the native formatter leaves it out', modes: EVERY,
     shownBy: inStore('autobiographical/kv-stable', [image(100, 'a URL')]),
   },
   {
@@ -164,12 +164,20 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/kv-stable', [image(400, 'a Responses item')]),
   },
   {
-    issue: '#376', kind: 'a document is priced at 1,000 tokens, whatever it holds', modes: EVERY,
-    shownBy: inStore('autobiographical/kv-stable', [document(1)]),
+    issue: '#376', kind: 'a document, clip or generated image is priced, and nothing of it reaches Anthropic', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [pdf()]),
   },
   {
-    issue: '#376', kind: 'a document is priced at 1,000 tokens, and the Responses API gets its base64 as text', modes: EVERY,
-    shownBy: inStore('autobiographical/kv-stable', [document(1)]),
+    issue: '#376', kind: 'a tool result given in blocks goes to the Responses API as JSON, its base64 included', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [pdf()]),
+  },
+  {
+    issue: '#376', kind: 'media in a message is priced, and nothing of it reaches the Responses API', modes: EVERY,
+    shownBy: inStore('autobiographical/kv-stable', [{ op: 'file', type: 'video', bytes: 3_000, inMessage: true }]),
+  },
+  {
+    issue: '#376', kind: 'a compile fails: the native formatter refuses a document in a message', modes: EVERY, avoided: true,
+    shownBy: inStore('autobiographical/kv-stable', [{ op: 'file', type: 'document', bytes: 3_000, inMessage: true }]),
   },
   {
     issue: '#283', kind: 'a stripped image is priced whole', modes: HIERARCHICAL,
@@ -200,8 +208,12 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('knowledge/hierarchical', [say(600)]),
   },
   {
-    issue: '#459', kind: 'an image or document in a summarizer request is stated by its base64', modes: FOLDING,
+    issue: '#459', kind: 'media in a summarizer request is stated by its base64', modes: FOLDING,
     shownBy: inStore('knowledge/hierarchical', [image(1_600)]),
+  },
+  {
+    issue: '#459', kind: 'a merge request is sent, and no price is recorded for it', modes: FOLDING,
+    shownBy: inStore('knowledge/hierarchical', [say(600), say(600), say(600), say(600)], { calls: 1 }),
   },
   {
     issue: '#457', kind: 'a chunk closes between the shards of a call', modes: ADAPTIVE, avoided: true,

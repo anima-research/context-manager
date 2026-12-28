@@ -1,9 +1,13 @@
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KNOWN_FAILURES } from './_harness/sweep-known-failures.js';
+import type { ContentBlock } from '@animalabs/membrane';
+import { AutobiographicalStrategy, type ContextEntry } from '../src/index.js';
+import type { RenderStats } from '../src/types/index.js';
+import { MessageStore } from '../src/message-store.js';
+import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
 import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
-import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed } from './_harness/sweep.js';
+import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed, type SweepStore } from './_harness/sweep.js';
 import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
@@ -47,8 +51,10 @@ describe('invariant sweep over generated stores', () => {
     assert.ok(ops.some((op) => op.op === 'reopen' && op.head !== undefined));
     assert.ok(ops.some((op) => op.op === 'say' && op.tokens > SUMMARIZER_LIMIT));
     assert.ok(ops.some((op) => op.op === 'pin'));
-    assert.ok(ops.some((op) => op.op === 'image'));
-    assert.ok(ops.some((op) => op.op === 'document'));
+    for (const type of ['document', 'audio', 'generated_image'] as const) assert.ok(ops.some((op) => op.op === 'file' && op.type === type), type);
+    for (const setting of ['inMessage', 'besideImage'] as const) assert.ok(ops.some((op) => op.op === 'file' && op[setting]), setting);
+    for (const from of ['a URL', 'a Responses item', undefined]) assert.ok(ops.some((op) => op.op === 'image' && op.from === from), from);
+    for (const from of ['a URL', undefined]) assert.ok(ops.some((op) => op.op === 'image' && op.inResult && op.from === from), `in a result: ${from}`);
     assert.ok(ops.some((op) => op.op === 'inject' && op.tokens > 0));
     for (const setting of ['envelope', 'combinedRecall', 'liveImages'] as const) {
       assert.equal(new Set(stores.map((store) => Boolean(store[setting]))).size, 2, setting);
@@ -72,4 +78,78 @@ describe('invariant sweep over generated stores', () => {
         `${issue} no longer shows here. If it is fixed, remove its entry from test/_harness/sweep-known-failures.ts; found: ${JSON.stringify(found)}`);
     });
   }
+});
+
+interface Pricing {
+  rsEnd(): RenderStats | null;
+  estimateTokens(content: ContentBlock[]): number;
+  estimateCompressionRequestTokens(request: unknown): number;
+  applyImageStripping(entries: ContextEntry[], ...more: unknown[]): unknown;
+}
+
+describe('the price check of the sweep', () => {
+  const strategy = AutobiographicalStrategy.prototype as unknown as Pricing;
+  const UNEXPLAINED = 'a request costs other than its price';
+  const kindsIn = async (store: SweepStore): Promise<string[]> => (await runStore(store)).found.map((found) => found.kind);
+  const memories = inStore('autobiographical/hierarchical', [say(600), say(600), say(600), say(600)], { combinedRecall: true });
+
+  function totalFromTheFinishedEntries({ mock }: TestContext): void {
+    const { rsEnd, applyImageStripping } = strategy;
+    let finished: ContextEntry[] = [];
+    mock.method(strategy, 'applyImageStripping', function (this: Pricing, entries: ContextEntry[], ...more: unknown[]) {
+      finished = entries;
+      return applyImageStripping.call(this, entries, ...more);
+    });
+    mock.method(strategy, 'rsEnd', function (this: Pricing) {
+      const stats = rsEnd.call(this);
+      if (stats) stats.total.tokens = finished.reduce((sum, { content }) => sum + this.estimateTokens(content), 0);
+      return stats;
+    });
+  }
+
+  const cured = [
+    'a stripped image is priced whole',
+    'a recall pair is priced whole, and the message cap cuts it',
+    'a combined recall pair is counted by its summaries, not as it goes out',
+    'a call or result is priced, and the pairing repair leaves it out',
+    'a stub the pairing repair adds is not priced',
+  ];
+  for (const { kind, shownBy } of KNOWN_FAILURES.filter((known) => cured.includes(known.kind))) {
+    it(`accepts a total taken from the finished entries, which cures: ${kind}`, async (t) => {
+      totalFromTheFinishedEntries(t);
+      const found = await kindsIn(shownBy);
+      assert.ok(!found.includes(kind) && !found.includes(UNEXPLAINED), found.join('; '));
+    });
+  }
+
+  it('catches 500 tokens added to the recalled summaries, where a combined pair is known to be counted wrong', async ({ mock }) => {
+    const { rsEnd } = strategy;
+    mock.method(strategy, 'rsEnd', function (this: Pricing) {
+      const stats = rsEnd.call(this);
+      if (stats && stats.summaries.l1.tokens > 0) for (const tally of [stats.summaries.l1, stats.total]) tally.tokens += 500;
+      return stats;
+    });
+    assert.ok((await kindsIn(memories)).includes(UNEXPLAINED));
+  });
+
+  it('catches a trace that records another estimate than the strategy gives when asked again', async ({ mock }) => {
+    const { estimateCompressionRequestTokens: estimate } = strategy;
+    const recorded = new Set<string>();
+    mock.method(strategy, 'estimateCompressionRequestTokens', function (this: Pricing, request: unknown) {
+      const json = JSON.stringify(request);
+      const isAskedAgain = recorded.has(json);
+      recorded.add(json);
+      return estimate.call(this, request) + (isAskedAgain ? 0 : 500);
+    });
+    assert.ok((await kindsIn(memories)).includes(UNEXPLAINED));
+  });
+
+  it('catches a document priced by its pages, as long as no adapter sends one', async ({ mock }) => {
+    const store = MessageStore.prototype as unknown as { computeBlockTokensRaw(block: ContentBlock): number };
+    const { computeBlockTokensRaw: price } = store;
+    mock.method(store, 'computeBlockTokensRaw', function (this: MessageStore, block: ContentBlock) {
+      return block.type === 'document' ? 3_100 : price.call(this, block);
+    });
+    assert.ok((await kindsIn(inStore('autobiographical/kv-stable', [pdf()]))).includes(UNEXPLAINED));
+  });
 });

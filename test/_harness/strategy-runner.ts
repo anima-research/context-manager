@@ -23,7 +23,8 @@
  * one piece of scaffolding serves both consumers.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -65,7 +66,9 @@ export interface CompressionCallRecord {
 export interface WatchedCall extends CompressionCallRecord {
   request: ProviderRequest;
   refused: boolean;
-  /** The strategy's own estimate of this request, as its attempt trace states it. */
+  /** The request as the strategy handed it to membrane, before any formatter. */
+  asked: NormalizedRequest;
+  /** The `estimatedTokens` the strategy recorded for this request in its attempt trace, under `recordTraces`. A merge has no trace. */
   statedTokens: number | null;
   windows: Windows | null;
   snapshot: StrategySnapshot;
@@ -150,6 +153,8 @@ export interface HarnessOptions {
   callsPerStep?: number;
   onTurn?: (turn: WatchedTurn) => void;
   storeRoot?: string;
+  /** Read each compression call's attempt trace from the strategy's own compression log. */
+  recordTraces?: boolean;
   /**
    * Custom system prompt for agent turns. The harness discriminates agent
    * calls from compression calls by `AGENT_SENTINEL` in the system prompt,
@@ -195,7 +200,6 @@ interface StrategyInternals {
   getHeadWindowStartIndex(store: MessageStoreView): number;
   getHeadWindowEnd(store: MessageStoreView): number;
   getRecentWindowStart(store: MessageStoreView): number;
-  estimateCompressionRequestTokens(request: NormalizedRequest): number;
 }
 
 const QUIET_TICKS = 3;
@@ -272,8 +276,20 @@ export function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
 const viewOf = (cm: ContextManager): MessageStoreView =>
   (cm as unknown as { messageStore: { createView(): MessageStoreView } }).messageStore.createView();
 
-const statedFor = (strategy: ContextStrategy, request: NormalizedRequest | null): number | null =>
-  (request && (strategy as unknown as Partial<StrategyInternals>).estimateCompressionRequestTokens?.(request)) ?? null;
+const LOG_SETTING = 'CONTEXT_MANAGER_COMPRESSION_LOG';
+
+/** Gives each call the estimate of the trace that names its request, and empties the log for the next turn. */
+function takeTraces(log: string, calls: readonly WatchedCall[]): void {
+  if (!existsSync(log)) return;
+  const stated = new Map<string, number>();
+  for (const line of readFileSync(log, 'utf8').split('\n')) {
+    if (!line.includes('"compression:attempt"')) continue;
+    const { requestHash, estimatedTokens } = (JSON.parse(line) as { metadata: { requestHash: string; estimatedTokens: number } }).metadata;
+    stated.set(requestHash, estimatedTokens);
+  }
+  rmSync(log);
+  for (const call of calls) call.statedTokens = stated.get(createHash('sha256').update(JSON.stringify(call.asked)).digest('hex')) ?? null;
+}
 
 function windowsOf(strategy: ContextStrategy, view: MessageStoreView): Windows | null {
   const s = strategy as unknown as Partial<StrategyInternals>;
@@ -291,6 +307,9 @@ export async function runStrategyOnWorkload(
     join(opts.storeRoot ?? tmpdir(), `cm-harness-${label.replace(/[^a-z0-9]/gi, '_')}-`),
   );
   const tmpPath = join(tmpRoot, 'store.chronicle');
+  const traceLog = join(tmpRoot, 'compression.jsonl');
+  const logBefore = process.env[LOG_SETTING];
+  if (opts.recordTraces) process.env[LOG_SETTING] = traceLog;
 
   let totalCompressions = 0;
   let callsThisTurn: CompressionCallRecord[] = [];
@@ -322,7 +341,8 @@ export async function runStrategyOnWorkload(
         ...record,
         request: req,
         refused: false,
-        statedTokens: statedFor(strategy, summarizer.asked),
+        asked: summarizer.asked!,
+        statedTokens: null,
         windows: cm && windowsOf(strategy, viewOf(cm)),
         snapshot: snapshotStrategy(strategy),
       };
@@ -488,6 +508,7 @@ export async function runStrategyOnWorkload(
       }
 
       const snapshot = snapshotStrategy(strategy);
+      if (opts.recordTraces) takeTraces(traceLog, watchedCalls);
       const record: TurnRecord = {
         turnIndex: i,
         rawRequest: rawReq,
@@ -538,6 +559,8 @@ export async function runStrategyOnWorkload(
       compileErrors,
     };
   } finally {
+    if (logBefore === undefined) delete process.env[LOG_SETTING];
+    else process.env[LOG_SETTING] = logBefore;
     if (cm) {
       try {
         cm.close();

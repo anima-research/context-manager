@@ -262,6 +262,7 @@ function refusedCompile(view: StoreView): Violation[] {
       : summaryIds.some((id) => hasHeadInside(view, id)) ? 'the head window starts inside a summary, and every compile is refused' : 'a compile is refused over the summary tree');
     return [...new Set(causes)].flatMap(as);
   }
+  if (compileError.startsWith('NativeFormatter: unsupported media')) return as('a compile fails: the native formatter refuses a document in a message');
   if (name !== 'OverBudgetError' && name !== 'UncoveredDropError') return as(`a compile fails: ${name ?? 'the request is malformed'}`);
   const room = view.store.budget - RESERVE;
   if (!windows) {

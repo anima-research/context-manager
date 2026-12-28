@@ -33,9 +33,11 @@ export type SweepOp =
   | { op: 'remove'; back: number }
   | { op: 'reopen'; head?: number; model?: string }
   | { op: 'new topic' }
-  | { op: 'image'; tokens: number; from?: 'a URL' | 'a Responses item' }
-  | { op: 'document'; pages: number; text?: number }
+  | { op: 'image'; tokens: number; from?: 'a URL' | 'a Responses item'; inResult?: boolean }
+  | { op: 'file'; type: FileType; bytes: number; text?: number; inMessage?: boolean; besideImage?: boolean }
   | { op: 'inject'; tokens: number };
+
+type FileType = 'document' | 'audio' | 'video' | 'generated_image';
 
 export interface SweepStore {
   mode: string;
@@ -97,13 +99,17 @@ export function generateStore(seed: number, mode: string): SweepStore {
 
 /** Drawn apart from the ops above, so a seed keeps the messages it had before these. */
 function withExtras(seed: number, store: SweepStore): SweepStore {
-  const rng = new RNG(seed * 7_919);
+  const rng = new RNG(seed * 184_989);
   const below = (n: number): number => Math.floor(rng.next() * n);
   const often = (p: number): boolean => rng.next() < p;
   const extra = (): SweepOp => {
     const at = store.budget > SUMMARIZER_LIMIT ? rng.next() : 1;
-    if (at < 0.6) return { op: 'image', tokens: 60 + below(1_600), ...(often(0.15) ? { from: 'a URL' } : often(0.15) ? { from: 'a Responses item' } : {}) };
-    if (at < 0.75) return { op: 'document', pages: 1 + below(3) };
+    if (at < 0.5) return { op: 'image', tokens: 60 + below(1_600), ...(often(0.3) ? { inResult: true } : often(0.2) ? { from: 'a Responses item' } : {}), ...(often(0.2) ? { from: 'a URL' } : {}) };
+    if (at < 0.75) {
+      const type = (['document', 'document', 'audio', 'video', 'generated_image'] as const)[below(5)]!;
+      const inMessage = (type === 'video' || type === 'generated_image') && often(0.5);
+      return { op: 'file', type, bytes: 1_000 + below(6_000), ...(inMessage ? { inMessage } : often(0.4) ? { besideImage: true } : {}) };
+    }
     return { op: 'inject', tokens: often(0.2) ? 0 : 20 + below(80) };
   };
   const ops = store.ops.flatMap((op) => (often(0.15) ? [extra(), op] : [op]));
@@ -125,10 +131,11 @@ function imageOf(tokens: number, from: 'a URL' | 'a Responses item' | undefined,
   return { type: 'image', source: { type: 'base64', mediaType: 'image/png', data }, tokenEstimate: tokens };
 }
 
-/** 3,000 bytes a page, which is a small PDF. */
-const PAGE = '<< /Type /Page >>\n'.padEnd(3_000, '%');
-const documentOf = (pages: number): ContentBlock =>
-  ({ type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: Buffer.from(`%PDF-1.4\n${PAGE.repeat(pages)}`).toString('base64') } });
+const FILE_KINDS: Record<Exclude<FileType, 'generated_image'>, string> = { document: 'application/pdf', audio: 'audio/wav', video: 'video/mp4' };
+function fileOf(type: FileType, bytes: number): ContentBlock {
+  const data = Buffer.from('%PDF-1.4\n'.padEnd(bytes, '%')).toString('base64');
+  return type === 'generated_image' ? { type, data, mimeType: 'image/png' } : { type, source: { type: 'base64', mediaType: FILE_KINDS[type], data } };
+}
 
 function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
   let messages = 0;
@@ -139,6 +146,14 @@ function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
     return `${mark} ${Array.from({ length: Math.max(1, Math.round(tokens / 2)) }, (_, i) => `m${message}.${i}`).join(' ')}`.trim();
   };
   let injections: ContextInjection[] | undefined;
+  const inResult = (content: ContentBlock[]): WorkloadStep[] => {
+    speaker = 'User';
+    const id = `call_${calls++}`;
+    return [
+      { participant: 'Claude', callOpen: true, content: [{ type: 'text', text: words(10) }, { type: 'tool_use', id, name: 'fake_tool', input: { q: calls } }] },
+      { participant: 'User', content: [{ type: 'tool_result', toolUseId: id, content }] },
+    ];
+  };
   const stepsOf = (op: SweepOp): WorkloadStep[] => {
     switch (op.op) {
       case 'say': {
@@ -181,15 +196,14 @@ function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
       case 'new topic':
         return [{ act: (manager) => isResettable(manager) ? manager.resetHeadWindow(words(20)) : undefined }];
       case 'image':
+        if (op.inResult) return inResult([{ type: 'text', text: words(10) }, imageOf(op.tokens, op.from, messages)]);
         speaker = op.from === 'a Responses item' ? 'Claude' : 'User';
         return [{ participant: speaker, content: [{ type: 'text', text: words(10) }, imageOf(op.tokens, op.from, messages)] }];
-      case 'document': {
+      case 'file': {
+        const content: ContentBlock[] = [{ type: 'text', text: words(op.text ?? 10) }, fileOf(op.type, op.bytes)];
+        if (!op.inMessage) return inResult([...content, ...(op.besideImage ? [imageOf(400, undefined, messages)] : [])]);
         speaker = 'User';
-        const id = `call_${calls++}`;
-        return [
-          { participant: 'Claude', callOpen: true, content: [{ type: 'text', text: words(10) }, { type: 'tool_use', id, name: 'fake_tool', input: { q: calls } }] },
-          { participant: 'User', content: [{ type: 'tool_result', toolUseId: id, content: [{ type: 'text', text: words(op.text ?? 10) }, documentOf(op.pages)] }] },
-        ];
+        return [{ participant: speaker, content }];
       }
       case 'inject':
         injections = op.tokens === 0 ? undefined : [{ namespace: 'sweep', position: 'afterUser', content: [{ type: 'text', text: `injected ${'aside '.repeat(op.tokens / 2)}` }] }];
@@ -280,7 +294,7 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
     make,
     workload,
     {
-      compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT,
+      compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT, recordTraces: true,
       compileBudget: { maxTokens: store.budget, reserveForResponse: RESERVE },
       compileOptions: { requestOverhead: { system: AGENT_SYSTEM_PROMPT } },
       onTurn: (turn) => {
