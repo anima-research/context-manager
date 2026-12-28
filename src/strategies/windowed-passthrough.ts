@@ -51,7 +51,9 @@ export interface WindowedPassthroughOptions {
    * window once a host presents rows (retractRows, or a removal), which
    * changes the prefix from that row on, a message edited
    * (ContextManager.editMessage), which changes the bytes at its place,
-   * and an image the live-image
+   * a tool result stored for a call before the window's start, which moves
+   * the start back to that call or earlier (see Tool pairs in the class
+   * doc), and an image the live-image
    * policy strips once it is past its limits (`maxLiveImages`,
    * `imageStripDepthTokens`, `maxLiveImageBytes`, below), which changes
    * the bytes at that image's place — and the strategy
@@ -149,7 +151,9 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * **Sequence or ordinal.** In legacy mode, until the window is written down
  * on the branch (a host's first presentRows, or a retractRows that names a
  * row), the window is the record, in record order, and the anchor is
- * a sequence: the window is every row stored at it or after. Once rows are
+ * a sequence: the window is every row stored at it or after (and the rows
+ * back to the calls its tool results answer, here and below: see Tool
+ * pairs). Once rows are
  * presented, the window is the agent's window index, in the order rows
  * were presented, and the anchor is an index ordinal (agent-framework
  * #291): the window is the row at it and every row presented after it. An
@@ -179,7 +183,9 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * (cleanStarts): a host's anchor on a result, a slot an earlier release
  * wrote there, or a result stored after the anchor for a call before it
  * brings the call and the rows between in. The anchor itself isn't moved,
- * so getAnchor() and getAnchorOrdinal() still name it. A re-anchor starts
+ * so getAnchor() and getAnchorOrdinal() still name it, and a result stored
+ * later for a call before the window can move the window's start back with
+ * no move of the anchor, which costs one prefix miss. A re-anchor starts
  * only where every result's call is in the window, so a call and its result
  * across its cut go in or out together.
  *
@@ -420,6 +426,12 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * same sequence: the slot records such a move (`moved`), so a restart
    * converts it too.
    *
+   * The window can start before the anchor, at the call a tool result in it
+   * answers (see Tool pairs in the class doc), so the anchor is no bound on
+   * what is sent: a result stored after `sequence` brings in a call stored
+   * before it, and every row between. What follows is the window but for
+   * those rows.
+   *
    * While the window is the record, the window is every row stored at
    * `sequence` or after. Once the manager presents rows on the branch, the
    * sequence is converted here, at the call, to an index ordinal: that of
@@ -461,7 +473,8 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   /**
    * Move the window start to an index ordinal and persist it, on a branch
    * where the manager presents rows: the window is then the row at
-   * `ordinal` and every row presented after it. For a host that keeps its
+   * `ordinal` and every row presented after it, and the rows back to the
+   * calls its tool results answer, as for setAnchor. For a host that keeps its
    * places in the window by ordinal (`ContextManager.indexLength()` at a
    * tune-out's start, say). The ordinal is persisted with the sequence of
    * the first row in the window at it or after, or the store's current

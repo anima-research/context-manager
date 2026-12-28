@@ -158,13 +158,14 @@ export function cleanStarts(messages: ReadonlyArray<{ content: readonly ContentB
  * `tool_result` that answers no call before it goes, its raw form given up
  * and an emptied message given the same placeholder. Each message the strip
  * leaves whole comes back as itself, and one it changes as a plain object
- * with its own fields and the new content. Where it changes none, it
+ * with its own fields and the new content, so a message comes back typed with
+ * any content block, whatever its own type allowed. Where it changes none, it
  * returns `messages` itself. A message stored with no blocks is left whole.
  */
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],
   options: { keepCalls: true },
-): readonly T[];
+): ReadonlyArray<Omit<T, 'content'> & { content: ContentBlock[] }>;
 // Last, since Parameters<> and ReturnType<> read the last overload: the one-argument form stays what they give.
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],

@@ -30,7 +30,7 @@ export class PassthroughStrategy implements ContextStrategy {
    * but for its system changes, and when those alone, or those and the
    * newest conversation message, can't fit, a committing select refuses with
    * OverBudgetError. It refuses the same way without changes where the newest
-   * message holds a tool result that doesn't fit with its call.
+   * message answers a call in an earlier message and the two don't fit.
    */
   readonly renderedForms = ['raw', 'omitted'] as const;
 
@@ -100,8 +100,9 @@ export class PassthroughStrategy implements ContextStrategy {
    * budget refusal, which a newer conversation message that fits clears
    * while they leave room, unless a tool result in it answers a call in what
    * was refused. Without changes, it refuses only where the newest message
-   * holds a tool result whose call is before it: the two don't fit together,
-   * and the result doesn't go out alone. Any other newest message that
+   * holds a tool result whose call is in an earlier message: the two don't fit
+   * together, the result doesn't go out alone, and a request with no message
+   * fails at the provider for a reason that doesn't name the budget. Any other newest message that
    * doesn't fit leaves a request with no message. Where a change can go in a
    * request is membrane's to say (after a user turn): this strategy can't
    * tell a user participant from another, and membrane refuses a request

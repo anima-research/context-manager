@@ -268,6 +268,14 @@ describe('stripUnpairedToolBlocks with keepCalls', () => {
     assert.equal(out[1], empty);
   });
 
+  it('types the content it gives back as any block, since the placeholder can stand where a result was', () => {
+    const out = stripUnpairedToolBlocks([{ participant: 'user', content: [{ type: 'tool_result' as const, toolUseId: 'Z', content: 'res' }] }], { keepCalls: true });
+    const block = out[0]!.content[0]!;
+    // @ts-expect-error: a block that isn't known to be a result has no toolUseId.
+    assert.equal(block.toolUseId, undefined);
+    assert.equal(block.type, 'text');
+  });
+
   it('releases a raw form a removed result shared with one that stays', () => {
     const raw = '<function_results>both</function_results>';
     const out = stripUnpairedToolBlocks([{ participant: 'agent', content: [u('A')] }, { participant: 'user', content: [r('Z', raw), r('A', raw)] }], { keepCalls: true });

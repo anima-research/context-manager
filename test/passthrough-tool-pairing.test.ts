@@ -412,7 +412,7 @@ describe('passthrough strategies send no tool result without its call', () => {
           return true;
         });
         const preview = await cm.compile(tight, undefined, { dryRun: true });
-        assert.deepEqual(preview.messages, [], 'a dry compile refuses nothing');
+        assert.deepEqual(preview.messages, [], 'a dry compile skips the refusal');
         cm.addMessage('User', [text('go on')]);
         assert.deepEqual(shape((await cm.compile(tight)).messages), ['User: go on']);
       } finally {
