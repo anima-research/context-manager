@@ -106,7 +106,7 @@ function workloadOf(ops: readonly SweepOp[]): WorkloadStep[] {
           participant: 'Claude', callOpen: true,
           content: [
             { type: 'text', text: words(op.text) },
-            ...ids.map((id): ContentBlock => ({ type: 'tool_use', id, name: 'fake_tool', input: {} })),
+            ...ids.map((id): ContentBlock => ({ type: 'tool_use', id, name: 'fake_tool', input: { q: Number(id.slice('call_'.length)) } })),
           ],
         };
         const results = ids.map((id): ContentBlock => ({ type: 'tool_result', toolUseId: id, content: words(op.tokens) }));

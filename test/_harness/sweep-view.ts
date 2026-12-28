@@ -8,7 +8,7 @@ export const CHUNK_TOKENS = 200;
 export const RECENT_TOKENS = 300;
 export const RESERVE = 200;
 const CHUNK_ROWS = 4;
-const CALL_TOKENS = 21;
+const CALL_TOKENS = 22;
 export const sizeOf = (value: unknown): number => Math.ceil(JSON.stringify(value).length / 4);
 export const isRefusable = (value: unknown): boolean => JSON.stringify(value).includes(REFUSED);
 
@@ -16,7 +16,7 @@ const MEMORY = /\bkept-(\d+)\b[^]*?\bend-\1\b/g;
 export const memoryText = (call: number, extra: string): string => `kept-${call} ${extra} ${'remembered '.repeat(12)}end-${call}`;
 export const memoryIn = (text: string): number => Number(text.match(/\bkept-(\d+)\b/)?.[1] ?? 0);
 
-interface Block { type: string; text?: string; id?: string; tool_use_id?: string; content?: unknown }
+interface Block { type: string; text?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; content?: unknown }
 
 const blocksOf = (message: unknown): Block[] => {
   const { content } = message as { content: string | Block[] };
@@ -35,32 +35,39 @@ export function askedPart({ inputMessages }: CompressionCallRecord): unknown[] |
   return [{ content: [{ type: 'text', text: blocks[from]!.text!.split(ASKED)[1] }, ...blocks.slice(from + 1)] }, ...inputMessages.slice(at + 1)];
 }
 
+const callText = ({ name, input }: Pick<Block, 'name' | 'input'>): string => JSON.stringify([name, input]);
+
 const STUB = "[this call's result isn't shown in this context";
 
-export interface Reading { text: string; words: ReadonlySet<string>; answered: ReadonlyMap<string, string>; memories: ReadonlySet<number>; stubbed: ReadonlySet<string> }
+export interface Reading {
+  text: string; words: ReadonlySet<string>; called: ReadonlyMap<string, string>; answered: ReadonlyMap<string, string>;
+  memories: ReadonlySet<number>; stubbed: ReadonlySet<string>;
+}
 
 export function read(messages: readonly unknown[]): Reading {
   const texts: string[] = [];
+  const called = new Map<string, string>();
   const answered = new Map<string, string>();
   let open = new Set<string>();
   for (const message of messages) {
     const blocks = blocksOf(message);
     for (const b of blocks) {
       if (b.type === 'text') texts.push(b.text!);
+      if (b.type === 'tool_use') called.set(b.id!, callText(b));
       if (b.type === 'tool_result' && open.has(b.tool_use_id!)) answered.set(b.tool_use_id!, textOf(b.content));
     }
     open = new Set(blocks.flatMap((b) => (b.type === 'tool_use' ? [b.id!] : [])));
   }
   const text = texts.join('\n');
   const stubbed = new Set([...answered].flatMap(([id, content]) => (content.startsWith(STUB) ? [id] : [])));
-  return { text, words: new Set(text.split(/\s+/)), answered, stubbed, memories: new Set([...text.matchAll(MEMORY)].map((m) => Number(m[1]))) };
+  return { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories: new Set([...text.matchAll(MEMORY)].map((m) => Number(m[1]))) };
 }
 
 export interface Part { key: string; type: 'text' | 'call' | 'result'; id: string; text: string }
 export type Shown = 'raw' | 'folded' | 'absent' | 'cut';
 
-export function shownRaw({ type, id, text }: Part, { text: sent, words, answered }: Reading): Shown {
-  if (type === 'call') return answered.has(id) ? 'raw' : 'absent';
+export function shownRaw({ type, id, text }: Part, { text: sent, words, called, answered }: Reading): Shown {
+  if (type === 'call') return !answered.has(id) ? 'absent' : called.get(id) === text ? 'raw' : 'cut';
   const answer = type === 'result' ? answered.get(id) : undefined;
   if (answer === undefined && !words.has(text.trimStart().split(/\s/, 1)[0]!)) return 'absent';
   if ((answer ?? sent).includes(text)) return 'raw';
@@ -75,7 +82,7 @@ export function partsOf(row: StoredMessage): Part[] {
   const parts = row.content.flatMap((b, i): Part[] => {
     const part = (type: Part['type'], id: string, text: string): Part[] => [{ key: `${row.id} ${type} ${id}`, type, id, text }];
     if (b.type === 'text') return b.text.trim() ? part('text', String(i), b.text) : [];
-    if (b.type === 'tool_use') return part('call', b.id, '');
+    if (b.type === 'tool_use') return part('call', b.id, callText(b));
     return b.type === 'tool_result' ? part('result', b.toolUseId, textOf(b.content)) : [];
   });
   partsByRow.set(row, parts);

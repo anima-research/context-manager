@@ -105,7 +105,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
   {
     issue: '#456', kind: 'a merge is held: its request is too long with the head window in it', modes: FOLDING,
     shownBy: inStore('knowledge/hierarchical', [
-      apart(3, 20, 26), newTopic, say(79, 'refused once recalled'), say(29), say(40), say(44), newTopic, say(8_500),
+      apart(3, 20, 17), newTopic, say(79, 'refused once recalled'), say(29), say(40), say(44), newTopic, say(8_500),
       say(27), say(34), say(30), say(50), say(23), together(1, 63, 23), reopen(300), say(77),
     ], { sourceOnlyFallback: true }),
   },
