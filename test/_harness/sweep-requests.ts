@@ -7,6 +7,7 @@ import {
 } from './sweep-view.js';
 
 const PAIR_TOKENS = 35;
+const sum = (tokens: readonly number[]): number => tokens.reduce((total, t) => total + t, 0);
 
 interface Request extends Reading { by: string; windows: Windows | null; owners: ReadonlyMap<string, string> }
 
@@ -112,13 +113,13 @@ function windowRequest(view: StoreView, request: Request): Violation[] {
   const cut = unitOf.get(stored[start]!);
   const isCut = cut !== undefined && cut.rows[0] !== stored[start];
   const lost = stored.slice(start).filter((r) => !(isCut && cut.rows.includes(r)) && partsOf(r).some((p) => shownRaw(p, request) !== 'raw'));
-  const fits = view.store.mode === 'passthrough' && start > 0
-    && storedTokens.slice(start - 1).reduce((sum, t) => sum + t, 0) <= view.store.budget - RESERVE;
+  const firstOf = (at: number): number => stored.indexOf(unitOf.get(stored[at]!)?.rows[0] ?? stored[at]!);
+  const fits = view.store.mode === 'passthrough' && start > 0 && sum(storedTokens.slice(firstOf(start - 1))) <= view.store.budget - RESERVE;
   const as = (kind: string, detail: string): Violation => ({ tracker: '#457', kind, detail: `compile: starts at ${stored[start]?.id}; ${detail}` });
   return [
     ...(isCut ? [as('the window starts inside a call and its results', `call ${cut.rows[0]!.id}`)] : []),
     ...(lost.length > 0 ? [as('a message is left out or cut', idsOf(lost))] : []),
-    ...(fits ? [as('a message that fits is left out', stored[start - 1]!.id)] : []),
+    ...(fits ? [as('messages that fit are left out', idsOf(stored.slice(firstOf(start - 1), start)))] : []),
   ];
 }
 
@@ -180,7 +181,7 @@ function hasHeadInside(view: StoreView, id: string): boolean {
 }
 
 function refusedCompile(view: StoreView): Violation[] {
-  const { turn: { compileThrew, compileError, stored, storedTokens, windows } } = view.now;
+  const { turn: { compileThrew, compileError, stored, storedTokens, windows }, unitOf } = view.now;
   if (compileError === undefined) return [];
   const { name, issues } = (compileThrew ?? {}) as { name?: string; issues?: Array<{ summaryIds: string[] }> };
   const as = (kind: string): Violation[] => [{ tracker: '#457', kind, detail: compileError }];
@@ -191,9 +192,12 @@ function refusedCompile(view: StoreView): Violation[] {
   }
   if (name !== 'OverBudgetError' && name !== 'UncoveredDropError') return as(`a compile fails: ${name ?? 'the request is malformed'}`);
   const room = view.store.budget - RESERVE;
-  if (!windows) return storedTokens.at(-1)! > room ? [] : as('a compile is refused though its newest message fits');
+  if (!windows) {
+    const newest = stored.indexOf(unitOf.get(stored.at(-1)!)?.rows[0] ?? stored.at(-1)!);
+    return sum(storedTokens.slice(newest)) > room ? [] : as('a compile is refused though its newest message, or call with its results, fits');
+  }
   let start = stored.length;
-  for (let sum = 0; start > 0 && (sum += storedTokens[start - 1]!) <= RECENT_TOKENS;) start--;
+  for (let tokens = 0; start > 0 && (tokens += storedTokens[start - 1]!) <= RECENT_TOKENS;) start--;
   if (leastTokens(view, Math.min(start, windows.recentStart)) > room) return [];
   const amongResults = (at: number): boolean => has(stored[at], 'result') && has(stored[at - 1], 'result');
   if (windows.headEnd > windows.recentStart ? has(stored[windows.headEnd], 'result') : windows.recentStart === start - 1 && amongResults(start)) {
