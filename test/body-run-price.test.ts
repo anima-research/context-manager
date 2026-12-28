@@ -199,6 +199,7 @@ describe("a body's raw shards, joined into one text block, are counted as the sh
       await o.close();
     }
   });
+
   it('raw in the adaptive middle, with a plan that reports less than it holds: the run\'s own check refuses the compile', async () => {
     class UnderReportingPlan extends AutobiographicalStrategy {
       protected override buildPicker(

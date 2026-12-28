@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, OverBudgetError } from '../src/index.js';
 import type { StoredMessage } from '../src/types/index.js';
-import { call, image, long, open, result, sum, text, thinking, type Kind, type Layout } from './body-parts-harness.js';
+import { call, image, long, open, result, sum, text, thinking, type Kind } from './body-parts-harness.js';
 
 const BIG = { maxTokens: 1_000_000, reserveForResponse: 0 };
 const KINDS: Kind[] = ['adaptive', 'kv-unified'];
-const LAYOUTS: Layout[] = ['old'];
 const STUB = "this call's result isn't shown";
 
 type Sent = { participant: string; content: ContentBlock[] };
@@ -26,8 +25,8 @@ const nonTextFirst = (m: Sent): boolean => {
   return firstText < 0 || m.content.slice(firstText).every((b) => b.type === 'text');
 };
 
-async function story(layout: Layout, kind: Kind, config: Record<string, unknown> = {}) {
-  const o = await open({ layout, kind, config: { headWindowTokens: 0, recentWindowTokens: 1_000_000, ...config } });
+async function story(kind: Kind, config: Record<string, unknown> = {}) {
+  const o = await open({ kind, config: { headWindowTokens: 0, recentWindowTokens: 1_000_000, ...config } });
   o.add('u', [text('intro')]);
   const reply = o.add('a', [thinking('THINK-REPLY'), text(long('REPLY')), call('call-1')]);
   const [res] = o.add('u', [result('call-1', 'RESULT-MARK what the tool said')]);
@@ -40,7 +39,7 @@ async function story(layout: Layout, kind: Kind, config: Record<string, unknown>
 
 const PLACES: Record<string, {
   set: (s: Awaited<ReturnType<typeof story>>) => void;
-  premise: (s: Awaited<ReturnType<typeof story>>, layout: Layout) => string | undefined;
+  premise: (s: Awaited<ReturnType<typeof story>>) => string | undefined;
 }> = {
   'in the head window': {
     set: (s) => s.strategy.set({ headWindowTokens: 10_000_000, recentWindowTokens: 300 }),
@@ -58,62 +57,56 @@ const PLACES: Record<string, {
 
 describe("a message stored in parts goes out with every block it was stored with, wherever its parts render", () => {
   for (const kind of KINDS) {
-    for (const layout of LAYOUTS) {
-      for (const [place, { set, premise }] of Object.entries(PLACES)) {
-        it(`${kind}, stored as ${layout === 'new' ? 'ingress stores it now' : 'ingress stored it before'}, ${place}`, async () => {
-          const s = await story(layout, kind);
-          try {
-            const parts = s.all();
-            const first = parts[s.reply[0]!]!.content.map((b) => b.type);
-            const last = parts[s.reply.at(-1)!]!.content.map((b) => b.type);
-            assert.ok(s.reply.length >= 6, `premise: the reply is stored in ${s.reply.length} parts`);
-            assert.deepEqual([first, last], layout === 'new'
-              ? [['text'], ['text', 'thinking', 'tool_use']]
-              : [['text', 'thinking', 'tool_use'], ['text']], 'premise: where the reply\'s blocks are stored');
-            set(s);
-            assert.equal(premise(s, layout), undefined, 'premise: where the parts render');
+    for (const [place, { set, premise }] of Object.entries(PLACES)) {
+      it(`${kind}, ${place}`, async () => {
+        const s = await story(kind);
+        try {
+          const parts = s.all();
+          const first = parts[s.reply[0]!]!.content.map((b) => b.type);
+          const last = parts[s.reply.at(-1)!]!.content.map((b) => b.type);
+          assert.ok(s.reply.length >= 6, `premise: the reply is stored in ${s.reply.length} parts`);
+          assert.deepEqual([first, last], [['text', 'thinking', 'tool_use'], ['text']], 'premise: the reply\'s other blocks are stored on its first part');
+          set(s);
+          assert.equal(premise(s), undefined, 'premise: where the parts render');
 
-            const sent = (await s.manager.compile(BIG)).messages as Sent[];
-            assert.equal(blocks(sent, (b) => b.type === 'thinking').length, 1, 'the reply\'s thinking goes out once');
-            assert.equal(blocks(sent, isCall('call-1')).length, 1, 'its call goes out once');
-            const at = sent.findIndex((m) => m.content.some(isCall('call-1')));
-            const answer = sent[at + 1]?.content.find(isResult('call-1')) as { content?: unknown } | undefined;
-            assert.equal(answer?.content, 'RESULT-MARK what the tool said', 'the call\'s own result goes out right after it');
-            assert.ok(!JSON.stringify(sent).includes(STUB), 'no stub stands in for the result');
-            assert.equal(images(sent, 'AAAA'), 1, 'the document\'s image goes out once');
-            assert.ok(allText(sent).includes(long('REPLY')) && allText(sent).includes(long('DOC')), 'each text goes out whole, in order');
-            for (const m of sent.filter((m) => textOf(m).includes('lorem'))) {
-              assert.ok(nonTextFirst(m), `a joined entry sends its other blocks ahead of its text: ${m.content.map((b) => b.type)}`);
-            }
-          } finally {
-            await s.close();
+          const sent = (await s.manager.compile(BIG)).messages as Sent[];
+          assert.equal(blocks(sent, (b) => b.type === 'thinking').length, 1, 'the reply\'s thinking goes out once');
+          assert.equal(blocks(sent, isCall('call-1')).length, 1, 'its call goes out once');
+          const at = sent.findIndex((m) => m.content.some(isCall('call-1')));
+          const answer = sent[at + 1]?.content.find(isResult('call-1')) as { content?: unknown } | undefined;
+          assert.equal(answer?.content, 'RESULT-MARK what the tool said', 'the call\'s own result goes out right after it');
+          assert.ok(!JSON.stringify(sent).includes(STUB), 'no stub stands in for the result');
+          assert.equal(images(sent, 'AAAA'), 1, 'the document\'s image goes out once');
+          assert.ok(allText(sent).includes(long('REPLY')) && allText(sent).includes(long('DOC')), 'each text goes out whole, in order');
+          for (const m of sent.filter((m) => textOf(m).includes('lorem'))) {
+            assert.ok(nonTextFirst(m), `a joined entry sends its other blocks ahead of its text: ${m.content.map((b) => b.type)}`);
           }
-        });
-      }
+        } finally {
+          await s.close();
+        }
+      });
     }
   }
 });
 
 describe('raw in the adaptive middle, a body with thinking, a call and an image is priced as every part it sends', () => {
-  for (const layout of LAYOUTS) {
-    it(`stored as ${layout === 'new' ? 'ingress stores it now' : 'ingress stored it before'}: the plan, the emission and the render stats count every part, and a budget of that sends it all where one less is refused`, async () => {
-      const s = await story(layout, 'adaptive', { headWindowTokens: 0, recentWindowTokens: 300 });
-      try {
-        assert.ok(s.strategy.recentStart(s.view()) > s.doc.at(-1)!, 'premise: the bodies render in the middle');
-        const parts = sum(s.estimates(), 0);
-        const compiled = await s.manager.compile(BIG);
-        assert.equal(images(compiled.messages as Sent[], 'AAAA'), 1, 'premise: the middle sends the image');
-        const stats = s.manager.getRenderStats()!;
-        const { planned, actual } = stats.planVsActual!;
-        assert.deepEqual([planned, actual, stats.total.tokens], [parts, parts, parts],
-          `planned ${planned}, emitted ${actual}, render stats ${stats.total.tokens}, every part ${parts}`);
-        await s.manager.compile({ maxTokens: parts, reserveForResponse: 0 });
-        await assert.rejects(s.manager.compile({ maxTokens: parts - 1, reserveForResponse: 0 }), OverBudgetError);
-      } finally {
-        await s.close();
-      }
-    });
-  }
+  it('the plan, the emission and the render stats count every part, and a budget of that sends it all where one less is refused', async () => {
+    const s = await story('adaptive', { headWindowTokens: 0, recentWindowTokens: 300 });
+    try {
+      assert.ok(s.strategy.recentStart(s.view()) > s.doc.at(-1)!, 'premise: the bodies render in the middle');
+      const parts = sum(s.estimates(), 0);
+      const compiled = await s.manager.compile(BIG);
+      assert.equal(images(compiled.messages as Sent[], 'AAAA'), 1, 'premise: the middle sends the image');
+      const stats = s.manager.getRenderStats()!;
+      const { planned, actual } = stats.planVsActual!;
+      assert.deepEqual([planned, actual, stats.total.tokens], [parts, parts, parts],
+        `planned ${planned}, emitted ${actual}, render stats ${stats.total.tokens}, every part ${parts}`);
+      await s.manager.compile({ maxTokens: parts, reserveForResponse: 0 });
+      await assert.rejects(s.manager.compile({ maxTokens: parts - 1, reserveForResponse: 0 }), OverBudgetError);
+    } finally {
+      await s.close();
+    }
+  });
 });
 
 describe('a part sent raw alone goes out with its other blocks ahead of its text', () => {

@@ -4,9 +4,7 @@ import { join } from 'node:path';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager } from '../src/index.js';
 import type { MessageStoreView, StoredMessage } from '../src/types/index.js';
-import type { IngressChunkResult } from '../src/types/strategy.js';
 
-export type Layout = 'new' | 'old';
 export type Kind = 'adaptive' | 'kv-unified';
 
 const PROSE = 'lorem ipsum dolor sit amet consectetur '.repeat(6_000);
@@ -33,51 +31,16 @@ const KV_UNIFIED = {
 };
 
 export class Probe extends AutobiographicalStrategy {
-  layout: Layout = 'new';
-  persist = true;
-
-  override chunkIngressMessage(participant: string, content: ContentBlock[]): IngressChunkResult | null {
-    const split = super.chunkIngressMessage(participant, content);
-    if (!split || this.layout === 'new') return split;
-    const others = content.filter((block) => block.type !== 'text');
-    return {
-      ...split,
-      shards: split.shards.map((shard) => ({
-        ...shard,
-        content: [...shard.content.filter((block) => block.type === 'text'), ...(shard.shardIndex === 0 ? others : [])],
-      })),
-    };
-  }
-
-  protected override get chunkPersistenceEnabled(): boolean {
-    return this.persist;
-  }
-
-  set(config: { headWindowTokens?: number; recentWindowTokens?: number; targetChunkTokens?: number; imageStripDepthTokens?: number }): void {
+  set(config: { headWindowTokens?: number; recentWindowTokens?: number }): void {
     Object.assign(this.config as object, config);
   }
   recentStart(store: MessageStoreView): number { return this.getRecentWindowStart(store); }
   headEnd(store: MessageStoreView): number { return this.getHeadWindowEnd(store); }
-  holdStart(store: MessageStoreView): number { return this.holdBoundary(store); }
-  walkPrices(store: MessageStoreView): number[] { return this.postStripEstimates(store); }
-  compressibleIds(store: MessageStoreView): string[] { return this.getCompressibleMessages(store).map((m) => m.id); }
-  chunkIds(store: MessageStoreView): string[][] {
-    this.rebuildChunks(store);
-    return this.chunks.map((chunk) => chunk.messages.map((m) => m.id));
-  }
 }
 
-export const freshObjects = (view: MessageStoreView): MessageStoreView => new Proxy(view, {
-  get(target, key, receiver) {
-    if (key === 'getAll') return () => target.getAll().map((m) => ({ ...m }));
-    const value = Reflect.get(target, key, receiver);
-    return typeof value === 'function' ? value.bind(target) : value;
-  },
-});
-
-export async function open(o: { layout?: Layout; kind?: Kind; config?: Record<string, unknown>; persist?: boolean; dir?: string; membrane?: unknown; Strategy?: typeof Probe } = {}) {
+export async function open(o: { kind?: Kind; config?: Record<string, unknown>; dir?: string } = {}) {
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'cm-body-parts-'));
-  const strategy = new (o.Strategy ?? Probe)({
+  const strategy = new Probe({
     adaptiveResolution: true,
     compressionModel: 'mock',
     overBudgetGraceRatio: 0,
@@ -85,9 +48,7 @@ export async function open(o: { layout?: Layout; kind?: Kind; config?: Record<st
     ...(o.kind === 'kv-unified' ? { foldingStrategy: 'kv-unified', kvUnified: { ...KV_UNIFIED, policy: { ...KV_UNIFIED.policy } } } : {}),
     ...o.config,
   });
-  strategy.layout = o.layout ?? 'new';
-  strategy.persist = o.persist ?? true;
-  const manager = await ContextManager.open({ path: join(dir, 'store'), strategy, ...(o.membrane ? { membrane: o.membrane as never } : {}) });
+  const manager = await ContextManager.open({ path: join(dir, 'store'), strategy });
   const view = (): MessageStoreView => (manager as unknown as { strategyMessageView(): MessageStoreView }).strategyMessageView();
   const all = (): StoredMessage[] => view().getAll();
   const add = (participant: string, content: ContentBlock[]): number[] => {

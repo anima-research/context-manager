@@ -3549,8 +3549,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   chunkIngressMessage(participant: string, content: ContentBlock[]): IngressChunkResult | null {
     if (!this.config.adaptiveResolution) return null;
 
-    // Separate text and non-text blocks, the latter by whether they go with
-    // the message's call.
+    // Separate text and non-text blocks.
     const textParts: string[] = [];
     const nonTextBlocks: ContentBlock[] = [];
     for (const block of content) {
@@ -18537,9 +18536,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // The newest stored message is the triggering turn for this compile. A
     // structural repair may rewrite tool blocks, but it must never erase that
-    // turn: some entry must carry the newest message's own id, as its source
-    // or among the parts it joins (sourceMessageIds, which a merge of a
-    // body's parts and a middle-region composite both carry).
+    // turn. A body's shards merge into one entry, so any surviving shard of the
+    // newest body proves the newest shard is present: a head or recent-window
+    // merge keeps its first shard's id as sourceMessageId, and a middle-region
+    // composite carries every shard's id in sourceMessageIds (its
+    // sourceMessageId is unset), which is where the newest body lands when its
+    // newest shard alone outgrows the recent window. Only that body's shards
+    // count: an earlier ingestion of the same text shares the group id, and its
+    // survival proves nothing about the newest turn.
     // A system change is no turn and always stays raw, so the newest turn is
     // the newest message that isn't one, as for the floor above.
     let newestAt = messages.length - 1;
@@ -24446,6 +24450,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (let i = 0; i < entries.length; i++) entries[i].index = i;
   }
 
+  /** The message a sent block is stored on, where the entry holding it can't
+   *  say: each non-text block of a body's joined parts (joinParts), and each
+   *  tool result pairing repair moved (moveResult), by the block it placed. */
   private readonly _storedOn = new WeakMap<ContentBlock, MessageId>();
 
   /**
@@ -24526,6 +24533,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return end;
   }
 
+  /** releaseEditedRawForms, with each copy it makes noted as stored on the
+   *  message its original was (_storedOn). */
   private releaseEdited(before: readonly ContentBlock[], after: ContentBlock[]): ContentBlock[] {
     const released = releaseEditedRawForms(before, after);
     after.forEach((block, k) => {
