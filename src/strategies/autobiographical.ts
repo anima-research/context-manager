@@ -8909,17 +8909,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.refreshMergeQuarantine();
     const shared = sharedMergeParts(ctx);
     const tries = ({ triedAlone = [] }: MergeQuarantineRecord): number => triedAlone.reduce((sum, tried) => sum + tried.tries, 0);
-    const due = [...this.mergeQuarantine.values()].filter((record) => this.refusedRetryDue(record, model, shared, landed)).sort((a, b) => tries(a) - tries(b));
+    const records = [...this.mergeQuarantine.values()];
+    const due = records.filter((record) => this.refusedRetryDue(record, model, shared, landed)).sort((a, b) => tries(a) - tries(b));
     const look = canonicalJson([model, shared, landed, due.map((record) => record.key)]);
     if (due.length === 0 || look === this.noRetryFor || this.reconcileMergeQueue().some((merge) => merge.refusedRun !== undefined)) return;
     this.refreshStoreOrder(ctx.messageStore.getAll());
     const position = this.mergePositionIndex();
-    const record = due.find((record) => {
-      if (!mergeRecordStands(record, (id) => this.summaryById(id)) || !this.mergeRecordHolds(record, position)) return false;
-      const held = this.mergeHeldSourceIds(position, record.key);
-      return !record.sourceIds.some((id) => held.has(id)) && !this.mergeBlockedByHold(record.sourceIds, ctx.messageStore)
-        && !this.liveMergeProblem(record.level, record.sourceIds.map((id) => this.summaryById(id)!));
-    });
+    const holding = new Set(records.filter((record) => this.mergeRecordHolds(record, position)));
+    const holds = new Map<string, number>();
+    for (const id of [...(this.config.mergeHoldSummaryIds ?? []), ...[...holding].flatMap((record) => record.sourceIds)]) holds.set(id, (holds.get(id) ?? 0) + 1);
+    const record = due.find((record) => holding.has(record) && mergeRecordStands(record, (id) => this.summaryById(id))
+      && record.sourceIds.every((id) => holds.get(id) === 1) && !this.mergeBlockedByHold(record.sourceIds, ctx.messageStore)
+      && !this.liveMergeProblem(record.level, record.sourceIds.map((id) => this.summaryById(id)!)));
     this.noRetryFor = record || landed ? undefined : look;
     if (!record) return;
     const parts = this.mergeParts(shared, record.level, record.sourceIds.map((id) => this.summaryById(id)!));

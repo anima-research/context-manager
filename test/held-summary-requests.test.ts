@@ -1184,6 +1184,26 @@ describe('a group refused alone is tried again', () => {
     await fx.close();
   });
 
+  it('choosing among many groups checks each record once, and passes over the ones an operator or another record holds too', async () => {
+    const { fx, refused } = await storm('choose', 6);
+    fx.state.refuse = () => false;
+    const strategy = fx.strategy as unknown as { mergeRecordHolds(...args: unknown[]): boolean };
+    const holds = strategy.mergeRecordHolds.bind(strategy);
+    let checked = 0;
+    strategy.mergeRecordHolds = (...args) => { checked++; return holds(...args); };
+    const [record] = fx.strategy.records();
+    const across = [refused[1]![1]!.id, refused[2]![0]!.id];
+    fx.strategy.persistQuarantine([...fx.strategy.records(), { ...record!, key: 'across', sourceIds: across, refusedAlone: false }]);
+    fx.strategy.set({ mergeHoldSummaryIds: [refused[0]![1]!.id] });
+    const queue = (): void => {
+      checked = 0;
+      (fx.strategy as unknown as { queueRefusedRetry(ctx: unknown, landed: boolean): void }).queueRefusedRetry(fx.ctx, true);
+    };
+    queue();
+    assert.deepEqual([retries(fx), checked], [[idsOf(refused[3]!)], 7]);
+    await fx.close();
+  });
+
   it('a try that meets an overload waits its turn again, with its group still left out', async () => {
     const { fx, refused, land } = await storm('overload', 1);
     fx.state.refuse = () => false;
