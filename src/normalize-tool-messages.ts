@@ -1,5 +1,6 @@
 import type { ContentBlock } from '@animalabs/membrane';
 import { releaseEditedRawForms } from './raw-forms.js';
+import type { StoredMessage } from './types/index.js';
 
 /**
  * Anthropic-API shape requires `tool_use` blocks in assistant turns and
@@ -158,14 +159,16 @@ export function cleanStarts(messages: ReadonlyArray<{ content: readonly ContentB
  * `tool_result` that answers no call before it goes, its raw form given up
  * and an emptied message given the same placeholder. Each message the strip
  * leaves whole comes back as itself, and one it changes as a plain object
- * with its own fields and the new content, so a message comes back typed with
- * any content block, whatever its own type allowed. Where it changes none, it
- * returns `messages` itself. A message stored with no blocks is left whole.
+ * with its own fields and the new content. So this form takes stored messages
+ * and gives back plain `StoredMessage`s, whatever narrower type went in: a
+ * changed one has no method of its class, and can hold any content block.
+ * Where it changes none, it returns `messages` itself. A message stored with
+ * no blocks is left whole.
  */
-export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
-  messages: readonly T[],
+export function stripUnpairedToolBlocks(
+  messages: readonly StoredMessage[],
   options: { keepCalls: true },
-): ReadonlyArray<Omit<T, 'content'> & { content: ContentBlock[] }>;
+): readonly StoredMessage[];
 // Last, since Parameters<> and ReturnType<> read the last overload: the one-argument form stays what they give.
 export function stripUnpairedToolBlocks<T extends { participant: string; content: ContentBlock[] }>(
   messages: readonly T[],

@@ -13,7 +13,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { splitMixedToolMessages, stripUnpairedToolBlocks } from '../src/index.js';
+import { splitMixedToolMessages, stripUnpairedToolBlocks, type StoredMessage } from '../src/index.js';
 import { answeredCallIndexes, cleanStarts } from '../src/normalize-tool-messages.js';
 import type { ContentBlock } from '@animalabs/membrane';
 
@@ -250,40 +250,56 @@ describe('stripUnpairedToolBlocks with keepCalls', () => {
   const u = (id: string): ContentBlock => ({ type: 'tool_use', id, name: 'fn', input: {} });
   const r = (id: string, rawXml?: string): ContentBlock => ({ type: 'tool_result', toolUseId: id, content: 'res', ...(rawXml ? { rawXml } : {}) } as ContentBlock);
   const t = (text: string): ContentBlock => ({ type: 'text', text });
+  const m = (participant: string, content: ContentBlock[], id = 'm'): StoredMessage => ({ id, sequence: 0, participant, content, timestamp: new Date(0) });
 
   it('keeps every call and removes only the results that answer none, copying a changed message with its other fields', () => {
-    const pending = { id: 'm1', participant: 'agent', content: [t('calling'), u('A')] };
-    const orphan = { id: 'm2', participant: 'user', content: [r('Z'), t('a note')] };
+    const pending = m('agent', [t('calling'), u('A')], 'm1');
+    const orphan = m('user', [r('Z'), t('a note')], 'm2');
     const out = stripUnpairedToolBlocks([pending, orphan], { keepCalls: true });
     assert.equal(out[0], pending, 'a message left whole comes back as itself');
-    assert.deepEqual(out[1], { id: 'm2', participant: 'user', content: [t('a note')] });
+    assert.deepEqual(out[1], m('user', [t('a note')], 'm2'));
     assert.notEqual(out[1], orphan);
     assert.deepEqual(orphan.content.map((b) => b.type), ['tool_result', 'text'], 'the input is left as it was');
   });
 
   it('gives an emptied message the placeholder, and leaves a message stored with no blocks as it was', () => {
-    const empty = { participant: 'user', content: [] as ContentBlock[] };
-    const out = stripUnpairedToolBlocks([{ participant: 'user', content: [r('Z')] }, empty], { keepCalls: true });
+    const empty = m('user', []);
+    const out = stripUnpairedToolBlocks([m('user', [r('Z')]), empty], { keepCalls: true });
     assert.deepEqual(out[0]!.content, [{ type: 'text', text: '[tool call omitted]' }]);
     assert.equal(out[1], empty);
   });
 
   it('types the content it gives back as any block, since the placeholder can stand where a result was', () => {
-    const out = stripUnpairedToolBlocks([{ participant: 'user', content: [{ type: 'tool_result' as const, toolUseId: 'Z', content: 'res' }] }], { keepCalls: true });
+    const out = stripUnpairedToolBlocks([{ ...m('user', []), content: [{ type: 'tool_result' as const, toolUseId: 'Z', content: 'res' }] }], { keepCalls: true });
     const block = out[0]!.content[0]!;
     // @ts-expect-error: a block that isn't known to be a result has no toolUseId.
     assert.equal(block.toolUseId, undefined);
     assert.equal(block.type, 'text');
   });
 
+  it("types a message without its class's methods, since a changed one is a plain copy", () => {
+    class Labelled implements StoredMessage {
+      id = 'm';
+      sequence = 0;
+      participant = 'user';
+      content = [r('Z')];
+      timestamp = new Date(0);
+      label(): string { return this.id; }
+    }
+    const out = stripUnpairedToolBlocks([new Labelled()], { keepCalls: true });
+    // @ts-expect-error: a stored message has no label.
+    assert.equal(out[0]!.label, undefined);
+    assert.equal(out[0]!.id, 'm');
+  });
+
   it('releases a raw form a removed result shared with one that stays', () => {
     const raw = '<function_results>both</function_results>';
-    const out = stripUnpairedToolBlocks([{ participant: 'agent', content: [u('A')] }, { participant: 'user', content: [r('Z', raw), r('A', raw)] }], { keepCalls: true });
+    const out = stripUnpairedToolBlocks([m('agent', [u('A')]), m('user', [r('Z', raw), r('A', raw)])], { keepCalls: true });
     assert.deepEqual(out[1]!.content.map((b) => [(b as { toolUseId: string }).toolUseId, (b as { rawXml?: string }).rawXml]), [['A', undefined]]);
   });
 
   it('returns the listing itself where it removes nothing', () => {
-    const listing = [{ participant: 'agent', content: [u('A')] }, { participant: 'user', content: [r('A')] }];
+    const listing = [m('agent', [u('A')]), m('user', [r('A')])];
     assert.equal(stripUnpairedToolBlocks(listing, { keepCalls: true }), listing);
   });
 
