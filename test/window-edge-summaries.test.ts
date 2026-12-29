@@ -600,7 +600,10 @@ describe('a compile that leaves those summaries out and fits', () => {
             twin.strategy.produced = [];
             twin.strategy.leftOut = 0;
             lines.length = 0;
-            const result = await twin.manager.compile({ maxTokens, reserveForResponse: 0 }).then(
+            // A relaxation in force is logged and one past its time is warned of, both by live compiles alone.
+            const relaxation = { reason: 'surgery', multiplier: 0.5, expiresAt: 1_700_000_000_000 + (step % 2 ? 60_000 : -1) };
+            const options = select === 'kv-unified' ? { kvUnifiedContinuityRelaxation: relaxation } : {};
+            const result = await twin.manager.compile({ maxTokens, reserveForResponse: 0 }, undefined, options as never).then(
               (r) => r.messages.map((m) => ({ participant: m.participant, content: m.content, cacheBreakpoint: m.cacheBreakpoint ?? false })),
               (err: Error) => `${err.constructor.name}: ${err.message}`,
             );
