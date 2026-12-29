@@ -292,6 +292,19 @@ describe('stripUnpairedToolBlocks with keepCalls', () => {
     assert.equal(out[0]!.id, 'm');
   });
 
+  it('gives a changed message the fields every stored message has, where its class holds them behind getters', () => {
+    class Row implements StoredMessage {
+      readonly #row = m('user', [r('Z'), t('a note')], 'm2');
+      get id() { return this.#row.id; }
+      get sequence() { return this.#row.sequence; }
+      get participant() { return this.#row.participant; }
+      get content() { return this.#row.content; }
+      get timestamp() { return this.#row.timestamp; }
+    }
+    const out = stripUnpairedToolBlocks([new Row()], { keepCalls: true });
+    assert.deepEqual(out[0], m('user', [t('a note')], 'm2'));
+  });
+
   it('releases a raw form a removed result shared with one that stays', () => {
     const raw = '<function_results>both</function_results>';
     const out = stripUnpairedToolBlocks([m('agent', [u('A')]), m('user', [r('Z', raw), r('A', raw)])], { keepCalls: true });

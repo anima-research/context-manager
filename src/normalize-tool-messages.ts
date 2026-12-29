@@ -159,9 +159,11 @@ export function cleanStarts(messages: ReadonlyArray<{ content: readonly ContentB
  * `tool_result` that answers no call before it goes, its raw form given up
  * and an emptied message given the same placeholder. Each message the strip
  * leaves whole comes back as itself, and one it changes as a plain object
- * with its own fields and the new content. So this form takes stored messages
- * and gives back plain `StoredMessage`s, whatever narrower type went in: a
- * changed one has no method of its class, and can hold any content block.
+ * with the fields every stored message has, its other own enumerable fields
+ * and the new content. So this form takes stored messages and gives back
+ * plain `StoredMessage`s, whatever narrower type went in: a changed one has
+ * no method of its class, nor an optional field its class holds behind a
+ * getter, and can hold any content block.
  * Where it changes none, it returns `messages` itself. A message stored with
  * no blocks is left whole.
  */
@@ -203,7 +205,10 @@ export function stripUnpairedToolBlocks<T extends { participant: string; content
     const content: ContentBlock[] = trimmed.length > 0
       ? releaseEditedRawForms(msg.content, trimmed)
       : [{ type: 'text', text: '[tool call omitted]' }];
-    return keepCalls ? { ...msg, content } : { participant: msg.participant, content };
+    if (!keepCalls) return { participant: msg.participant, content };
+    // Read by name, since a spread misses a field a class holds behind a getter.
+    const { id, sequence, participant, timestamp } = msg as unknown as StoredMessage;
+    return { ...msg, id, sequence, participant, timestamp, content };
   });
   return keepCalls && !changed ? messages : out;
 }
