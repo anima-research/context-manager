@@ -1,11 +1,12 @@
 import { describe, it, after, type TestContext } from 'node:test';
 import assert from 'node:assert';
 import { rmSync, existsSync } from 'node:fs';
-import { ContextManager, AutobiographicalStrategy, OverBudgetError, UncoveredDropError } from '../src/index.js';
+import { ContextManager, AutobiographicalStrategy, OverBudgetError, UncoveredDropError, phaseChannel } from '../src/index.js';
 import { Picker } from '../src/adaptive/picker.js';
 import { CanonicalSummaryForest } from '../src/adaptive/kv-unified.js';
 import { DEFAULT_KV_UNIFIED_WELFARE_POLICY } from '../src/adaptive/kv-unified-policy.js';
 import type { KvUnifiedStrategy } from '../src/adaptive/strategies/kv-unified.js';
+import { boundFailureLogText } from '../src/strategies/autobiographical.js';
 import type { StrategyContext } from '../src/types/strategy.js';
 import type { ContentBlock } from '@animalabs/membrane';
 
@@ -50,6 +51,13 @@ const SELECTS = {
   'kv-unified': { adaptiveResolution: true, foldingStrategy: 'kv-unified', kvUnified: { ...KV_UNIFIED, policy: { ...KV_UNIFIED.policy } } },
 } as const;
 
+/** Every way of selecting, for the comparisons that need no more of one than that it compiles. */
+const ALL_SELECTS = {
+  ...SELECTS,
+  'kv-stable': { adaptiveResolution: true, foldingStrategy: 'kv-stable' },
+  'oldest-first': { adaptiveResolution: true, foldingStrategy: 'oldest-first' },
+} as const;
+
 class Edges extends AutobiographicalStrategy {
   // These fixtures put a window's edge a message or two inside a summary, by
   // a fall of the multiplier or by setting the window there. The windows'
@@ -62,16 +70,10 @@ class Edges extends AutobiographicalStrategy {
   ruleOff = false;
   produced: unknown[] = [];
   leftOut = 0;
-  liveLeaveFails?: () => Error;
   dryLeaveFails = false;
   protected override summariesAcross(...args: Parameters<AutobiographicalStrategy['summariesAcross']>): ReturnType<AutobiographicalStrategy['summariesAcross']> {
     const state = this as unknown as { acrossMode: string; _dryRunSelect: boolean };
     if (state.acrossMode === 'leave' && state._dryRunSelect && this.dryLeaveFails) throw new TypeError('the narrowed select failed');
-    const fails = state.acrossMode === 'leave' && !state._dryRunSelect ? this.liveLeaveFails : undefined;
-    if (fails) {
-      this.liveLeaveFails = undefined;
-      throw fails();
-    }
     const across = this.ruleOff ? new Set<string>() : super.summariesAcross(...args);
     this.leftOut = Math.max(this.leftOut, across.size);
     return across as ReturnType<AutobiographicalStrategy['summariesAcross']>;
@@ -133,7 +135,7 @@ type Edge = 'head' | 'recent';
 
 let stores = 0;
 
-async function seeded(select: keyof typeof SELECTS, edge: Edge, extra: Record<string, unknown> = {}) {
+async function seeded(select: keyof typeof ALL_SELECTS, edge: Edge, extra: Record<string, unknown> = {}) {
   const path = `${STORE}-${process.pid}-${stores++}`;
   made.push(path);
   let calls = 0;
@@ -147,7 +149,7 @@ async function seeded(select: keyof typeof SELECTS, edge: Edge, extra: Record<st
     recentWindowTokens: 0,
     mergeThreshold: 4,
     autoTickOnNewMessage: false,
-    ...SELECTS[select],
+    ...ALL_SELECTS[select],
     ...extra,
   } as never);
   const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
@@ -528,113 +530,229 @@ describe('a compile whose select with those summaries left out does not fit, as 
   });
 });
 
-describe('a live select with those summaries left out that fails after its dry run fit', () => {
+/** As the strategy words a failure. */
+function describeFailure(err: unknown): string {
+  return boundFailureLogText(err instanceof Error ? `${err.name}: ${err.message}` : String(err), 300);
+}
+
+/** Plans twice, a dry run and then a live one, as a compile did before it kept
+ *  the plan its dry run made. */
+function plansTwice(strategy: Edges): void {
+  const s = strategy as unknown as {
+    acrossMode: string; _dryRunSelect: boolean; _lastPreview: unknown; _acrossFallbacks: number; leftOutAcross: number; diag: { warn(line: string): void };
+    saveDryRunState(store: unknown): () => void;
+    selectByWindowRule(store: unknown, select: (dry: boolean) => unknown, dryRun: boolean): unknown;
+  };
+  s.selectByWindowRule = (store, select, dryRun) => {
+    const run = (mode: string, dry: boolean): unknown => {
+      s.acrossMode = mode;
+      try { return select(dry); } finally { s.acrossMode = 'take'; }
+    };
+    try {
+      return run('ask', dryRun);
+    } catch (err) {
+      if ((err as Error).constructor.name !== 'SummariesAcrossWindows') throw err;
+    }
+    const leftOut = s.leftOutAcross;
+    const restore = s.saveDryRunState(store);
+    const dryBefore = s._dryRunSelect;
+    s._dryRunSelect = true;
+    s._lastPreview = undefined;
+    let probe: unknown;
+    let failed: string | undefined;
+    try { probe = run('leave', true); } catch (err) { failed = describeFailure(err); } finally { s._dryRunSelect = dryBefore; }
+    if (dryRun && failed === undefined) return probe;
+    restore();
+    s._lastPreview = undefined;
+    if (failed === undefined) return run('leave', dryRun);
+    const entries = run('take', dryRun);
+    if (!dryRun) {
+      s._acrossFallbacks++;
+      s.diag.warn(
+        `[autobiographical] the select that leaves out the ${leftOut} summaries over messages a window sends raw or over the partner of a tool call or result that this leaves raw ` +
+          `failed in a dry run (${failed}), so this compile selects as before, and can send messages twice`,
+      );
+    }
+    return entries;
+  };
+}
+
+describe('a compile that leaves those summaries out and fits', () => {
   const capture = (t: { mock: { method(o: object, k: string, f: (...a: unknown[]) => void): unknown } }): string[] => {
     const lines: string[] = [];
-    t.mock.method(console, 'warn', (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+    for (const level of ['warn', 'error']) t.mock.method(console, level, (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
     return lines;
   };
-  const MISS = 'after a dry run of it fit';
-  const refusal = (): OverBudgetError => new OverBudgetError({ budget: 1, actual: 2, diagnostics: {} as never, stage: 'a live refusal the dry run did not give' });
-  async function leaving(select: keyof typeof SELECTS) {
-    const twin = await seeded(select, 'head');
-    for (let maxTokens = 500; maxTokens <= 2000; maxTokens += 100) {
-      const fallbacks = twin.strategy.getStats().acrossFallbacks;
-      twin.strategy.leftOut = 0;
-      try {
-        await twin.manager.compile({ maxTokens, reserveForResponse: 0 });
-      } catch {
-        continue;
-      }
-      if (twin.strategy.getStats().acrossFallbacks === fallbacks && twin.strategy.leftOut > 0) return { ...twin, budget: maxTokens };
+
+  const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null, (k, x) =>
+    k === 'compileMs' || k === 'solveMs' ? undefined : x instanceof Map ? [...x] : x instanceof Set ? [...x] : x));
+  const NO_WINDOWS = { headWindowTokens: 0, recentWindowTokens: 0 };
+  /** All a compile leaves for the next one, for the lane and for observers. */
+  const left = (strategy: Edges, ctx: StrategyContext): unknown => {
+    const s = strategy as unknown as Record<string, any>;
+    const stored = (id: string): unknown => s.store.getStateJson(id);
+    return plain({
+      stored: [s.resolutionsStateId, s.mergeQueueStateId, s.kvUnifiedReceiptStateId, s.chunksStateId].map(stored), pricedBy: ctx.messageStore.getTokenCalibration!(),
+      resolutions: s.resolutions, draft: s.kvUnifiedDraft, receipt: s.kvUnifiedReceipts.head, cache: s.kvUnifiedReceipts.cache, receiptLeaves: s.kvUnifiedReceipts.leaves,
+      merges: strategy.queuedMergeSources(), chunks: s.compressionQueue, records: s.chunks.map((c: { compressed: boolean }) => c.compressed),
+      stats: s._lastRenderStats, selectStats: strategy.getLastSelectStats(), settings: strategy.getHotContextSettings(),
+      estimate: s._lastCompileEstimate, armed: s._calibrationArmed, calibration: s._calibration, keys: s._prevCacheKeys,
+      cause: s.pendingSelectionCause, floor: s._plannedFloor, foldDiff: s._lastFoldDiff, heldPins: s.heldLevelPins,
+      preview: s._lastPreview, fallbacks: strategy.getStats().acrossFallbacks, produced: strategy.produced,
+    });
+  };
+
+  for (const select of Object.keys(ALL_SELECTS) as Array<keyof typeof ALL_SELECTS>) {
+    for (const edge of ['head', 'recent'] as const) {
+      it(`${select}, ${edge} edge: plans once, and leaves what planning twice left, over a growing history`, async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 }); // receipts hash the time they were accepted at
+        const lines = capture(t);
+        const twins = [];
+        for (let k = 0; k < 2; k++) {
+          const twin = await seeded(select, edge, { productionBudgetTokens: 400 });
+          if (select === 'kv-unified') {
+            const all = twin.ctx.messageStore.getAll();
+            twin.manager.pinRange(all[20]!.id, all[20]!.id, { name: 'held', level: 2 });
+          }
+          twins.push(twin);
+        }
+        const [once, reference] = twins as [typeof twins[0], typeof twins[0]];
+        plansTwice(reference.strategy);
+        let leavesOut = 0;
+        let commits = 0;
+        for (const [step, maxTokens] of [2000, 1500, 1200, 1000, 600, 900, 1500, 2000].entries()) {
+          const seen = [];
+          for (const twin of [once, reference]) {
+            for (let i = 0; i < 3; i++) twin.manager.addMessage(i % 2 ? 'agent' : 'user', text(`later ${step}.${i} ` + 'more words about the day '.repeat(4)));
+            twin.strategy.produced = [];
+            twin.strategy.leftOut = 0;
+            lines.length = 0;
+            // A relaxation in force is logged and one past its time is warned of, both by live compiles alone.
+            const relaxation = { reason: 'surgery', multiplier: 0.5, expiresAt: 1_700_000_000_000 + (step % 2 ? 60_000 : -1) };
+            const options = select === 'kv-unified' ? { kvUnifiedContinuityRelaxation: relaxation, kvUnifiedImmutablePrefixHash: 'tools and system' } : {};
+            const result = await twin.manager.compile({ maxTokens, reserveForResponse: 0 }, undefined, options as never).then(
+              (r) => ({ messages: r.messages, provenance: { ...r.provenance, branch: undefined, compileId: undefined }, renderStats: { ...r.renderStats, planVsActual: undefined } }),
+              (err: Error) => `${err.constructor.name}: ${err.message}`,
+            );
+            seen.push({
+              result, left: left(twin.strategy, twin.ctx),
+              lines: lines.filter((l) => !l.includes('dryRun=true') ).map((l) => l.replace(/\b(compileMs|solveMs)=\d+/g, '$1=?')),
+            });
+            if (twin === once) {
+              if (twin.strategy.leftOut > 0) leavesOut++;
+              if (twin.strategy.leftOut > 0 && twin.strategy.produced.length > 0) commits++;
+              assert.deepStrictEqual(lines.filter((l) => l.includes('dryRun=true')), [], 'the plan is logged as the live one it is');
+            }
+            if (select === 'kv-unified' && typeof result !== 'string') {
+              const submission = { submissionId: `s${step}`, requestHash: `r${step}`, layoutHash: `l${step}` };
+              twin.strategy.beginKvUnifiedSubmission(submission);
+              const marks = (twin.strategy as unknown as { kvUnifiedPendingMarkerUnitIndices: number[] }).kvUnifiedPendingMarkerUnitIndices;
+              twin.strategy.reportKvUnifiedAccepted({
+                submissionId: submission.submissionId,
+                wireReceipt: { requestHash: submission.requestHash, markers: marks.map((at, ordinal) => ({ ordinal, prefixHash: `p${at}`, estimatedOffset: at * 100 })) },
+              });
+              assert.ok((twin.strategy as unknown as { kvUnifiedReceipts: { cache: unknown } }).kvUnifiedReceipts.cache, 'premise: the acceptance kept a cache reference');
+            }
+          }
+          assert.deepStrictEqual(seen[0], seen[1], `step ${step}, at ${maxTokens}`);
+          if (step % 3 === 2) for (const twin of [once, reference]) await drain(twin.manager);
+        }
+        assert.ok(leavesOut >= 4, `premise: ${leavesOut} compiles left summaries out`);
+        if (select !== 'hierarchical') assert.ok(commits > 0, 'premise: a compile that left summaries out queued work');
+        await once.manager.close();
+        await reference.manager.close();
+      });
     }
-    assert.fail('premise: a compile sends the select with summaries left out');
   }
 
-  it('flat-profile: a fitting leave probe never suppresses its live run floor warning', async (t) => {
-    const lines = capture(t);
-    const { manager, strategy, budget } = await leaving('flat-profile');
-    const modes: string[] = [];
-    t.mock.method(CanonicalSummaryForest.prototype, 'minimumTokens', () => {
-      const state = strategy as unknown as { acrossMode: string; _dryRunSelect: boolean };
-      modes.push(`${state.acrossMode}:${state._dryRunSelect ? 'dry' : 'live'}`);
-      throw new Error('leave probe floor failure');
-    });
-    lines.length = 0;
-    const warningModes: string[] = [];
-    t.mock.method(console, 'warn', (...args: unknown[]) => {
-      const line = args.map(String).join(' ');
-      lines.push(line);
-      if (line.includes('floor not computed')) {
-        const lane = /floor not computed \((dry|live)\)/.exec(line)?.[1];
-        assert.ok(lane, 'the warning identifies its lane');
-        warningModes.push(lane!);
+  for (const select of ['flat-profile', 'kv-unified', 'kv-stable', 'oldest-first'] as const) {
+    it(`${select}: a preview a listener makes in the middle of it commits nothing, and takes nothing from it`, async (t) => {
+      capture(t);
+      const seen = [];
+      for (const listens of [false, true]) {
+        const { manager, strategy, ctx } = await seeded(select, 'head');
+        const compile = async (maxTokens: number) => (await manager.compile({ maxTokens, reserveForResponse: 0 })).messages;
+        const states = [];
+        // Previews that leave summaries out themselves, and, with no windows, ones that have none to leave out.
+        for (const [maxTokens, previewed, windows] of [[2000, 1200, {}], [1500, 400, {}], [2000, 700, NO_WINDOWS], [2000, 400, NO_WINDOWS]] as const) {
+          let reports = 0;
+          let previews = 0;
+          const report = phaseChannel.report;
+          // The second report is the plan that leaves the summaries out.
+          phaseChannel.report = (label: string): void => {
+            if (!listens || label !== 'context-build' || ++reports !== 2) return;
+            previews++;
+            manager.previewContext({ maxTokens: previewed, reserveForResponse: 0 }, windows);
+          };
+          strategy.produced = [];
+          try {
+            const messages = await compile(maxTokens);
+            states.push({ messages, left: left(strategy, ctx) });
+          } finally {
+            phaseChannel.report = report;
+          }
+          assert.strictEqual(previews, listens ? 1 : 0, 'premise: the listener previewed once');
+        }
+        seen.push(states);
+        await manager.close();
       }
-    });
-    try {
-      await manager.compile({ maxTokens: budget, reserveForResponse: 0 });
-      assert.deepStrictEqual(warningModes, ['dry', 'live'], 'the probe does not silence the first live warning');
-      assert.ok(modes.includes('leave:dry') && modes.includes('leave:live'), 'both lanes ran on the first compile');
-      modes.length = 0;
-      await manager.compile({ maxTokens: budget, reserveForResponse: 0 });
-      assert.ok(modes.includes('leave:dry'), 'premise: the second leave probe attempted the floor');
-      assert.ok(modes.includes('leave:live'), 'premise: the second live leave run attempted the floor too');
-      assert.deepStrictEqual(warningModes, ['dry', 'live'], 'subsequent probes and live runs each dedup');
-      assert.strictEqual(lines.filter((l) => l.includes('floor not computed')).length, 2, 'one dry warning and one live warning');
-    } finally {
-      await manager.close();
-    }
-  });
-
-  const refusals = [
-    [OverBudgetError, refusal],
-    [UncoveredDropError, (): UncoveredDropError => new UncoveredDropError({ droppedIds: ['a live refusal the dry run did not give'], site: 'the live select', diagnostics: { budget: 1, totalTokens: 2 } })],
-  ] as const;
-  for (const [kind, make] of refusals) {
-    it(`flat-profile: a refusal (${kind.name}) stands, warned once, with no render stats of the dry run`, async (t) => {
-      const lines = capture(t);
-      const { manager, strategy, budget } = await leaving('flat-profile');
-      const { acrossFallbacks } = strategy.getStats();
-      lines.length = 0;
-      strategy.liveLeaveFails = make;
-      await assert.rejects(manager.compile({ maxTokens: budget, reserveForResponse: 0 }), (e: unknown) => e instanceof kind && e.message.includes('a live refusal the dry run did not give'));
-      assert.strictEqual(strategy.getStats().acrossFallbacks, acrossFallbacks, 'no fallback');
-      assert.strictEqual(lines.filter((l) => l.includes(MISS)).length, 1, 'warned once');
-      assert.strictEqual(strategy.getLastSelectStats(), null, "the refused compile reports no render stats, not its dry run's");
-      await manager.close();
+      const same = (states: unknown): unknown => JSON.parse(JSON.stringify(states, (k, v) => (['created', 'acceptedAt', 'receiptHash'].includes(k) ? undefined : v)));
+      assert.deepStrictEqual(same(seen[1]), same(seen[0]));
     });
   }
 
-  it('flat-profile: any other failure propagates unwarned', async (t) => {
-    const lines = capture(t);
-    const { manager, strategy, budget } = await leaving('flat-profile');
-    const { acrossFallbacks } = strategy.getStats();
-    lines.length = 0;
-    strategy.liveLeaveFails = () => new Error('the store failed');
-    await assert.rejects(manager.compile({ maxTokens: budget, reserveForResponse: 0 }), /the store failed/);
-    assert.strictEqual(strategy.getStats().acrossFallbacks, acrossFallbacks, 'no fallback');
-    assert.deepStrictEqual(lines.filter((l) => l.includes(MISS)), [], 'not warned');
-    await manager.close();
-  });
+  for (const select of Object.keys(ALL_SELECTS) as Array<keyof typeof ALL_SELECTS>) {
+    for (const inner of ['preview', 'compile'] as const) {
+      it(`${select}: a ${inner} a listener makes in the middle of it, under a request limit or not, ends as planning twice ends`, async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 });
+        capture(t);
+        const seen = [];
+        let refused = 0;
+        for (const twice of [false, true]) {
+          const { manager, strategy, ctx } = await seeded(select, 'head');
+          if (twice) plansTwice(strategy);
+          const s = strategy as unknown as { selectByWindowRule: unknown; acrossMode: string };
+          const states = [];
+          for (const [maxTokens, innerTokens, limit, windows] of [[2000, 1200, undefined, {}], [2000, 900, undefined, NO_WINDOWS], [10_000, 1500, 500, {}], [2000, 1500, undefined, NO_WINDOWS]] as const) {
+            const options = limit === undefined ? {} : { requestOverhead: {}, requestLimitTokens: limit };
+            const nested: Array<Promise<unknown>> = [];
+            const report = phaseChannel.report;
+            let done = false;
+            phaseChannel.report = (label: string): void => {
+              // The first plan that leaves summaries out: the kept one, or the dry run it stands for.
+              if (done || s.acrossMode !== 'leave' || label !== 'context-build') return;
+              done = true;
+              if (inner === 'preview') nested.push(Promise.resolve(manager.previewContext({ maxTokens: innerTokens, reserveForResponse: 0 }, windows, { render: true, requestOverhead: {} } as never)).then(plain));
+              else nested.push(manager.compile({ maxTokens: innerTokens, reserveForResponse: 0 }).then((r) => r.messages, (err: Error) => err.message));
+            };
+            strategy.produced = [];
+            try {
+              const result = await manager.compile({ maxTokens, reserveForResponse: 0 }, undefined, options as never).then((r) => r.messages, (err: Error) => `${err.constructor.name}: ${err.message}`);
+              if (typeof result === 'string') refused++;
+              states.push({ result, nested: await Promise.all(nested), left: left(strategy, ctx) });
+            } finally {
+              phaseChannel.report = report;
+            }
+            if (select !== 'hierarchical') assert.ok(done, 'premise: the listener ran');
+          }
+          seen.push(states);
+          await manager.close();
+        }
+        assert.deepStrictEqual(seen[0], seen[1]);
+        if (select !== 'hierarchical') assert.ok(refused > 0, 'premise: the limit refused one');
+      });
+    }
+  }
 
-  it('flat-profile: under a provisional multiplier above 1, the refusal is warned once and the retry at 1 compiles', async (t) => {
+  it('flat-profile: a floor that cannot be worked out is warned of once, as the live plan\'s', async (t) => {
     const lines = capture(t);
-    const { manager, strategy } = await leaving('flat-profile');
-    const calibration = strategy as unknown as { _calibration: number; _calibrationProvisional: { fromEpoch: number | null } | null };
-    calibration._calibration = 1.5;
-    calibration._calibrationProvisional = { fromEpoch: null };
-    strategy.set('headWindowTokens', 100_000);
-    const { acrossFallbacks } = strategy.getStats();
+    const { manager, strategy } = await seeded('flat-profile', 'head');
+    t.mock.method(CanonicalSummaryForest.prototype, 'minimumTokens', () => { throw new Error('floor failure'); });
     lines.length = 0;
     strategy.leftOut = 0;
-    strategy.liveLeaveFails = refusal;
-    await manager.compile({ maxTokens: 100_000, reserveForResponse: 0 });
+    for (let i = 0; i < 2; i++) await manager.compile({ maxTokens: 2000, reserveForResponse: 0 });
     assert.ok(strategy.leftOut > 0, 'premise: the select leaves summaries out');
-    assert.strictEqual(strategy.getStats().acrossFallbacks, acrossFallbacks, 'no fallback');
-    assert.strictEqual(lines.filter((l) => l.includes(MISS)).length, 1, 'warned once');
-    assert.deepStrictEqual(lines.filter((l) => l.includes(MISS) && l.includes('compile is refused')), [], "the warning doesn't say the compile is refused");
-    assert.strictEqual(lines.filter((l) => l.includes('DISCARDED provisional multiplier')).length, 1, 'premise: the retry at 1 ran');
-    assert.strictEqual(calibration._calibration, 1, 'premise: the multiplier was dropped to 1');
+    assert.deepStrictEqual(lines.flatMap((l) => /floor not computed \((dry|live)\)/.exec(l)?.[1] ?? []), ['live']);
     await manager.close();
   });
 });

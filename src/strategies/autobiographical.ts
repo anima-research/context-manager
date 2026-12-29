@@ -10727,6 +10727,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     budget: TokenBudget,
     opts?: SelectOptions
   ): ContextEntry[] {
+    // A listener can preview in the middle of a compile: that select's steps
+    // are its own, and the compile's stay as they were.
+    const outer = this.heldCommits;
+    this.heldCommits = null;
+    this.selects++;
+    try {
+      return this.selectOnce(store, budget, opts);
+    } finally {
+      this.heldCommits = outer;
+    }
+  }
+
+  private selectOnce(store: MessageStoreView, budget: TokenBudget, opts?: SelectOptions): ContextEntry[] {
     // Only stats this select records are its own: on a throw before they're
     // written, an earlier select's must not pose as this one's.
     this._lastSelectStats = null;
@@ -10923,6 +10936,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   private acrossMode: 'ask' | 'leave' | 'take' = 'take';
   private leftOutAcross = 0;
+  /** What a live compile's plan commits, held in order until the plan has
+   *  succeeded (selectByWindowRule); null in every other select. */
+  private heldCommits: Array<() => void> | null = null;
+  /** How many selects have begun, so that a plan can tell that another ran in
+   *  the middle of it. */
+  private selects = 0;
+
+  /** A live select's commit: done now, or once its held plan has succeeded. */
+  private onCommit(step: () => void): void {
+    if (this.heldCommits) this.heldCommits.push(step);
+    else step();
+  }
   private _acrossFallbacks = 0;
 
   private selectByWindowRule(store: MessageStoreView, select: (dryRun: boolean) => ContextEntry[], dryRun: boolean): ContextEntry[] {
@@ -10944,6 +10969,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const dryBefore = this._dryRunSelect;
     this._dryRunSelect = true;
     this._lastPreview = undefined;
+    // A live compile's plan runs dry too, so that one that doesn't fit leaves
+    // nothing behind, and holds what it would commit until it has succeeded.
+    const commits: Array<() => void> | null = dryRun ? null : [];
+    this.heldCommits = commits;
+    const selects = this.selects;
     let probe: ContextEntry[] | undefined;
     let failed: string | undefined;
     try {
@@ -10952,24 +10982,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       failed = describeFailure(err);
     } finally {
       this._dryRunSelect = dryBefore;
+      this.heldCommits = null;
     }
-    if (dryRun && failed === undefined) return probe!;
+    if (failed === undefined && commits && this.selects !== selects) {
+      // A listener's select in the middle of the plan has left its own mode,
+      // pricing and tally, so this plan isn't kept: plan again, live.
+      restore();
+      this._lastPreview = undefined;
+      return run('leave', false);
+    }
+    if (failed === undefined) {
+      if (commits) {
+        this._lastPreview = undefined;
+        this.acrossMode = 'leave';
+        try {
+          for (const commit of commits) commit();
+        } finally {
+          this.acrossMode = 'take';
+        }
+      }
+      return probe!;
+    }
     restore();
     this._lastPreview = undefined;
-    if (failed === undefined) {
-      try {
-        return run('leave', dryRun);
-      } catch (err) {
-        if (err instanceof OverBudgetError || err instanceof UncoveredDropError) {
-          this.diag.warn(
-            `[autobiographical] the select that leaves out the ${leftOut} summaries over messages a window sends raw or over the partner of a tool call or result that this leaves raw ` +
-              `refused (${describeFailure(err)}) after a dry run of it fit: ` +
-              'a dry run and a live run of one select disagree, which is a defect',
-          );
-        }
-        throw err;
-      }
-    }
     const entries = run('take', dryRun);
     if (!dryRun) {
       this._acrossFallbacks++;
@@ -17638,6 +17673,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     mergeView?: MergeOfferView,
   ): ContextEntry[] {
     const dryRun = opts?.dryRun === true;
+    const commits = !dryRun || this.heldCommits !== null;
     phaseChannel.report('context-build'); // liveness-watchdog phase
     this.rsBegin();
     const entries: ContextEntry[] = [];
@@ -18035,7 +18071,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // order when the chunks were already sorted, which the strategy's
       // position-sequenced chunks are; then the leaf is a positional read.
       const forestCurrent = forest?.builtFrom(pickerInputs) === true;
-      if (forestCurrent && !dryRun) this.reportHeldLevelPins(forest!, messages);
+      if (forestCurrent && commits) this.onCommit(() => this.reportHeldLevelPins(forest!, messages));
       const forestChunks = forestCurrent ? forest!.orderedChunks() : null;
       let dense = forestChunks !== null && forestChunks.length === pickerInputs.chunks.length;
       for (let k = 0; dense && k < forestChunks!.length; k++) dense = forestChunks![k].sequence === k;
@@ -18055,7 +18091,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
           repHash = level === 0 ? `raw:${chunk.id}` : `summary:${summaryId}`;
         }
-        if (dryRun) continue;
+        if (!commits) continue;
         const previous = this.kvUnifiedReceipts.leaves.get(chunk.id);
         // An unchanged leaf keeps its receipt object: no allocation, and the
         // chain's diff sees identity before it compares fields.
@@ -18063,7 +18099,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           ? previous
           : { repHash, level, lastChangedSeq: nextSequence });
       }
-      if (!dryRun) {
+      if (commits) this.onCommit(() => {
         // With a live cache the solver's terminal evaluator already rendered the
         // selected cut's layout (the same units, tokens and offsets renderLayout
         // produces; asserted equal in the terminal evaluator tests). The size
@@ -18078,7 +18114,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           markerUnitIndices: [],
         };
         if (tree) reuse.tree = tree;
-      }
+      });
     }
     if (_diag) { this.diag.error(`[cm-cache] selectAdaptive: picker.run ${Date.now() - _t}ms`); _t = Date.now(); }
     this.lastFrontierTokens = result.finalTokens;
@@ -18092,8 +18128,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // compare it against what was actually committed (its other figures,
     // `_plannedMeta`, once the changes are staged below).
     this._plannedTokens = result.finalTokens;
-    const floorTokens = this.floorTokens(pickerInputs);
-    this._plannedFloor = floorTokens === null ? null : { floorTokens, hardBudget: rejectionBudget };
+    const priceFloor = (): void => {
+      const floorTokens = this.floorTokens(pickerInputs);
+      this._plannedFloor = floorTokens === null ? null : { floorTokens, hardBudget: rejectionBudget };
+    };
+    // A refusal names the floor, so a plan that doesn't fit prices it now.
+    if (commits && result.finalTokens <= rejectionBudget) this.onCommit(priceFloor);
+    else priceFloor();
 
     // Every trust-region override is loud (design §13.4) — silence was half
     // of the 2026-07-12 incident.
@@ -18172,8 +18213,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Dry run: never enqueue. `handleProducedOps` writes the mergeQueue state
     // slot and the background drain would then spend real LLM tokens on a
     // layout the operator was only looking at.
-    if (result.produced.length > 0 && !dryRun) {
-      this.handleProducedOps(result.produced, undefined, mergeView);
+    if (result.produced.length > 0 && commits) {
+      this.onCommit(() => this.handleProducedOps(result.produced, undefined, mergeView));
     }
 
     // Standing production target (productionBudgetTokens): run a SHADOW pick
@@ -18183,7 +18224,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // exhausted branch reports what this solver picked, not a proof that
     // no other frontier could meet the production budget.
     const prodBudget = this.config.productionBudgetTokens;
-    if (!dryRun && prodBudget !== undefined && prodBudget > 0 && prodBudget < totalBudget) {
+    if (commits && prodBudget !== undefined && prodBudget > 0 && prodBudget < totalBudget) this.onCommit(() => {
       const liveKvStable = this._lastKvStable;
       const liveKvUnified = this._lastKvUnified;
       try {
@@ -18221,7 +18262,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         this._lastKvStable = liveKvStable;
         this._lastKvUnified = liveKvUnified;
       }
-    }
+    });
 
     // The plan's produce ops name summaries it still wants, and producing them
     // is how compression makes room for a deeper fold, but only once there is
@@ -18254,7 +18295,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // run sees it: since it doesn't queue the plan's own work, it names
     // compression only for work queued by now, the chunks its rebuild closed
     // included.
-    if (dryRun) {
+    if (!commits) {
       this._lastPreview = {
         finalTokens: result.finalTokens,
         budgetTokens: rejectionBudget,
@@ -18627,13 +18668,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // single head marker the cache hit is ~2%; well-placed breakpoints take the
     // real strategy to ~50% (docs/kv-stable-context-control.md — marker
     // placement is the dominant KV lever).
-    const firstChanged = this.placeCacheMarkers(
-      merged, headMessageIds, tailMessageIds, opts?.kvUnifiedImmutablePrefixHash,
-    );
+    // They read the merge queue, so they go after the plan's produce ops.
+    let firstChanged: number | null = null;
+    const placeMarkers = (): void => {
+      firstChanged = this.placeCacheMarkers(
+        merged, headMessageIds, tailMessageIds, opts?.kvUnifiedImmutablePrefixHash,
+      );
+    };
+    if (commits) this.onCommit(placeMarkers);
+    else placeMarkers();
     // A dry run made no draft of its own (see the draft's creation), so the
     // draft here is the last real compile's, which a dry layout must not
     // re-mark.
-    if (this.config.foldingStrategy === 'kv-unified' && this.kvUnifiedDraft && !dryRun) {
+    if (commits) this.onCommit(() => {
+      if (this.config.foldingStrategy !== 'kv-unified' || !this.kvUnifiedDraft) return;
       this.kvUnifiedDraft.markerUnitIndices = this.reconcileKvUnifiedMarkerIndices(
         merged, this.kvUnifiedDraft.layout, headMessageIds, tailMessageIds,
       );
@@ -18641,7 +18689,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (this.kvUnifiedDraft.immutablePrefixHash !== undefined) {
         this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(merged, this.kvUnifiedDraft.layout, kvUnifiedCheck?.rebuilt ?? null);
       }
-    }
+    });
     this.assertMiddleCoverage();
     this.keepStubsUnderRequestLimit(merged, budget, 'picker-chunks');
 
@@ -18651,41 +18699,45 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // under a request limit. A rejected compile may still enqueue demanded
     // summaries above, but it cannot become the next compile's presentation
     // state.
-    if (pendingResolutionChanges.length > 0 && !dryRun) {
-      for (const [id, level] of pendingResolutionChanges) this.resolutions.set(id, level);
-      this.persistResolutions();
-      selectionCause = 'budget-fit';
-      // The fold is now real: say once what it moved and where this request
-      // first differs from the last one returned. A plan refused before here
-      // logs nothing, so a retry doesn't log the same moves twice, and a
-      // compile that changes no saved level logs nothing either, however many
-      // locked chunks its solver moved (PR #157 review).
-      this._lastFoldDiff = this.logFoldDiff(pickerInputs, middleChunkCount, levelAt, merged, firstChanged);
-    }
-    if (!dryRun) this.pendingSelectionCause = selectionCause;
-    // Same commit point for the receipt left behind by kv-unified: a real
-    // presentation by a non-kv-unified strategy has now succeeded, so that
-    // receipt no longer describes the previous turn (#97). Independent of
-    // whether any resolution changed — a no-op compile is still a
-    // presentation. A rejected compile keeps it: nothing replaced it.
-    if (!dryRun && this.kvUnifiedReceiptSupersedePending && this.config.foldingStrategy !== 'kv-unified') {
-      this.supersedeKvUnifiedReceipt();
-    }
-    const rs = this.rsEnd();
-    // Closed-loop calibration bookkeeping: the committed render stats total
-    // (in CURRENT calibrated units) is what this compile claims the request
-    // will cost — reportRealInputTokens compares provider usage against it.
-    // rsEnd() returns null only for a pass that began no tally, and
-    // selectAdaptive's rsBegin() at its top always begins one, so the guard
-    // answers rsEnd()'s type.
-    this._storeView = store;
-    if (rs) {
-      this._lastCompileEstimate =
-        rs.head.tokens + rs.tail.tokens + rs.middleRaw.tokens +
-        rs.summaries.l1.tokens + rs.summaries.l2.tokens + rs.summaries.l3.tokens;
-      this._lastCompileInjected = this.priceMessageInjections(opts?.messageInjections);
-      this._calibrationArmed = true; // exactly one sample per compile
-    }
+    const settle = (): void => {
+      if (pendingResolutionChanges.length > 0 && commits) {
+        for (const [id, level] of pendingResolutionChanges) this.resolutions.set(id, level);
+        this.persistResolutions();
+        selectionCause = 'budget-fit';
+        // The fold is now real: say once what it moved and where this request
+        // first differs from the last one returned. A plan refused before here
+        // logs nothing, so a retry doesn't log the same moves twice, and a
+        // compile that changes no saved level logs nothing either, however many
+        // locked chunks its solver moved (PR #157 review).
+        this._lastFoldDiff = this.logFoldDiff(pickerInputs, middleChunkCount, levelAt, merged, firstChanged);
+      }
+      if (commits) this.pendingSelectionCause = selectionCause;
+      // Same commit point for the receipt left behind by kv-unified: a real
+      // presentation by a non-kv-unified strategy has now succeeded, so that
+      // receipt no longer describes the previous turn (#97). Independent of
+      // whether any resolution changed — a no-op compile is still a
+      // presentation. A rejected compile keeps it: nothing replaced it.
+      if (commits && this.kvUnifiedReceiptSupersedePending && this.config.foldingStrategy !== 'kv-unified') {
+        this.supersedeKvUnifiedReceipt();
+      }
+      const rs = this.rsEnd();
+      // Closed-loop calibration bookkeeping: the committed render stats total
+      // (in CURRENT calibrated units) is what this compile claims the request
+      // will cost — reportRealInputTokens compares provider usage against it.
+      // rsEnd() returns null only for a pass that began no tally, and
+      // selectAdaptive's rsBegin() at its top always begins one, so the guard
+      // answers rsEnd()'s type.
+      this._storeView = store;
+      if (rs) {
+        this._lastCompileEstimate =
+          rs.head.tokens + rs.tail.tokens + rs.middleRaw.tokens +
+          rs.summaries.l1.tokens + rs.summaries.l2.tokens + rs.summaries.l3.tokens;
+        this._lastCompileInjected = this.priceMessageInjections(opts?.messageInjections);
+        this._calibrationArmed = true; // exactly one sample per compile
+      }
+    };
+    if (commits) this.onCommit(settle);
+    else settle();
     return merged;
   }
 
@@ -20653,6 +20705,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     relaxation?: SelectOptions['kvUnifiedContinuityRelaxation'],
   ): number {
     if (!relaxation) return 1;
+    const logs = this.heldCommits !== null || !this._dryRunSelect;
     const validReason =
       relaxation.reason === 'surgery' ||
       relaxation.reason === 'budget-transition' ||
@@ -20665,15 +20718,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       Number.isFinite(relaxation.expiresAt) &&
       (relaxation.multiplier === 1 || relaxation.expiresAt > Date.now());
     if (!validReason || !validMultiplier || !active) {
-      if (!this._dryRunSelect) this.diag.warn('[kv-continuity-relaxation] invalid or expired input; continuity remains at 1');
+      if (logs) this.onCommit(() => this.diag.warn('[kv-continuity-relaxation] invalid or expired input; continuity remains at 1'));
       return 1;
     }
-    if (!this._dryRunSelect) {
-      this.diag.error(
-        `[kv-continuity-relaxation] reason=${relaxation.reason} ` +
-        `multiplier=${relaxation.multiplier} expiresAt=${new Date(relaxation.expiresAt).toISOString()}`,
-      );
-    }
+    if (logs) this.onCommit(() => this.diag.error(
+      `[kv-continuity-relaxation] reason=${relaxation.reason} ` +
+      `multiplier=${relaxation.multiplier} expiresAt=${new Date(relaxation.expiresAt).toISOString()}`,
+    ));
     return relaxation.multiplier;
   }
 
