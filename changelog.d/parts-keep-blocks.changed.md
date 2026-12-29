@@ -30,6 +30,11 @@
   `imageStripHysteresisRatio` it was already judged by its own message. The
   first compile after the upgrade can send a different image there, which
   costs one cache miss and, with thinking binding, the thinking after it.
+- **Hosts on the OpenAI Responses API:** a long reply stored in parts now goes
+  out of the middle as the head and recent windows already sent it: its
+  reasoning and function call items as they were minted, then its text as a
+  message without its item id or `phase`, then the call's output. The middle
+  used to send its text alone. This order hasn't been tried against the API.
 - **Hosts upgrading a store where a split message holds a block other than
   text, or a part the cap cuts:** the first compile after the upgrade can send
   that message differently. The provider's cached prefix then misses once,

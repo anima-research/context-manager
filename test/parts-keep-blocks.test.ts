@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ContentBlock } from '@animalabs/membrane';
+import { OpenAIResponsesFormatter, type ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, OverBudgetError } from '../src/index.js';
 import type { StoredMessage } from '../src/types/index.js';
 import { call, image, long, open, result, sum, text, thinking, type Kind } from './body-parts-harness.js';
@@ -275,6 +275,47 @@ describe("a body's bytes stay put while its parts stay in their region", () => {
         await o.close();
       }
     });
+  }
+});
+
+describe('a Responses reply stored in parts goes out of the middle in the item order the windows send', () => {
+  const native = (block: ContentBlock, rawItem: Record<string, unknown>): ContentBlock => ({ ...block, rawItem }) as unknown as ContentBlock;
+  for (const kind of KINDS) {
+    for (const place of ['raw in the middle', 'in the recent window']) {
+      it(`${kind}, ${place}: the reasoning and call items as minted, then the text as a message with no id or phase, then the call's output`, async () => {
+        const o = await open({ kind, config: { headWindowTokens: 0, recentWindowTokens: 1_000_000 } });
+        try {
+          const said = long('REPLY');
+          const reasoning = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'opaque' };
+          const message = { type: 'message', id: 'msg_1', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: said }] };
+          const fn = { type: 'function_call', id: 'fc_1', call_id: 'call-1', name: 'lookup', arguments: '{"q":"call-1"}' };
+          o.add('u', [text('intro')]);
+          const reply = o.add('a', [
+            native({ type: 'redacted_thinking', data: 'opaque' } as unknown as ContentBlock, reasoning),
+            native(text(said), message),
+            native(call('call-1'), fn),
+          ]);
+          const [res] = o.add('u', [result('call-1', 'RESULT-MARK')]);
+          o.add('u', [text(long('LATER', 4_000))]);
+          o.add('a', [text('ok')]);
+          if (place === 'raw in the middle') o.strategy.set({ recentWindowTokens: 300 });
+          assert.ok(reply.length > 1, 'premise: the reply is stored in parts');
+          const start = o.strategy.recentStart(o.view());
+          assert.ok(place === 'raw in the middle' ? start > res! : start === 0, `premise: the reply renders ${place} (recent starts ${start})`);
+
+          const compiled = (await o.manager.compile(BIG)).messages as Sent[];
+          const items = new OpenAIResponsesFormatter().buildMessages(compiled as never, { participantMode: 'multiuser', assistantParticipant: 'a' } as never).messages as unknown[];
+          assert.deepEqual(items.slice(1, 5), [
+            reasoning,
+            fn,
+            { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: said }] },
+            { type: 'function_call_output', call_id: 'call-1', output: 'RESULT-MARK' },
+          ]);
+        } finally {
+          await o.close();
+        }
+      });
+    }
   }
 });
 
