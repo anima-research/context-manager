@@ -10,6 +10,7 @@ import type {
 import type { BlobReference, StoredContentBlock } from './types/index.js';
 import { blockForWrite } from './well-formed-content.js';
 import { blobKindOf, blobMediaType, imageMediaTypeOfBase64, sniffRasterImageMediaType } from './stored-media.js';
+import { LAZY_BLOB, type LazyBlob } from './lazy-media.js';
 
 function canonicalImageMediaTypeFromBase64(data: string, declared: string): string {
   return imageMediaTypeOfBase64(data) ?? declared;
@@ -125,12 +126,20 @@ export class BlobManager {
    * reference, so caching the encoded string collapses all copies onto
    * one allocation.
    *
+   * Since resolved blocks read their data lazily (lazyBlockFromRef), a
+   * materialization holds no media at all, and this cache is what keeps a
+   * blob's base64 between reads: the images a compile sends (the live
+   * window's, which the strip keeps to a few) and those a compression
+   * prompt carries. It no longer has to hold every image in history to
+   * keep their copies shared, so its default fits those (256 MiB), not a
+   * history's worth (3 GiB before).
+   *
    * LRU by insertion order (Map re-insert on hit), capped by decoded-ish
    * byte weight (string length ≈ bytes; base64 overhead makes this a
    * conservative overestimate of binary size). Override with
    * CONTEXT_MANAGER_BLOB_CACHE_BYTES; 0 disables.
    */
-  private static readonly DEFAULT_RESOLVE_CACHE_BYTES = 3 * 1024 * 1024 * 1024;
+  private static readonly DEFAULT_RESOLVE_CACHE_BYTES = 256 * 1024 * 1024;
   private readonly resolveCacheMaxBytes = (() => {
     const env = Number(process.env.CONTEXT_MANAGER_BLOB_CACHE_BYTES);
     return Number.isFinite(env) && env >= 0
@@ -165,6 +174,18 @@ export class BlobManager {
       }
     }
     return data;
+  }
+
+  /**
+   * Lets go of all it holds of the blobs it read. A block read from the store
+   * keeps this manager alive, so without this one kept past the close would keep
+   * every image cached here. A later read asks the store again.
+   */
+  release(): void {
+    this.resolveCache.clear();
+    this.resolveCacheBytes = 0;
+    this.base64Lengths.clear();
+    this.sniffedImageTypes.clear();
   }
 
   /**
@@ -212,15 +233,106 @@ export class BlobManager {
     if (block.type !== 'blob_ref') {
       return block as ContentBlock;
     }
+    return this.lazyBlockFromRef(block.ref);
+  }
 
-    const { ref } = block;
-    const data = this.cachedBlobBase64(ref.hash);
+  /** The base64 data of a blob, through the resolve cache; throws for a blob the store doesn't have. */
+  private blobData(hash: string): string {
+    const data = this.cachedBlobBase64(hash);
+    if (data === null) throw new Error(`Blob not found: ${hash}`);
+    this.base64Lengths.set(hash, data.length);
+    return data;
+  }
 
-    if (data === null) {
-      throw new Error(`Blob not found: ${ref.hash}`);
+  /**
+   * The media type a resolved blob reads back under (blockFromBlob's): an
+   * image's from its bytes' signature where they have one, else the
+   * reference's. Only what the signature says is memoized per hash: two
+   * references to the same bytes can declare different types.
+   */
+  private resolvedMediaType(ref: BlobReference): string {
+    if (ref.originalType !== 'image') return ref.mediaType;
+    let sniffed = this.sniffedImageTypes.get(ref.hash);
+    if (sniffed === undefined) {
+      sniffed = imageMediaTypeOfBase64(this.blobData(ref.hash));
+      this.sniffedImageTypes.set(ref.hash, sniffed);
     }
+    return sniffed ?? ref.mediaType;
+  }
+  private sniffedImageTypes = new Map<string, string | null>();
 
-    return blockFromBlob(ref.originalType, data, ref.mediaType);
+  /**
+   * The length a blob's base64 data has, memoized per hash: from a read of
+   * its data where one was made, else from its bytes' length (base64 with
+   * padding, as `Buffer.toString('base64')` writes it, is 4 characters per
+   * 3 bytes, rounded up). A chronicle with `getBlobLen` says it without
+   * reading the blob. An older one reads the blob once and may keep its bytes
+   * in its own blob cache; none is encoded.
+   */
+  private base64Length(hash: string): number {
+    let length = this.base64Lengths.get(hash);
+    if (length === undefined) {
+      const cached = this.resolveCache.get(hash);
+      if (cached !== undefined) {
+        length = cached.length;
+      } else {
+        const store: JsStore & { getBlobLen?(hash: string): number | null } = this.store;
+        const bytes = store.getBlobLen?.(hash) ?? store.getBlob(hash)?.length;
+        if (bytes === undefined) throw new Error(`Blob not found: ${hash}`);
+        length = 4 * Math.ceil(bytes / 3);
+      }
+      this.base64Lengths.set(hash, length);
+    }
+    return length;
+  }
+  private base64Lengths = new Map<string, number>();
+
+  /**
+   * The block a blob reference reads back as (blockFromBlob's shape), with
+   * its source's `data` and `mediaType` read when they are read, not when
+   * the block is made. A resolved view of a message (getAll's, kept for the
+   * store's life) therefore holds no media of its own: an image's base64 is
+   * held by the resolve cache, within its byte cap, and by whatever a reader
+   * keeps of what it read, so an agent whose history holds hundreds of
+   * images no longer keeps the base64 of every one of them for as long as it
+   * runs. Both are enumerable own accessors in the order blockFromBlob
+   * writes them, so a spread, `JSON.stringify`, `structuredClone` or a deep
+   * equality reads the block as before; each read of `data` goes through
+   * the cache, and a blob the store doesn't have throws `Blob not found`
+   * at that read rather than when the message is materialized. Assigning
+   * either field replaces the accessor with the value assigned.
+   */
+  private lazyBlockFromRef(ref: BlobReference): ContentBlock {
+    const source = { type: 'base64' } as Base64Source;
+    const accessor = (key: 'data' | 'mediaType', read: () => string) =>
+      Object.defineProperty(source, key, {
+        enumerable: true,
+        configurable: true,
+        get: read,
+        set(value: unknown) {
+          Object.defineProperty(source, key, { value, enumerable: true, configurable: true, writable: true });
+          // Data assigned is no longer the blob's: the source is a plain one from here.
+          if (key === 'data') delete (source as { [LAZY_BLOB]?: LazyBlob })[LAZY_BLOB];
+        },
+      });
+    accessor('data', () => this.blobData(ref.hash));
+    accessor('mediaType', () => this.resolvedMediaType(ref));
+    const marker: LazyBlob = { key: `blob:${ref.hash}`, base64Length: () => this.base64Length(ref.hash) };
+    Object.defineProperty(source, LAZY_BLOB, { value: marker, enumerable: false, configurable: true });
+    switch (ref.originalType) {
+      case 'image':
+        return { type: 'image', source } as ImageContent;
+      case 'document':
+        return { type: 'document', source } as DocumentContent;
+      case 'audio':
+        return { type: 'audio', source } as AudioContent;
+      case 'video':
+        return { type: 'video', source } as VideoContent;
+      default:
+        // A reference no release of this package writes: say so, rather than put
+        // undefined into a message's content.
+        throw new Error(`Blob reference of unknown original type: ${JSON.stringify(ref.originalType)}`);
+    }
   }
 
   /**

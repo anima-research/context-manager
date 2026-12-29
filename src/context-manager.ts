@@ -5737,6 +5737,7 @@ export class ContextManager {
     this.retractedUnheard = [];
     this.windowIndex.dropUnsettled();
     this.detachStrategy(this.strategy);
+    for (const store of [this.messageStore, ...this.auxiliaryStores, this.contextLog]) store.releaseMedia();
     if (this.ownsStore) {
       // From a listener inside a write: the write finishes on the open
       // store, and write() closes it when the write returns.
