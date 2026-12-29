@@ -41,7 +41,7 @@ const STUB = "[this call's result isn't shown in this context";
 
 export interface Reading {
   text: string; words: ReadonlySet<string>; called: ReadonlyMap<string, string>; answered: ReadonlyMap<string, string>;
-  memories: ReadonlySet<number>; stubbed: ReadonlySet<string>;
+  memories: ReadonlySet<number>; twice: readonly number[]; stubbed: ReadonlySet<string>;
 }
 
 export function read(messages: readonly unknown[]): Reading {
@@ -60,7 +60,9 @@ export function read(messages: readonly unknown[]): Reading {
   }
   const text = texts.join('\n');
   const stubbed = new Set([...answered].flatMap(([id, content]) => (content.startsWith(STUB) ? [id] : [])));
-  return { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories: new Set([...text.matchAll(MEMORY)].map((m) => Number(m[1]))) };
+  const recalled = [...text.matchAll(MEMORY)].map((m) => Number(m[1]));
+  const memories = new Set(recalled);
+  return { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
 }
 
 export interface Part { key: string; type: 'text' | 'call' | 'result'; id: string; text: string }

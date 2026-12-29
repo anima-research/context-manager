@@ -121,6 +121,7 @@ function foldingRequest(view: StoreView, request: Request): Violation[] {
   });
   return [
     ...(lost.length > 0 ? [{ tracker: '#457', kind: 'a message is left out or cut', detail: `${request.by}: ${idsOf(lost)}` }] : []),
+    ...(request.twice.length > 0 ? [{ tracker: '#457', kind: 'a memory is sent twice in one request', detail: `${request.by}: kept-${request.twice.join(', kept-')}` }] : []),
     ...units.flatMap((unit) => brokenUnit(view, request, unit, show)),
   ];
 }
