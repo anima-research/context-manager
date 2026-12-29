@@ -88,7 +88,7 @@ function brokenUnit(view: StoreView, request: Request, unit: Unit, show: (part: 
   const as = (kind: string): Violation => ({ tracker: '#457', kind, detail: `${request.by}: ${parts.map((p) => `${p.key} ${show(p)}`).join(', ')}` });
   const allRaw = places.every((shown) => shown.length === 1 && shown[0] === 'raw');
   if (parts.some((p) => show(p) === 'cut') || places.some((shown) => shown.length > 1) || (allRaw && unit.waiting.size === 0 && parts.some((p) => show(p) !== 'raw'))) {
-    const odd = parts.filter((p) => show(p) !== 'raw' && !(p.type === 'result' && request.stubbed.has(p.id) && isFarFromCall(view, unit, p.id)));
+    const odd = parts.filter((p) => show(p) !== 'raw' && !(p.type === 'result' && request.by === 'compile' && request.stubbed.has(p.id) && isFarFromCall(view, unit, p.id)));
     if (edges.length > 0 && odd.length === 0) return [{ ...as('a result sent far from its call is replaced by a stub'), tracker: '#319' }];
     if (isLeftApart(view, unit, show)) return [as('a summary lost a message, and a call it covers is sent apart from its results')];
     const lost = unit.rows[0]!.bodyGroupId !== undefined && parts.every((p) => (p.type === 'text') === (show(p) === 'raw'));
