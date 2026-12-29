@@ -544,25 +544,29 @@ function plansTwice(strategy: Edges): void {
     selectByWindowRule(store: unknown, select: (dry: boolean) => unknown, dryRun: boolean): unknown;
   };
   s.selectByWindowRule = (store, select, dryRun) => {
-    assert.strictEqual(dryRun, false, 'premise: only live compiles are compared');
     const run = (mode: string, dry: boolean): unknown => {
       s.acrossMode = mode;
       try { return select(dry); } finally { s.acrossMode = 'take'; }
     };
     try {
-      return run('ask', false);
+      return run('ask', dryRun);
     } catch (err) {
       if ((err as Error).constructor.name !== 'SummariesAcrossWindows') throw err;
     }
-    const restore = s.saveDryRunState(store);
-    s._dryRunSelect = true;
     const leftOut = s.leftOutAcross;
+    const restore = s.saveDryRunState(store);
+    const dryBefore = s._dryRunSelect;
+    s._dryRunSelect = true;
+    s._lastPreview = undefined;
+    let probe: unknown;
     let failed: string | undefined;
-    try { run('leave', true); } catch (err) { failed = describeFailure(err); } finally { s._dryRunSelect = false; }
+    try { probe = run('leave', true); } catch (err) { failed = describeFailure(err); } finally { s._dryRunSelect = dryBefore; }
+    if (dryRun && failed === undefined) return probe;
     restore();
     s._lastPreview = undefined;
-    const entries = run(failed === undefined ? 'leave' : 'take', false);
-    if (failed !== undefined) {
+    if (failed === undefined) return run('leave', dryRun);
+    const entries = run('take', dryRun);
+    if (!dryRun) {
       s._acrossFallbacks++;
       s.diag.warn(
         `[autobiographical] the select that leaves out the ${leftOut} summaries over messages a window sends raw or over the partner of a tool call or result that this leaves raw ` +
@@ -580,15 +584,16 @@ describe('a compile that leaves those summaries out and fits', () => {
     return lines;
   };
 
+  const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null, (k, x) =>
+    k === 'compileMs' || k === 'solveMs' ? undefined : x instanceof Map ? [...x] : x instanceof Set ? [...x] : x));
+  const NO_WINDOWS = { headWindowTokens: 0, recentWindowTokens: 0 };
   /** All a compile leaves for the next one, for the lane and for observers. */
   const left = (strategy: Edges, ctx: StrategyContext): unknown => {
     const s = strategy as unknown as Record<string, any>;
     const stored = (id: string): unknown => s.store.getStateJson(id);
-    const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null, (k, x) =>
-      k === 'compileMs' || k === 'solveMs' ? undefined : x instanceof Map ? [...x] : x instanceof Set ? [...x] : x));
     return plain({
       stored: [s.resolutionsStateId, s.mergeQueueStateId, s.kvUnifiedReceiptStateId, s.chunksStateId].map(stored), pricedBy: ctx.messageStore.getTokenCalibration!(),
-      resolutions: s.resolutions, draft: s.kvUnifiedDraft, receipt: s.kvUnifiedReceipts.head, receiptLeaves: s.kvUnifiedReceipts.leaves,
+      resolutions: s.resolutions, draft: s.kvUnifiedDraft, receipt: s.kvUnifiedReceipts.head, cache: s.kvUnifiedReceipts.cache, receiptLeaves: s.kvUnifiedReceipts.leaves,
       merges: strategy.queuedMergeSources(), chunks: s.compressionQueue, records: s.chunks.map((c: { compressed: boolean }) => c.compressed),
       stats: s._lastRenderStats, selectStats: strategy.getLastSelectStats(), settings: strategy.getHotContextSettings(),
       estimate: s._lastCompileEstimate, armed: s._calibrationArmed, calibration: s._calibration, keys: s._prevCacheKeys,
@@ -641,7 +646,12 @@ describe('a compile that leaves those summaries out and fits', () => {
             if (select === 'kv-unified' && typeof result !== 'string') {
               const submission = { submissionId: `s${step}`, requestHash: `r${step}`, layoutHash: `l${step}` };
               twin.strategy.beginKvUnifiedSubmission(submission);
-              twin.strategy.reportKvUnifiedAccepted({ submissionId: submission.submissionId });
+              const marks = (twin.strategy as unknown as { kvUnifiedPendingMarkerUnitIndices: number[] }).kvUnifiedPendingMarkerUnitIndices;
+              twin.strategy.reportKvUnifiedAccepted({
+                submissionId: submission.submissionId,
+                wireReceipt: { requestHash: submission.requestHash, markers: marks.map((at, ordinal) => ({ ordinal, prefixHash: `p${at}`, estimatedOffset: at * 100 })) },
+              });
+              assert.ok((twin.strategy as unknown as { kvUnifiedReceipts: { cache: unknown } }).kvUnifiedReceipts.cache, 'premise: the acceptance kept a cache reference');
             }
           }
           assert.deepStrictEqual(seen[0], seen[1], `step ${step}, at ${maxTokens}`);
@@ -655,7 +665,6 @@ describe('a compile that leaves those summaries out and fits', () => {
     }
   }
 
-  const NO_WINDOWS = { headWindowTokens: 0, recentWindowTokens: 0 };
   for (const select of ['flat-profile', 'kv-unified', 'kv-stable', 'oldest-first'] as const) {
     it(`${select}: a preview a listener makes in the middle of it commits nothing, and takes nothing from it`, async (t) => {
       capture(t);
@@ -673,9 +682,7 @@ describe('a compile that leaves those summaries out and fits', () => {
           phaseChannel.report = (label: string): void => {
             if (!listens || label !== 'context-build' || ++reports !== 2) return;
             previews++;
-            const mode = strategy as unknown as { acrossMode: string };
-            const was = mode.acrossMode;
-            try { manager.previewContext({ maxTokens: previewed, reserveForResponse: 0 }, windows); } finally { mode.acrossMode = was; }
+            manager.previewContext({ maxTokens: previewed, reserveForResponse: 0 }, windows);
           };
           strategy.produced = [];
           try {
@@ -692,6 +699,49 @@ describe('a compile that leaves those summaries out and fits', () => {
       const same = (states: unknown): unknown => JSON.parse(JSON.stringify(states, (k, v) => (['created', 'acceptedAt', 'receiptHash'].includes(k) ? undefined : v)));
       assert.deepStrictEqual(same(seen[1]), same(seen[0]));
     });
+  }
+
+  for (const select of Object.keys(ALL_SELECTS) as Array<keyof typeof ALL_SELECTS>) {
+    for (const inner of ['preview', 'compile'] as const) {
+      it(`${select}: a ${inner} a listener makes in the middle of it, under a request limit or not, ends as planning twice ends`, async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 });
+        capture(t);
+        const seen = [];
+        let refused = 0;
+        for (const twice of [false, true]) {
+          const { manager, strategy, ctx } = await seeded(select, 'head');
+          if (twice) plansTwice(strategy);
+          const s = strategy as unknown as { selectByWindowRule: unknown; acrossMode: string };
+          const states = [];
+          for (const [maxTokens, innerTokens, limit, windows] of [[2000, 1200, undefined, {}], [2000, 900, undefined, NO_WINDOWS], [10_000, 1500, 500, {}], [2000, 1500, undefined, NO_WINDOWS]] as const) {
+            const options = limit === undefined ? {} : { requestOverhead: {}, requestLimitTokens: limit };
+            const nested: Array<Promise<unknown>> = [];
+            const report = phaseChannel.report;
+            let done = false;
+            phaseChannel.report = (label: string): void => {
+              // The first plan that leaves summaries out: the kept one, or the dry run it stands for.
+              if (done || s.acrossMode !== 'leave' || label !== 'context-build') return;
+              done = true;
+              if (inner === 'preview') nested.push(Promise.resolve(manager.previewContext({ maxTokens: innerTokens, reserveForResponse: 0 }, windows, { render: true, requestOverhead: {} } as never)).then(plain));
+              else nested.push(manager.compile({ maxTokens: innerTokens, reserveForResponse: 0 }).then((r) => r.messages, (err: Error) => err.message));
+            };
+            strategy.produced = [];
+            try {
+              const result = await manager.compile({ maxTokens, reserveForResponse: 0 }, undefined, options as never).then((r) => r.messages, (err: Error) => `${err.constructor.name}: ${err.message}`);
+              if (typeof result === 'string') refused++;
+              states.push({ result, nested: await Promise.all(nested), left: left(strategy, ctx) });
+            } finally {
+              phaseChannel.report = report;
+            }
+            if (select !== 'hierarchical') assert.ok(done, 'premise: the listener ran');
+          }
+          seen.push(states);
+          await manager.close();
+        }
+        assert.deepStrictEqual(seen[0], seen[1]);
+        if (select !== 'hierarchical') assert.ok(refused > 0, 'premise: the limit refused one');
+      });
+    }
   }
 
   it('flat-profile: a floor that cannot be worked out is warned of once, as the live plan\'s', async (t) => {

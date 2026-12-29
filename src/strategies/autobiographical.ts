@@ -10731,6 +10731,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // are its own, and the compile's stay as they were.
     const outer = this.heldCommits;
     this.heldCommits = null;
+    this.selects++;
     try {
       return this.selectOnce(store, budget, opts);
     } finally {
@@ -10938,12 +10939,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** What a live compile's plan commits, held in order until the plan has
    *  succeeded (selectByWindowRule); null in every other select. */
   private heldCommits: Array<() => void> | null = null;
+  /** How many selects have begun, so that a plan can tell that another ran in
+   *  the middle of it. */
+  private selects = 0;
 
-  /** Do `step` where a live select commits: now, or once its held plan has
-   *  succeeded. A dry run never does. */
+  /** A live select's commit: done now, or once its held plan has succeeded. */
   private onCommit(step: () => void): void {
     if (this.heldCommits) this.heldCommits.push(step);
-    else if (!this._dryRunSelect) step();
+    else step();
   }
   private _acrossFallbacks = 0;
 
@@ -10970,6 +10973,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // nothing behind, and holds what it would commit until it has succeeded.
     const commits: Array<() => void> | null = dryRun ? null : [];
     this.heldCommits = commits;
+    const selects = this.selects;
     let probe: ContextEntry[] | undefined;
     let failed: string | undefined;
     try {
@@ -10979,6 +10983,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } finally {
       this._dryRunSelect = dryBefore;
       this.heldCommits = null;
+    }
+    if (failed === undefined && commits && this.selects !== selects) {
+      // A listener's select in the middle of the plan has left its own mode,
+      // pricing and tally, so this plan isn't kept: plan again, live.
+      restore();
+      this._lastPreview = undefined;
+      return run('leave', false);
     }
     if (failed === undefined) {
       if (commits) {
@@ -20666,6 +20677,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     relaxation?: SelectOptions['kvUnifiedContinuityRelaxation'],
   ): number {
     if (!relaxation) return 1;
+    const logs = this.heldCommits !== null || !this._dryRunSelect;
     const validReason =
       relaxation.reason === 'surgery' ||
       relaxation.reason === 'budget-transition' ||
@@ -20678,10 +20690,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       Number.isFinite(relaxation.expiresAt) &&
       (relaxation.multiplier === 1 || relaxation.expiresAt > Date.now());
     if (!validReason || !validMultiplier || !active) {
-      this.onCommit(() => this.diag.warn('[kv-continuity-relaxation] invalid or expired input; continuity remains at 1'));
+      if (logs) this.onCommit(() => this.diag.warn('[kv-continuity-relaxation] invalid or expired input; continuity remains at 1'));
       return 1;
     }
-    this.onCommit(() => this.diag.error(
+    if (logs) this.onCommit(() => this.diag.error(
       `[kv-continuity-relaxation] reason=${relaxation.reason} ` +
       `multiplier=${relaxation.multiplier} expiresAt=${new Date(relaxation.expiresAt).toISOString()}`,
     ));
