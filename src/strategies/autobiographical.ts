@@ -10989,30 +10989,43 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (this.acrossMode === 'take') return new Set();
     const position = this.positionIndex(messages);
     const byId = this.summaryIndex();
-    const leavesAt = new Map<SummaryId, number[]>();
-    const holders = new Map<number, SummaryId[]>();
-    for (const s of this.summaries) {
-      const leaves = new Set<MessageId>();
-      this.expandSummaryToLeafMessageIds(s, byId, leaves);
-      const at: number[] = [];
-      for (const id of leaves) {
-        const p = position.get(id);
-        if (p === undefined) continue;
-        at.push(p);
-        const held = holders.get(p);
-        if (held) held.push(s.id);
-        else holders.set(p, [s.id]);
+    // Read upward from the messages asked about. Expanding every summary to
+    // its messages instead passes over the whole history once per level.
+    let listedBy: Map<string, SummaryEntry[]> | undefined;
+    const listing = (id: string): readonly SummaryEntry[] => {
+      if (!listedBy) {
+        listedBy = new Map();
+        for (const s of this.summaries) {
+          if (s.sourceLevel === 0) continue;
+          for (const source of s.sourceIds) {
+            const above = listedBy.get(source);
+            if (above) above.push(s);
+            else listedBy.set(source, [s]);
+          }
+        }
       }
-      leavesAt.set(s.id, at);
-    }
+      return listedBy.get(id) ?? [];
+    };
     const across = new Set<SummaryId>();
     const leftOutL1s: SummaryId[] = [];
-    const leaveOut = (id: SummaryId): void => {
-      if (across.has(id)) return;
-      across.add(id);
-      if (byId.get(id)?.level === 1) leftOutL1s.push(id);
+    const leaveOut = (first: SummaryEntry): void => {
+      const pending = [first];
+      for (let s = pending.pop(); s !== undefined; s = pending.pop()) {
+        if (across.has(s.id)) continue;
+        across.add(s.id);
+        if (byId.get(s.id)?.level === 1) leftOutL1s.push(s.id);
+        pending.push(...listing(s.id));
+      }
     };
-    for (const [id, at] of leavesAt) if (at.some(sentRaw)) leaveOut(id);
+    const leaveOutHoldersOf = (asked: ReadonlySet<string>): void => {
+      if (asked.size === 0) return;
+      for (const s of this.summaries) {
+        if (s.sourceLevel === 0 && !across.has(s.id) && s.sourceIds.some((id) => asked.has(id))) leaveOut(s);
+      }
+    };
+    const sent = new Set<string>();
+    for (let i = 0; i < messages.length; i++) if (sentRaw(i)) sent.add(messages[i]!.id);
+    leaveOutHoldersOf(sent);
     if (leftOutL1s.length > 0) {
       const partners = new Map<number, number[]>();
       const link = (a: number, b: number): void => {
@@ -11030,14 +11043,19 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
         }
       }
-      for (let next = leftOutL1s.pop(); next !== undefined; next = leftOutL1s.pop()) {
-        for (const p of leavesAt.get(next) ?? []) {
-          if (sentRaw(p)) continue;
-          for (const q of partners.get(p) ?? []) {
-            if (sentRaw(q) || keptRaw(q)) continue;
-            for (const holder of holders.get(q) ?? []) leaveOut(holder);
+      while (leftOutL1s.length > 0) {
+        const asked = new Set<string>();
+        for (const id of leftOutL1s.splice(0)) {
+          const leaves = new Set<MessageId>();
+          const s = byId.get(id);
+          if (s) this.expandSummaryToLeafMessageIds(s, byId, leaves);
+          for (const leaf of leaves) {
+            const p = position.get(leaf);
+            if (p === undefined || sentRaw(p)) continue;
+            for (const q of partners.get(p) ?? []) if (!sentRaw(q) && !keptRaw(q)) asked.add(messages[q]!.id);
           }
         }
+        leaveOutHoldersOf(asked);
       }
     }
     this.leftOutAcross = across.size;
