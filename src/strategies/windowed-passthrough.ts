@@ -185,7 +185,9 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * brings the call and the rows between in. The anchor itself isn't moved,
  * so getAnchor() and getAnchorOrdinal() still name it, and a result stored
  * later for a call before the window can move the window's start back with
- * no move of the anchor, which costs one prefix miss. A re-anchor starts
+ * no move of the anchor, which costs one prefix miss and, on a model that
+ * binds thinking to the request that minted it, the thinking of the replies
+ * in the window by then. A re-anchor starts
  * only where every result's call is in the window, so a call and its result
  * across its cut go in or out together.
  *
