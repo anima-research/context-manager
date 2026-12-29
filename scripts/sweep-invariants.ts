@@ -24,12 +24,15 @@ if (!Number.isInteger(first) || !(seeds > 0) || modes.length === 0) {
 }
 
 const started = Date.now();
+const alarms = { lines: 0, runs: 0 };
 const known = new Map<string, number>();
 const failures = new Set<string>();
 for (let seed = first; seed < first + seeds; seed++) {
   for (const mode of modes) {
     const report = await sweepSeed(seed, mode);
     for (const kind of report.known) known.set(kind, (known.get(kind) ?? 0) + 1);
+    alarms.lines += report.alarmLines;
+    if (report.alarmLines > 0) alarms.runs++;
     if (report.failure === undefined) continue;
     failures.add(`${seed} ${mode}`);
     console.log(`${report.failure}\n`);
@@ -37,4 +40,5 @@ for (let seed = first; seed < first + seeds; seed++) {
 }
 console.log(`${seeds * modes.length} runs in ${Math.round((Date.now() - started) / 1000)} s, ${failures.size} with a new failure`);
 for (const [kind, runs] of [...known].sort((a, b) => b[1] - a[1])) console.log(`  known, in ${runs} runs: ${kind}`);
+console.log(`  alarms the strategies logged: ${alarms.lines}, in ${alarms.runs} runs`);
 process.exitCode = failures.size > 0 ? 1 : 0;

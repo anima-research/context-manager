@@ -44,6 +44,10 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('knowledge/hierarchical', [apart(3, 88, 3), say(8_500)]),
   },
   {
+    issue: '#303', kind: 'the overlap guard fires: it overlaps the summary of an unfinished call', modes: KNOWLEDGE,
+    shownBy: inStore('knowledge/hierarchical', [apart(3, 88, 3), say(8_500)]),
+  },
+  {
     issue: '#303', kind: 'a chunk stays raw: its request carries a refused chunk that overlaps the summary of an unfinished call', modes: KNOWLEDGE,
     shownBy: inStore('knowledge/hierarchical', [apart(2, 72, 11), apart(1, 57, 9), say(40), say(70, 'refused'), together(4, 60, 17)]),
   },

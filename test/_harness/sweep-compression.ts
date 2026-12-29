@@ -1,8 +1,8 @@
 import type { StoredMessage } from '../../src/index.js';
 import type { WatchedTurn } from './strategy-runner.js';
 import {
-  has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady,
-  type Call, type Invariant, type Step, type StoreView, type Violation,
+  has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, ownersIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady,
+  type Alarm, type Call, type Invariant, type Step, type StoreView, type Violation,
 } from './sweep-view.js';
 
 const TOP_LEVEL = 3;
@@ -42,8 +42,8 @@ function isInOverlappingChunk(view: StoreView, turn: WatchedTurn, row: StoredMes
   return chunk !== undefined && overlap(view, chunk.messageIds.map((id) => view.rows.get(id)!)) === UNFINISHED;
 }
 
-function overlap(view: StoreView, rows: readonly StoredMessage[]): string | undefined {
-  const { owners, unitOf } = view.now;
+function overlap(view: StoreView, rows: readonly StoredMessage[], owners = view.now.owners): string | undefined {
+  const { unitOf } = view.now;
   const owned = rows.map((r) => (owners.get(r.id)?.startsWith('L') ? owners.get(r.id) : undefined));
   const at = owned.findIndex((owner, i) => owner !== undefined && i + 1 < rows.length && owned[i + 1] !== owner);
   if (at < 0) return undefined;
@@ -130,6 +130,16 @@ function unmerged(view: StoreView): Violation[] {
   const isNext = (i: number): boolean => free[i + 1]?.level === free[i]!.level && free[i + 1]!.first === free[i]!.last + 1;
   return free.flatMap(({ id }, i) => (i + 2 < free.length && isNext(i) && isNext(i + 1)
     ? [{ tracker: '#456', kind: 'summaries side by side are never merged', detail: `from ${id}` }] : []));
+}
+
+export function alarms(view: StoreView, raised: readonly Alarm[]): Violation[] {
+  return raised.map(({ line, snapshot }) => {
+    const covered = line.match(/OVERLAP GUARD.*\(first: ([^)]+)\)/s)?.[1];
+    if (covered === undefined) return { tracker: '#461', kind: 'a strategy fails when it is told of a change', detail: line };
+    const chunk = snapshot.chunks.find((c) => !c.compressed && c.messageIds.includes(covered));
+    const why = chunk && overlap(view, chunk.messageIds.map((id) => view.rows.get(id)!), ownersIn(snapshot));
+    return { tracker: '#456', kind: `the overlap guard fires: ${why ?? 'the sweep sees no overlap'}`, detail: line };
+  });
 }
 
 const stuckAt = new WeakMap<Step, Violation[]>();

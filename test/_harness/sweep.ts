@@ -1,4 +1,5 @@
 import { accessSync, constants } from 'node:fs';
+import { format } from 'node:util';
 
 import { MembraneError, type ContentBlock } from '@animalabs/membrane';
 import {
@@ -9,11 +10,11 @@ import type { StoreTopologyError } from '../../src/strategies/autobiographical.j
 import { KNOWN_FAILURES } from './sweep-known-failures.js';
 import { FOLDING_MODES } from './folding-modes.js';
 import { runStrategyOnWorkload, snapshotStrategy, type CompressionCallRecord, type StrategySnapshot, type WatchedTurn } from './strategy-runner.js';
-import { everyLaterChunkCompresses } from './sweep-compression.js';
+import { alarms, everyLaterChunkCompresses } from './sweep-compression.js';
 import { rejectedStore, requestsKeepUnitsWhole } from './sweep-requests.js';
 import {
   askedPart, CHUNK_TOKENS, isRefusable, memoryText, RECENT_TOKENS, REFUSED, REFUSED_ONCE_RECALLED, RESERVE, sizeOf, StoreView, SUMMARIZER_LIMIT, unitsOf,
-  type Invariant, type Violation,
+  type Alarm, type Invariant, type Violation,
 } from './sweep-view.js';
 import { RNG, type WorkloadStep } from './workload.js';
 
@@ -148,15 +149,20 @@ function summarize(call: CompressionCallRecord): string | null {
 }
 
 export interface Found extends Violation { step: number }
-export interface SweepRun { found: Found[]; turns: WatchedTurn[] }
+export interface SweepRun { found: Found[]; turns: WatchedTurn[]; alarmLines: number }
 
-async function quietly<T>(body: () => Promise<T>): Promise<T> {
+// The lines by which CM says "can't happen": the guard in compressChunk, and a strategy that fails when it is told of a change (logThrown).
+const ALARM = /OVERLAP GUARD|telling the strategy .*failed|\bStrategy .*failed/;
+
+async function quietly<T>(alarm: (line: string) => void, body: () => Promise<T>): Promise<T> {
   const { warn, error, log } = console;
-  console.warn = console.error = console.log = () => undefined;
+  console.warn = console.error = console.log = (...args: unknown[]) => {
+    if (ALARM.test(String(args[0]))) alarm(format(...args).split('\n', 3).join('\n'));
+  };
   try { return await body(); } finally { Object.assign(console, { warn, error, log }); }
 }
 
-const INVARIANTS: readonly Invariant[] = [everyLaterChunkCompresses, requestsKeepUnitsWhole];
+const INVARIANTS: readonly Invariant[] = [everyLaterChunkCompresses, requestsKeepUnitsWhole, (view) => alarms(view, view.now.alarms)];
 
 const RUN = 'node dist/scripts/sweep-invariants.js';
 export const commandFor = (store: SweepStore): string => `${RUN} --store '${JSON.stringify(store)}'`;
@@ -184,34 +190,37 @@ async function withUncaught(report: (error: unknown) => void, body: () => Promis
 
 export async function runStore(store: SweepStore): Promise<SweepRun> {
   const workload = workloadOf(store.ops);
+  const view = new StoreView(store);
   let config = configOf(store);
   let opened: StrategySnapshot;
+  let strategy: ContextStrategy;
   const make = (changed?: Record<string, unknown>): ContextStrategy => {
-    const strategy = MODES.get(store.mode)!(config = { ...config, ...changed });
-    if (strategy instanceof AutobiographicalStrategy) {
-      const audit = strategy.auditStoreTopology.bind(strategy);
-      strategy.auditStoreTopology = (messages) => {
-        opened = snapshotStrategy(strategy);
+    const made = strategy = MODES.get(store.mode)!(config = { ...config, ...changed });
+    if (made instanceof AutobiographicalStrategy) {
+      const audit = made.auditStoreTopology.bind(made);
+      made.auditStoreTopology = (messages) => {
+        opened = snapshotStrategy(made);
         return audit(messages);
       };
     }
-    return strategy;
+    return made;
   };
   const found = new Map<string, Found>();
-  const view = new StoreView(store);
+  const note = (violation: Violation, step: number): unknown => found.has(violation.kind) || found.set(violation.kind, { ...violation, step });
+  let alarmLines = 0;
+  let unread: Alarm[] = [];
   const turns: WatchedTurn[] = [];
-  const run = (): Promise<unknown> => quietly(() => runStrategyOnWorkload(
+  const run = (): Promise<unknown> => quietly((line) => { alarmLines++; unread.push({ line, snapshot: snapshotStrategy(strategy) }); }, () => runStrategyOnWorkload(
     make,
     workload,
     {
       compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT,
       compileBudget: { maxTokens: store.budget, reserveForResponse: RESERVE },
       onTurn: (turn) => {
-        turns.push(view.take(turn));
+        turns.push(view.take(turn, unread));
+        unread = [];
         for (const invariant of INVARIANTS) {
-          for (const violation of invariant(view, turn.turnIndex === workload.length - 1)) {
-            if (!found.has(violation.kind)) found.set(violation.kind, { ...violation, step: turn.turnIndex });
-          }
+          for (const violation of invariant(view, turn.turnIndex === workload.length - 1)) note(violation, turn.turnIndex);
         }
       },
     },
@@ -222,7 +231,8 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
     if (error?.name !== 'StoreTopologyError') throw error;
     add(rejectedStore(view, error, opened, Number(config.headWindowTokens) > 0));
   }).catch(addCrash));
-  return { found: [...found.values()], turns };
+  for (const violation of alarms(view, unread)) note(violation, turns.length);
+  return { found: [...found.values()], turns, alarmLines };
 }
 
 export async function shortest(store: SweepStore, kind: string, attempts = 150): Promise<SweepStore> {
@@ -240,18 +250,18 @@ export async function shortest(store: SweepStore, kind: string, attempts = 150):
   return { ...store, ops };
 }
 
-export interface SeedReport { store: SweepStore; turns: WatchedTurn[]; known: Set<string>; failure?: string }
+export interface SeedReport { store: SweepStore; turns: WatchedTurn[]; known: Set<string>; alarmLines: number; failure?: string }
 
 export async function sweepSeed(seed: number, mode: string): Promise<SeedReport> {
   const store = generateStore(seed, mode);
-  const { found, turns } = await runStore(store);
+  const { found, turns, alarmLines } = await runStore(store);
   const isKnown = (f: Found): boolean => KNOWN_FAILURES.some((k) => !k.avoided && k.kind === f.kind && k.modes.test(mode));
   const known = new Set(found.filter(isKnown).map((f) => f.kind));
   const fresh = found.find((f) => !isKnown(f));
-  if (!fresh) return { store, turns, known };
+  if (!fresh) return { store, turns, known, alarmLines };
   const small = await shortest(store, fresh.kind);
   const shown = (await runStore(small)).found.find((f) => f.kind === fresh.kind) ?? fresh;
-  return { store, turns, known, failure: [
+  return { store, turns, known, alarmLines, failure: [
     `${fresh.tracker}: ${fresh.kind}`, `  seed ${seed}, ${mode}, at step ${fresh.step}`,
     `  shortest found, ${small.ops.length} of ${store.ops.length} steps, at step ${shown.step}: ${shown.detail}`,
     ...small.ops.map((op) => `    ${JSON.stringify(op)}`),

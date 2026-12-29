@@ -110,6 +110,9 @@ export function unitsOf(stored: readonly StoredMessage[]): Unit[] {
 
 export interface Call { record: WatchedCall; turn: WatchedTurn; asked?: Reading; askedSize: number; all: Reading }
 
+/** A line CM logged, and the strategy's state then: the same step can cut the chunks anew. */
+export interface Alarm { line: string; snapshot: StrategySnapshot }
+
 export interface Step {
   turn: WatchedTurn;
   units: Unit[];
@@ -117,6 +120,7 @@ export interface Step {
   pinned: ReadonlySet<StoredMessage>;
   owners: ReadonlyMap<string, string>;
   calls: Call[];
+  alarms: readonly Alarm[];
 }
 
 export function ownersIn({ chunks, summaries }: StrategySnapshot): Map<string, string> {
@@ -151,7 +155,7 @@ export class StoreView {
 
   kept(): Set<string> { return this.folded({ memories: this.now.turn.snapshot.summaries.map((s) => memoryIn(s.content)) }); }
 
-  take(record: WatchedTurn): WatchedTurn {
+  take(record: WatchedTurn, alarms: readonly Alarm[]): WatchedTurn {
     for (const row of record.stored) if (!this.rows.has(row.id)) this.rows.set(row.id, row);
     const turn = { ...record, stored: record.stored.map((row) => this.rows.get(row.id)!) };
     const { stored, snapshot } = turn;
@@ -161,7 +165,7 @@ export class StoreView {
       return { record: call, turn, all: read(call.inputMessages), askedSize: asked ? sizeOf(asked) : 0, ...(asked ? { asked: read(asked) } : {}) };
     });
     const step: Step = {
-      turn, units, calls, pinned: pinnedIn(turn),
+      turn, units, calls, alarms, pinned: pinnedIn(turn),
       unitOf: new Map(units.flatMap((u) => u.rows.map((r) => [r, u] as const))),
       owners: ownersIn(snapshot),
     };
