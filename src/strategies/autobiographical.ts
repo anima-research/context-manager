@@ -22705,6 +22705,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  `asEstimated`: the caller prices messages by `postStripEstimates`, so
    *  the strip applies the verdicts that pass gave each image of each stored
    *  message's cut (cappedForSend), rather than counting the images it sends.
+   *  Counting them, it takes each at the position of the message it's stored
+   *  on, found as below.
    *  An image's verdict is its own message's: the one it's stored on
    *  (_storedOn), which is its own part where the entry joins a body's parts
    *  (joinParts), or, for an image in a tool result that pairing repair
@@ -22836,8 +22838,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
     // Counting what the entries send: each image at the position of the
     // message it's stored on (homeOf), so an image of a joined body at its
-    // own part's. An image with no resolvable position is stripped wherever
-    // a depth limit is set.
+    // own part's, and one in a tool result pairing repair moved at the
+    // message it was moved from. An image with no resolvable position counts
+    // last, and is stripped wherever a depth limit is set.
     const stripStart = depthTokens > 0 ? this.getImageStripStart(store, depthTokens) : 0;
 
     // The region each source position fell in when select() bucketed it. The
@@ -22868,22 +22871,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       keptImageBytes += blockBytes;
       return true;
     };
-    for (const { idx, pos } of ordered) {
+    const imagesOf = ordered.map(({ idx, pos }) => entries[idx].content.flatMap((block) =>
+      [...imagesIn([block])].map((image) => ({ image, home: homeOf(block, pos), keep: false }))));
+    // Newest first across the entries, not entry by entry: a moved result's
+    // entry can have no position, or another message's.
+    for (const found of imagesOf.flat().sort((a, b) => b.home - a.home)) found.keep = keeps(found.image, found.home);
+    for (const [k, { idx, pos }] of ordered.entries()) {
       const entry = entries[idx];
       const bucket = bucketAt(pos);
-      const found: Array<{ image: ContentBlock; home: number }> = [];
-      for (const block of entry.content) for (const image of imagesIn([block])) found.push({ image, home: homeOf(block, pos) });
-      const kept = new Map<number, boolean>();
-      for (const k of found.map((_, k) => k).sort((a, b) => found[b]!.home - found[a]!.home)) {
-        kept.set(k, keeps(found[k]!.image, found[k]!.home));
-      }
       let next = 0;
       // Every image the entry carries, nested in a tool_result included, in
       // the order postStripEstimates and imageStripReplay count them. A block
       // is copied only when an image in it goes, and the raw forms an edited
       // block carried are released, so a replay can't bring the image back.
       entry.content = replaceImages(entry.content, () => {
-        if (kept.get(next++)) return false;
+        if (imagesOf[k]![next++]?.keep) return false;
         // Stats-neutral: the bucket stays as its path tallied it (see the
         // doc above). selectAdaptive tallies at post-strip prices, so
         // reclaiming here would double-decrement there. The strip pass only

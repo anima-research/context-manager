@@ -14,6 +14,15 @@
   middle's document text is cut where it used to go out whole, and a compile
   its uncut price refused can now fit.
 - Each image is kept or stripped by the verdict of the part it's stored on.
+- **Without `adaptiveResolution` too**, an image in a tool result that pairing
+  repair moved up beside its call is now kept or stripped by the place of the
+  message it's stored on. It used to count as older than every other image, or
+  as part of a later message whose results it joined: `imageStripDepthTokens`
+  could strip it however recent it was, and `maxLiveImages` or
+  `maxLiveImageBytes` could strip it and keep an older one. Under
+  `imageStripHysteresisRatio` it was already judged by its own message. The
+  first compile after the upgrade can send a different image there, which
+  costs one cache miss and, with thinking binding, the thinking after it.
 - **Hosts upgrading a store where a split message holds a block other than
   text, or a part the cap cuts:** the first compile after the upgrade can send
   that message differently. The provider's cached prefix then misses once,
