@@ -58,6 +58,10 @@ export interface CompressionCallRecord {
   turnIndex: number;
   /** Messages array the compressor received. Opaque; shape determined by strategy. */
   inputMessages: unknown[];
+}
+
+/** A call as `onTurn` sees it, with the strategy's state when it was made. */
+export interface WatchedCall extends CompressionCallRecord {
   request: ProviderRequest;
   refused: boolean;
   windows: Windows | null;
@@ -94,14 +98,6 @@ export interface Windows { headStart: number; headEnd: number; recentStart: numb
 
 export interface TurnRecord {
   turnIndex: number;
-  stored: ReadonlyArray<StoredMessage>;
-  storedTokens: ReadonlyArray<number>;
-  windows: Windows | null;
-  pins: ReadonlyArray<readonly [first: string, last: string]>;
-  callOpen: boolean;
-  compiled: CompileResult | null;
-  compileThrew?: unknown;
-  idleBeforeCompile: StrategySnapshot | null;
   /**
    * Raw provider request as observed via onRequest. `null` when compile()
    * itself threw (no request was even attempted). When membrane.complete
@@ -118,6 +114,23 @@ export interface TurnRecord {
   compressionsThisTurn: CompressionCallRecord[];
 }
 
+/**
+ * A turn as `onTurn` sees it. It lists the whole store, so the harness builds
+ * it only for `onTurn` and doesn't keep it: kept, it grows with the square of
+ * the run's length.
+ */
+export interface WatchedTurn extends TurnRecord {
+  stored: ReadonlyArray<StoredMessage>;
+  storedTokens: ReadonlyArray<number>;
+  windows: Windows | null;
+  pins: ReadonlyArray<readonly [first: string, last: string]>;
+  callOpen: boolean;
+  compiled: CompileResult | null;
+  compileThrew?: unknown;
+  idleBeforeCompile: StrategySnapshot | null;
+  compressionsThisTurn: WatchedCall[];
+}
+
 export interface HarnessOptions {
   /**
    * Called when the strategy makes a compression call. Receives the
@@ -127,7 +140,7 @@ export interface HarnessOptions {
    */
   compressor: (call: CompressionCallRecord) => string | null;
   callsPerStep?: number;
-  onTurn?: (turn: TurnRecord) => void;
+  onTurn?: (turn: WatchedTurn) => void;
   storeRoot?: string;
   /**
    * Custom system prompt for agent turns. The harness discriminates agent
@@ -258,7 +271,9 @@ export async function runStrategyOnWorkload(
   );
   const tmpPath = join(tmpRoot, 'store.chronicle');
 
-  const compressionCalls: CompressionCallRecord[] = [];
+  let totalCompressions = 0;
+  let callsThisTurn: CompressionCallRecord[] = [];
+  let watchedCalls: WatchedCall[] = [];
   // Current turn index so the compressor callback (invoked synchronously
   // by MockAdapter inside membrane.complete) can stamp records correctly.
   // Kept as a closure variable updated each iteration.
@@ -277,18 +292,22 @@ export async function runStrategyOnWorkload(
       const messages =
         ((req as { messages?: unknown[] }).messages as unknown[]) ?? [];
       const record: CompressionCallRecord = {
-        callIndex: compressionCalls.length + 1,
+        callIndex: ++totalCompressions,
         turnIndex: currentTurn,
         inputMessages: messages,
+      };
+      callsThisTurn.push(record);
+      const watched: WatchedCall | undefined = opts.onTurn && {
+        ...record,
         request: req,
         refused: false,
         windows: cm && windowsOf(strategy, viewOf(cm)),
         snapshot: snapshotStrategy(strategy),
       };
-      compressionCalls.push(record);
+      if (watched) watchedCalls.push(watched);
       const answer = opts.compressor(record);
       if (answer !== null) return answer;
-      record.refused = true;
+      if (watched) watched.refused = true;
       adapter.refused.add(req);
       return '';
     },
@@ -337,8 +356,9 @@ export async function runStrategyOnWorkload(
       currentTurn = i;
       const turn = workload[i];
       const callsPerStep = ('callsPerStep' in turn ? turn.callsPerStep : undefined) ?? opts.callsPerStep;
-      const compressionsBefore = compressionCalls.length;
-      const made = (): number => compressionCalls.length - compressionsBefore;
+      callsThisTurn = [];
+      watchedCalls = [];
+      const made = (): number => callsThisTurn.length;
       summarizer.mayCall = () => callsPerStep === undefined || made() < callsPerStep;
       if ('reopen' in turn) {
         await cm.close();
@@ -442,27 +462,30 @@ export async function runStrategyOnWorkload(
       }
 
       const snapshot = snapshotStrategy(strategy);
-      const compressionsThisTurn = compressionCalls.slice(compressionsBefore);
-
-      const view = viewOf(cm);
-      const stored = cm.getAllMessages();
       const record: TurnRecord = {
         turnIndex: i,
-        stored,
-        storedTokens: stored.map((message) => view.estimateTokens(message)),
-        windows: windowsOf(strategy, view),
-        pins: cm.listPins().map((pin) => [pin.firstMessageId, pin.lastMessageId] as const),
-        callOpen,
-        compiled,
-        compileThrew,
-        idleBeforeCompile,
         rawRequest: rawReq,
         compileError,
         snapshot,
-        compressionsThisTurn,
+        compressionsThisTurn: callsThisTurn,
       };
       perTurn.push(record);
-      opts.onTurn?.(record);
+      if (opts.onTurn) {
+        const view = viewOf(cm);
+        const stored = cm.getAllMessages();
+        opts.onTurn({
+          ...record,
+          stored,
+          storedTokens: stored.map((message) => view.estimateTokens(message)),
+          windows: windowsOf(strategy, view),
+          pins: cm.listPins().map((pin) => [pin.firstMessageId, pin.lastMessageId] as const),
+          callOpen,
+          compiled,
+          compileThrew,
+          idleBeforeCompile,
+          compressionsThisTurn: watchedCalls,
+        });
+      }
 
       if (opts.verbose) {
         const activeSummaries = snapshot.summaries.filter(
@@ -472,14 +495,14 @@ export async function runStrategyOnWorkload(
           `  [${label}] turn ${i + 1}/${workload.length}: ` +
             `chunks=${snapshot.chunks.length}, ` +
             `summaries(active)=${activeSummaries}, ` +
-            `compressions+${compressionsThisTurn.length} (total ${compressionCalls.length})\n`,
+            `compressions+${callsThisTurn.length} (total ${totalCompressions})\n`,
         );
       }
     }
 
     return {
       perTurn,
-      totalCompressions: compressionCalls.length,
+      totalCompressions,
       compileErrors,
     };
   } finally {

@@ -1,5 +1,5 @@
 import type { StoredMessage } from '../../src/index.js';
-import type { CompressionCallRecord, StrategySnapshot, SummarySnapshot, TurnRecord } from './strategy-runner.js';
+import type { CompressionCallRecord, StrategySnapshot, SummarySnapshot, WatchedCall, WatchedTurn } from './strategy-runner.js';
 
 export const REFUSED = 'zz-refused';
 export const REFUSED_ONCE_RECALLED = 'zz-echo';
@@ -108,10 +108,10 @@ export function unitsOf(stored: readonly StoredMessage[]): Unit[] {
   return units;
 }
 
-export interface Call { record: CompressionCallRecord; turn: TurnRecord; asked?: Reading; askedSize: number; all: Reading }
+export interface Call { record: WatchedCall; turn: WatchedTurn; asked?: Reading; askedSize: number; all: Reading }
 
 export interface Step {
-  turn: TurnRecord;
+  turn: WatchedTurn;
   units: Unit[];
   unitOf: ReadonlyMap<StoredMessage, Unit>;
   pinned: ReadonlySet<StoredMessage>;
@@ -126,7 +126,7 @@ export function ownersIn({ chunks, summaries }: StrategySnapshot): Map<string, s
   ]);
 }
 
-function pinnedIn({ stored, pins }: TurnRecord): Set<StoredMessage> {
+function pinnedIn({ stored, pins }: WatchedTurn): Set<StoredMessage> {
   const at = new Map(stored.map((r, i) => [r.id, i]));
   const named = pins.flatMap(([first, last]) => stored.slice(at.get(first) ?? 0, (at.get(last) ?? -1) + 1));
   const bodies = new Set(named.flatMap((r) => r.bodyGroupId ?? []));
@@ -151,7 +151,7 @@ export class StoreView {
 
   kept(): Set<string> { return this.folded({ memories: this.now.turn.snapshot.summaries.map((s) => memoryIn(s.content)) }); }
 
-  take(record: TurnRecord): TurnRecord {
+  take(record: WatchedTurn): WatchedTurn {
     for (const row of record.stored) if (!this.rows.has(row.id)) this.rows.set(row.id, row);
     const turn = { ...record, stored: record.stored.map((row) => this.rows.get(row.id)!) };
     const { stored, snapshot } = turn;

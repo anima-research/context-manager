@@ -8,7 +8,7 @@ import {
 import type { StoreTopologyError } from '../../src/strategies/autobiographical.js';
 import { KNOWN_FAILURES } from './sweep-known-failures.js';
 import { FOLDING_MODES } from './folding-modes.js';
-import { runStrategyOnWorkload, snapshotStrategy, type CompressionCallRecord, type StrategySnapshot, type TurnRecord } from './strategy-runner.js';
+import { runStrategyOnWorkload, snapshotStrategy, type CompressionCallRecord, type StrategySnapshot, type WatchedTurn } from './strategy-runner.js';
 import { everyLaterChunkCompresses } from './sweep-compression.js';
 import { rejectedStore, requestsKeepUnitsWhole } from './sweep-requests.js';
 import {
@@ -148,7 +148,7 @@ function summarize(call: CompressionCallRecord): string | null {
 }
 
 export interface Found extends Violation { step: number }
-export interface SweepRun { found: Found[]; turns: TurnRecord[] }
+export interface SweepRun { found: Found[]; turns: WatchedTurn[] }
 
 async function quietly<T>(body: () => Promise<T>): Promise<T> {
   const { warn, error, log } = console;
@@ -199,7 +199,7 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
   };
   const found = new Map<string, Found>();
   const view = new StoreView(store);
-  const turns: TurnRecord[] = [];
+  const turns: WatchedTurn[] = [];
   const run = (): Promise<unknown> => quietly(() => runStrategyOnWorkload(
     make,
     workload,
@@ -240,7 +240,7 @@ export async function shortest(store: SweepStore, kind: string, attempts = 150):
   return { ...store, ops };
 }
 
-export interface SeedReport { store: SweepStore; turns: TurnRecord[]; known: Set<string>; failure?: string }
+export interface SeedReport { store: SweepStore; turns: WatchedTurn[]; known: Set<string>; failure?: string }
 
 export async function sweepSeed(seed: number, mode: string): Promise<SeedReport> {
   const store = generateStore(seed, mode);

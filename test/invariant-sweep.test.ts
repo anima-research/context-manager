@@ -2,15 +2,15 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { KNOWN_FAILURES } from './_harness/sweep-known-failures.js';
-import type { CompressionCallRecord, TurnRecord } from './_harness/strategy-runner.js';
+import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
 import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed } from './_harness/sweep.js';
 import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
 
-const modelOf = (call: CompressionCallRecord): unknown => (call.request as { model?: unknown }).model;
+const modelOf = (call: WatchedCall): unknown => (call.request as { model?: unknown }).model;
 
-function switchesWithChunksWaiting(turns: readonly TurnRecord[]): boolean {
+function switchesWithChunksWaiting(turns: readonly WatchedTurn[]): boolean {
   const at = turns.findIndex((turn) => turn.compressionsThisTurn.some((call) => modelOf(call) === 'other-summarizer'));
   return at > 0 && turns[at - 1]!.snapshot.chunks.some((chunk) => !chunk.compressed);
 }

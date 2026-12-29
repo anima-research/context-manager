@@ -1,5 +1,5 @@
 import type { StoredMessage } from '../../src/index.js';
-import type { TurnRecord } from './strategy-runner.js';
+import type { WatchedTurn } from './strategy-runner.js';
 import {
   has, idsOf, inHead, isFullChunk, isRefusable, leavesUnder, memoryIn, partsOf, RECENT_TOKENS, shownRaw, sizeOf, SUMMARIZER_LIMIT, wasInHead, wasReady,
   type Call, type Invariant, type Step, type StoreView, type Violation,
@@ -37,7 +37,7 @@ function whyRefused(view: StoreView, { record, turn, all, asked }: Call): string
   return `its request carries a refused chunk${isInOverlappingChunk(view, turn, refused) ? ' that overlaps the summary of an unfinished call' : ''}`;
 }
 
-function isInOverlappingChunk(view: StoreView, turn: TurnRecord, row: StoredMessage): boolean {
+function isInOverlappingChunk(view: StoreView, turn: WatchedTurn, row: StoredMessage): boolean {
   const chunk = turn.snapshot.chunks.find((c) => c.messageIds.includes(row.id));
   return chunk !== undefined && overlap(view, chunk.messageIds.map((id) => view.rows.get(id)!)) === UNFINISHED;
 }
