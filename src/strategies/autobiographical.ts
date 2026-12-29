@@ -11014,18 +11014,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (across.has(s.id)) continue;
         across.add(s.id);
         if (byId.get(s.id)?.level === 1) leftOutL1s.push(s.id);
-        pending.push(...listing(s.id));
-      }
-    };
-    const leaveOutHoldersOf = (asked: ReadonlySet<string>): void => {
-      if (asked.size === 0) return;
-      for (const s of this.summaries) {
-        if (s.sourceLevel === 0 && !across.has(s.id) && s.sourceIds.some((id) => asked.has(id))) leaveOut(s);
+        for (const above of listing(s.id)) pending.push(above);
       }
     };
     const sent = new Set<string>();
-    for (let i = 0; i < messages.length; i++) if (sentRaw(i)) sent.add(messages[i]!.id);
-    leaveOutHoldersOf(sent);
+    for (let i = 0; i < messages.length; i++) {
+      const id = messages[i]!.id;
+      if (sentRaw(i) && position.get(id) === i) sent.add(id);
+    }
+    if (sent.size > 0) {
+      for (const s of this.summaries) if (s.sourceLevel === 0 && s.sourceIds.some((id) => sent.has(id))) leaveOut(s);
+    }
     if (leftOutL1s.length > 0) {
       const partners = new Map<number, number[]>();
       const link = (a: number, b: number): void => {
@@ -11043,19 +11042,30 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           }
         }
       }
-      while (leftOutL1s.length > 0) {
-        const asked = new Set<string>();
-        for (const id of leftOutL1s.splice(0)) {
-          const leaves = new Set<MessageId>();
-          const s = byId.get(id);
-          if (s) this.expandSummaryToLeafMessageIds(s, byId, leaves);
-          for (const leaf of leaves) {
-            const p = position.get(leaf);
-            if (p === undefined || sentRaw(p)) continue;
-            for (const q of partners.get(p) ?? []) if (!sentRaw(q) && !keptRaw(q)) asked.add(messages[q]!.id);
+      // Who holds each call and result, read once: leaving one L1 out can lead
+      // to the next all along a history.
+      const holders = new Map<number, SummaryEntry[]>();
+      for (const s of this.summaries) {
+        if (s.sourceLevel !== 0) continue;
+        for (const id of s.sourceIds) {
+          const p = position.get(id);
+          if (p === undefined || !partners.has(p)) continue;
+          const held = holders.get(p);
+          if (held) held.push(s);
+          else holders.set(p, [s]);
+        }
+      }
+      for (let next = leftOutL1s.pop(); next !== undefined; next = leftOutL1s.pop()) {
+        const leaves = new Set<MessageId>();
+        this.expandSummaryToLeafMessageIds(byId.get(next)!, byId, leaves);
+        for (const leaf of leaves) {
+          const p = position.get(leaf);
+          if (p === undefined || sentRaw(p)) continue;
+          for (const q of partners.get(p) ?? []) {
+            if (sentRaw(q) || keptRaw(q)) continue;
+            for (const holder of holders.get(q) ?? []) leaveOut(holder);
           }
         }
-        leaveOutHoldersOf(asked);
       }
     }
     this.leftOutAcross = across.size;

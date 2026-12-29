@@ -25,7 +25,7 @@ class Across extends AutobiographicalStrategy {
 
 /** What the rule says, worked out from every summary's own messages. */
 function byDefinition(
-  rows: readonly Summary[], messages: readonly Row[], partners: ReadonlyMap<number, number>,
+  rows: readonly Summary[], messages: readonly Row[], partners: ReadonlyMap<number, readonly number[]>,
   sent: (i: number) => boolean, kept: (i: number) => boolean,
 ): string[] {
   const byId = new Map(rows.map((s) => [s.id, s]));
@@ -40,9 +40,10 @@ function byDefinition(
     for (const id of [...out]) {
       if (byId.get(id)!.level !== 1) continue;
       for (const p of over.get(id)!) {
-        const q = partners.get(p);
-        if (sent(p) || q === undefined || sent(q) || kept(q)) continue;
-        for (const s of rows) if (!out.has(s.id) && over.get(s.id)!.has(q)) { out.add(s.id); grew = true; }
+        for (const q of sent(p) ? [] : partners.get(p) ?? []) {
+          if (sent(q) || kept(q)) continue;
+          for (const s of rows) if (!out.has(s.id) && over.get(s.id)!.has(q)) { out.add(s.id); grew = true; }
+        }
       }
     }
   }
@@ -57,19 +58,22 @@ function random(seed: number): (n: number) => number {
   };
 }
 
-/** A history with calls answered up to 40 messages later, L1s over most of it (some twice, some naming a message that is gone), and merges above. */
+/** A history with one or two calls a message, answered up to 40 messages later in one message or two, L1s over most of it (some twice, some naming a message that is gone), and merges above. */
 function history(seed: number, count: number) {
   const pick = random(seed);
   const messages: Row[] = Array.from({ length: count }, (_, i) => ({ id: `m${i}`, content: [{ type: 'text', text: `line ${i}` }] }));
-  const partners = new Map<number, number>();
+  const partners = new Map<number, number[]>();
+  const link = (a: number, b: number): void => { partners.set(a, [...partners.get(a) ?? [], b]); };
   for (let n = 0; n < count / 10; n++) {
     const call = pick(count - 41);
-    const result = call + 1 + pick(40);
-    if (partners.has(call) || partners.has(result)) continue;
-    messages[call]!.content = [{ type: 'tool_use', id: `t${n}`, name: 'look', input: {} }] as ContentBlock[];
-    messages[result]!.content = [{ type: 'tool_result', toolUseId: `t${n}`, content: 'seen' }] as ContentBlock[];
-    partners.set(call, result);
-    partners.set(result, call);
+    const results = Array.from({ length: 1 + pick(2) }, () => call + 1 + pick(40));
+    if (new Set(results).size < results.length || [call, ...results].some((i) => partners.has(i))) continue;
+    messages[call]!.content = results.map((_, k) => ({ type: 'tool_use', id: `t${n}.${k}`, name: 'look', input: {} })) as ContentBlock[];
+    results.forEach((result, k) => {
+      messages[result]!.content = [{ type: 'tool_result', toolUseId: `t${n}.${k}`, content: 'seen' }] as ContentBlock[];
+      link(call, result);
+      link(result, call);
+    });
   }
   const rows: Summary[] = [];
   let level: Summary[] = [];
@@ -128,5 +132,40 @@ describe('the summaries that cross into a window', () => {
     const l1s = across.filter((id) => id.startsWith('L1-')).length;
     assert.ok(l1s > 0 && rows.length > 500);
     assert.ok(strategy.expanded <= l1s, `expanded ${strategy.expanded} summaries to find ${across.length} of ${rows.length}`);
+  });
+
+  it('are found in a few passes over the summaries when each one leads to the next', () => {
+    const count = 400;
+    const messages: Row[] = [];
+    const rows: Summary[] = [];
+    let reads = 0;
+    // Each L1 holds the result of a call the one before it made.
+    for (let n = 0; n < count; n++) {
+      const at = messages.length;
+      messages.push(
+        { id: `m${at}`, content: [{ type: 'tool_result', toolUseId: `t${n - 1}`, content: 'seen' }] as ContentBlock[] },
+        { id: `m${at + 1}`, content: [{ type: 'tool_use', id: `t${n}`, name: 'look', input: {} }] as ContentBlock[] },
+      );
+      const ids = [`m${at}`, `m${at + 1}`];
+      rows.push({
+        id: `L1-${n}`, level: 1, sourceLevel: 0, content: 'recalled', tokens: 5, created: 0, sourceRange: { first: ids[0], last: ids[1] },
+        get sourceIds() { reads++; return ids; },
+      });
+    }
+    const strategy = new Across(rows);
+    reads = 0;
+    assert.strictEqual(strategy.ask(messages, (i) => i === 0, () => false).length, count, 'premise: the first leads to all the others');
+    assert.ok(reads <= 5 * count, `read the sources of ${count} summaries ${reads} times`);
+  });
+
+  it('goes by the place of the last message with an id, as the rest of the select does', () => {
+    const messages: Row[] = [
+      { id: 'h', content: [{ type: 'text', text: 'first' }] },
+      { id: 'x', content: [{ type: 'tool_use', id: 't', name: 'look', input: {} }] as ContentBlock[] },
+      { id: 'r', content: [{ type: 'tool_result', toolUseId: 't', content: 'seen' }] as ContentBlock[] },
+      { id: 'x', content: [{ type: 'text', text: 'the id again' }] },
+    ];
+    const l1 = (id: string, sourceIds: string[]): Summary => ({ id, level: 1, sourceLevel: 0, sourceIds, content: 'recalled', tokens: 5, created: 0, sourceRange: { first: sourceIds[0], last: sourceIds.at(-1) } });
+    assert.deepStrictEqual(new Across([l1('A', ['h', 'r']), l1('B', ['x'])]).ask(messages, (i) => i === 0, () => false), ['A']);
   });
 });
