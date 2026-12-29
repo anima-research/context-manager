@@ -70,8 +70,9 @@ function stuckChunks(view: StoreView, kept: ReadonlySet<string>): Violation[] {
     if (overlaps) return as(`a chunk stays raw: ${overlaps}`);
     const call = view.calls.filter(({ asked }) => asked && rows.some((r) => partsOf(r).some((p) => shownRaw(p, asked) === 'raw'))).at(-1);
     if (!call) return as('a chunk stays raw: it was never asked for');
-    return isRefusable(call.asked!.text) || isRefusable([...call.asked!.answered.values()]) || call.askedSize > SUMMARIZER_LIMIT
-      ? [] : as(`a chunk stays raw: ${whyRefused(view, call)}`);
+    if (isRefusable(call.asked!.text) || isRefusable([...call.asked!.answered.values()])) return [];
+    if (call.askedSize <= SUMMARIZER_LIMIT) return as(`a chunk stays raw: ${whyRefused(view, call)}`);
+    return as(`a chunk stays raw: ${rows.some((r) => sizeOf(r.content) > SUMMARIZER_LIMIT) ? 'one message in it' : 'the whole of it, but no message alone,'} is too large for the summarizer`);
   });
 }
 

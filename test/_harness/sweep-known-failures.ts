@@ -107,6 +107,10 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/hierarchical', [together(2, 50, 28), say(37, 'refused once recalled'), apart(4, 46, 26), say(571)]),
   },
   {
+    issue: '#456', kind: 'a chunk stays raw: one message in it is too large for the summarizer', modes: /hierarchical$/,
+    shownBy: inStore('autobiographical/hierarchical', [say(8_500), say(60), say(60), say(60), say(400)]),
+  },
+  {
     issue: '#456', kind: 'a merge is held: its request is too long with the head window in it', modes: FOLDING,
     shownBy: inStore('knowledge/hierarchical', [
       apart(3, 20, 17), newTopic, say(79, 'refused once recalled'), say(29), say(40), say(44), newTopic, say(8_500),
