@@ -44,7 +44,10 @@ const rateLimited = (retryAfterMs: number) =>
 const UNSERVED: Array<[string, unknown]> = [
   ['a 400 with model_not_found', { httpStatus: 400, providerErrorCode: 'model_not_found' }],
   ['a 404 with model_not_found', { httpStatus: 404, providerErrorCode: 'model_not_found' }],
-  ['a 404 with not_found_error', { httpStatus: 404, providerErrorCode: 'not_found_error' }],
+  ["Anthropic's 404", {
+    httpStatus: 404, providerErrorCode: 'not_found_error',
+    message: '404 {"type":"error","error":{"type":"not_found_error","message":"model: zz no such model"},"request_id":"req_1"}',
+  }],
 ].map(([name, fields]) => [name as string, Object.assign(new Error('zz no such model'), { type: 'invalid_request', retryable: false }, fields)]);
 /** The caller's provider admission refusing a call to a held model: no call was made. */
 const deferred = (retryAfterMs?: number) => Object.assign(
@@ -631,6 +634,10 @@ describe('a compression model the provider does not serve', () => {
   for (const [name, fields] of [
     ['another invalid_request 400', { httpStatus: 400, providerErrorCode: 'invalid_value' }],
     ["a 404 without a code, as OpenRouter's for content no endpoint takes", { httpStatus: 404 }],
+    ['a not_found_error about something else in the request', {
+      httpStatus: 404, providerErrorCode: 'not_found_error',
+      message: '404 {"type":"error","error":{"type":"not_found_error","message":"image not found: https://example.com/a.png"}}',
+    }],
   ] as Array<[string, object]>) {
     it(`control: ${name} still quarantines the chunk and pauses nothing`, async () => {
       const error = Object.assign(new Error('zz bad request'), { type: 'invalid_request' }, fields);
