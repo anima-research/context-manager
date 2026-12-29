@@ -83,8 +83,8 @@ function stuckChunks(view: StoreView, kept: ReadonlySet<string>): Violation[] {
     if (call.askedSize > SUMMARIZER_LIMIT) {
       return as(`a chunk stays raw: ${rows.some((r) => sizeOf(r.content) > SUMMARIZER_LIMIT) ? 'one message in it' : 'the whole of it, but no message alone,'} is too large for the summarizer`);
     }
-    // The one excuse: the summarizer refuses the chunk itself.
-    if (isRefusable(call.asked!.text) || isRefusable([...call.asked!.answered.values()])) return [];
+    // The one excuse: the summarizer refuses the chunk itself. A request over its limit fails before that (record.refused).
+    if (call.record.refused && (isRefusable(call.asked!.text) || isRefusable([...call.asked!.answered.values()]))) return [];
     return as(`a chunk stays raw: ${whyRefused(view, call)}`);
   });
 }
