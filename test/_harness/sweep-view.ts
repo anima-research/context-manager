@@ -7,7 +7,9 @@ export const SUMMARIZER_LIMIT = 8_000;
 export const CHUNK_TOKENS = 200;
 export const RECENT_TOKENS = 300;
 export const RESERVE = 200;
+// rebuildChunks in src/strategies/autobiographical.ts: `currentChunk.length >= 4`.
 const CHUNK_ROWS = 4;
+// estimateBlockTokensRaw in src/message-store.ts: 20 for a call's name and id, and here 2 for its input.
 const CALL_TOKENS = 22;
 export const sizeOf = (value: unknown): number => Math.ceil(JSON.stringify(value).length / 4);
 export const isRefusable = (value: unknown): boolean => JSON.stringify(value).includes(REFUSED);
@@ -25,6 +27,7 @@ const blocksOf = (message: unknown): Block[] => {
 const textOf = (content: unknown): string =>
   typeof content === 'string' ? content : Array.isArray(content) ? (content as Block[]).map((b) => b.text ?? '').join('\n') : '';
 
+// The turn before the asked part, in src/strategies/autobiographical.ts.
 const ASKED = 'You will soon form a new memory';
 
 export function askedPart({ inputMessages }: CompressionCallRecord): unknown[] | undefined {
@@ -37,6 +40,7 @@ export function askedPart({ inputMessages }: CompressionCallRecord): unknown[] |
 
 const callText = ({ name, input }: Pick<Block, 'name' | 'input'>): string => JSON.stringify([name, input]);
 
+// STUB_TOOL_RESULT_TEXT in src/strategies/autobiographical.ts.
 const STUB = "[this call's result isn't shown in this context";
 
 export interface Reading {
@@ -132,6 +136,7 @@ export function ownersIn({ chunks, summaries }: StrategySnapshot): Map<string, s
   ]);
 }
 
+// A pin covers every shard of the messages it names (pinPositions).
 function pinnedIn({ stored, pins }: WatchedTurn): Set<StoredMessage> {
   const at = new Map(stored.map((r, i) => [r.id, i]));
   const named = pins.flatMap(([first, last]) => stored.slice(at.get(first) ?? 0, (at.get(last) ?? -1) + 1));
@@ -145,6 +150,8 @@ export class StoreView {
   readonly rows = new Map<string, StoredMessage>();
   readonly made = new Set<number>();
   readonly firstOwned = new Map<string, Step>();
+  /** The windowed strategy's own reAnchorFraction. */
+  reAnchor = NaN;
   private readonly memories = new Map<number, ReadonlySet<string>>();
 
   constructor(readonly store: { mode: string; budget: number }) {}
@@ -182,6 +189,7 @@ export class StoreView {
       if (this.memories.has(n) || !call) continue;
       const raw = stored.flatMap(partsOf).filter((p) => shownRaw(p, call.asked ?? call.all) === 'raw').map((p) => p.key);
       const shown = new Set([...raw, ...this.folded(call.all)]);
+      // A memory holds only what its request showed: the chunk asked for, or for a merge what its sources held and the request still had.
       const merged = this.folded({ memories: sourceIds.map((id) => memoryIn(texts.get(id) ?? '')) });
       this.memories.set(n, call.asked ? new Set(raw) : new Set([...merged].filter((key) => shown.has(key))));
     }
@@ -206,6 +214,7 @@ export function startWithin(tokens: readonly number[], limit: number): number {
 export const inHead = ({ turn: { windows } }: Step, at: number): boolean => windows !== null && at >= windows.headStart && at < windows.headEnd;
 export const wasInHead = (step: Step, row: StoredMessage | undefined): boolean => inHead(step, step.turn.stored.findIndex((r) => r === row));
 
+// Whether `b` was stored before the recent window when the chunk of `a` was first seen.
 export function wasReady(view: StoreView, a: StoredMessage, b: StoredMessage | undefined): boolean {
   const { turn } = view.firstOwned.get(a.id) ?? view.now;
   const at = turn.stored.findIndex((r) => r.id === b?.id);

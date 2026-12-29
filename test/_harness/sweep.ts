@@ -59,6 +59,7 @@ const configOf = (store: SweepStore): Record<string, unknown> => ({
   compressionSourceOnlyFallback: store.sourceOnlyFallback, compressionContextBudgetTokens: SUMMARIZER_LIMIT,
 });
 
+// With adaptive resolution a message over 2 * targetChunkTokens is stored in shards; a call must stay under that (#478).
 const SHARDS_LONG_TEXT = /flat-profile|oldest-first|kv-/;
 
 export function generateStore(seed: number, mode: string): SweepStore {
@@ -196,6 +197,7 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
   let strategy: ContextStrategy;
   const make = (changed?: Record<string, unknown>): ContextStrategy => {
     const made = strategy = MODES.get(store.mode)!(config = { ...config, ...changed });
+    if (made instanceof WindowedPassthroughStrategy) view.reAnchor = (made as unknown as { reAnchorFraction: number }).reAnchorFraction;
     if (made instanceof AutobiographicalStrategy) {
       const audit = made.auditStoreTopology.bind(made);
       made.auditStoreTopology = (messages) => {

@@ -5,6 +5,7 @@ import {
   type Alarm, type Call, type Invariant, type Step, type StoreView, type Violation,
 } from './sweep-view.js';
 
+// checkMergeThreshold in src/strategies/autobiographical.ts merges up to L3; higher levels, which only the adaptive modes have, aren't judged.
 const TOP_LEVEL = 3;
 const UNFINISHED = 'it overlaps the summary of an unfinished call';
 
@@ -18,18 +19,24 @@ function whyRefused(view: StoreView, { record, turn, all, asked }: Call): string
   if (size > SUMMARIZER_LIMIT) {
     const isTooLongFor = (test: (row: StoredMessage) => boolean): boolean =>
       size - history.filter(test).reduce((sum, r) => sum + sizeOf(r.content), 0) <= SUMMARIZER_LIMIT;
+    // #332: pinned messages go into every request, whatever they cost.
     if (isTooLongFor(isPinnedBefore)) return 'its request is too long with the pinned messages in it';
+    // #456: so does the head window.
     if (isTooLongFor((r) => wasInHead(now, r))) return 'its request is too long with the head window in it';
+    // #303: a chunk that can't be compressed is raw in every later request.
     return `its request is too long${isTooLongFor((r) => isInOverlappingChunk(view, turn, r)) ? ' with a chunk in it that overlaps the summary of an unfinished call' : ''}`;
   }
   if (!record.refused) return 'it was answered, and nothing was kept';
+  // #456: a summary with refused text is recalled in later requests. Once a merge record holds it, it must be left out (#553).
   const last = view.steps[turn.turnIndex - 1]?.turn.snapshot;
   const under = leavesUnder(turn.snapshot.summaries);
   const memory = turn.snapshot.summaries.find((s) => isRefusable(s.content) && all.memories.has(memoryIn(s.content)) && under(s.id).some((id) => before.has(id)));
   if (memory) return `its request recalls a refused summary${last?.heldMerges.some((held) => held.includes(memory.id)) ? ' that a merge record holds' : ''}`;
   const refused = history.find((r) => isRefusable(r.content));
   if (!refused) return 'its request was refused for nothing in it';
+  // The request changed, so the chunk must be tried again.
   if (!now.turn.stored.includes(refused)) return 'the refused message in its request is gone, and it is not tried again';
+  // #456, for a refused message in the parts every request carries.
   if (isPinnedBefore(refused)) return 'its request carries a refused message under a pin';
   const isLoose = !now.turn.snapshot.chunks.some((c) => c.messageIds.includes(refused.id));
   if (wasInHead(now, refused) || (isLoose && view.steps.some((earlier) => wasInHead(earlier, refused)))) return 'its request carries a refused message in the head window';
@@ -42,6 +49,7 @@ function isInOverlappingChunk(view: StoreView, turn: WatchedTurn, row: StoredMes
   return chunk !== undefined && overlap(view, chunk.messageIds.map((id) => view.rows.get(id)!)) === UNFINISHED;
 }
 
+// #303: the rest of a unit whose chunk closed too early is in a chunk with later messages, and the overlap guard in compressChunk refuses that chunk for good.
 function overlap(view: StoreView, rows: readonly StoredMessage[], owners = view.now.owners): string | undefined {
   const { unitOf } = view.now;
   const owned = rows.map((r) => (owners.get(r.id)?.startsWith('L') ? owners.get(r.id) : undefined));
@@ -60,6 +68,7 @@ function stuckChunks(view: StoreView, kept: ReadonlySet<string>): Violation[] {
     const rows = messageIds.flatMap((id) => view.rows.get(id) ?? []).filter((r) => stored.has(r));
     const lacking = rows.filter((r) => {
       const call = unitOf.get(r)?.rows[0];
+      // A result without its call is no loss of the chunk: requestsKeepUnitsWhole judges the cut.
       const isParted = has(r, 'result') && call !== undefined && (!rows.includes(call) || owners.get(call.id) !== owners.get(r.id));
       return !isParted && !isKept(r);
     });
@@ -70,6 +79,7 @@ function stuckChunks(view: StoreView, kept: ReadonlySet<string>): Violation[] {
     if (overlaps) return as(`a chunk stays raw: ${overlaps}`);
     const call = view.calls.filter(({ asked }) => asked && rows.some((r) => partsOf(r).some((p) => shownRaw(p, asked) === 'raw'))).at(-1);
     if (!call) return as('a chunk stays raw: it was never asked for');
+    // The one excuse: the summarizer refuses the chunk itself.
     if (isRefusable(call.asked!.text) || isRefusable([...call.asked!.answered.values()])) return [];
     if (call.askedSize <= SUMMARIZER_LIMIT) return as(`a chunk stays raw: ${whyRefused(view, call)}`);
     return as(`a chunk stays raw: ${rows.some((r) => sizeOf(r.content) > SUMMARIZER_LIMIT) ? 'one message in it' : 'the whole of it, but no message alone,'} is too large for the summarizer`);
@@ -79,6 +89,7 @@ function stuckChunks(view: StoreView, kept: ReadonlySet<string>): Violation[] {
 function unchunked(view: StoreView): Violation[] {
   const { turn: { stored, storedTokens, idleBeforeCompile }, unitOf, pinned } = view.now;
   const owned = new Set(idleBeforeCompile!.chunks.flatMap((c) => c.messageIds));
+  // As getUnheldRecentWindowStart, but one message more, and a whole unit: an old message is one before both.
   let recent = stored.length;
   for (let sum = 0; recent > 0 && sum <= RECENT_TOKENS;) sum += storedTokens[--recent]!;
   const unit = unitOf.get(stored[recent]!);
@@ -101,6 +112,7 @@ function heldMerges(view: StoreView): Violation[] {
   return idleBeforeCompile!.heldMerges.flatMap((held) => {
     const sources = held.flatMap((id) => summaries.get(id) ?? []);
     const sent = sources.flatMap((s) => (s.level === 1 ? [] : s.sourceIds.map((id) => summaries.get(id)?.content ?? '')));
+    // Excused: refused text in what the merge sends, or a source that lost a message, whose merge is held on purpose.
     if (sources.length < held.length || isRefusable(sent)) return [];
     const rows = new Set(held.flatMap(under));
     if ([...rows].some((id) => !isStored.has(id))) return [];
@@ -124,6 +136,7 @@ function unmerged(view: StoreView): Violation[] {
   const { summaries, heldMerges: held } = idleBeforeCompile!;
   const at = new Map(stored.map((r, i) => [r.id, i]));
   const under = leavesUnder(summaries);
+  // Summaries that no merge took, over messages without a gap; mergeThreshold is 2, so of three side by side two must merge.
   const free = summaries.filter((s) => !s.parentId && s.level < TOP_LEVEL && !held.flat().includes(s.id)).map(({ id, level }) => {
     const rows = under(id).map((row) => at.get(row) ?? NaN);
     return { id, level, first: Math.min(...rows), last: Math.max(...rows), count: rows.length };
@@ -154,6 +167,7 @@ export const everyLaterChunkCompresses: Invariant = (view, last) => {
   const stuck = [...stuckChunks(view, view.kept()), ...unchunked(view), ...heldMerges(view), ...unmerged(view)];
   stuckAt.set(view.now, stuck);
   if (calls.length > 0) return [];
+  // The compile can queue work after the lane went idle, so only what stands for two idle steps counts.
   const earlier = new Set((stuckAt.get(view.steps.at(-2)!) ?? []).map(({ kind, detail }) => `${kind} ${detail}`));
   return stuck.filter(({ kind, detail }) => earlier.has(`${kind} ${detail}`));
 };
