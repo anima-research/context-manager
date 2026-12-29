@@ -48,6 +48,9 @@ const UNSERVED: Array<[string, unknown]> = [
     httpStatus: 404, providerErrorCode: 'not_found_error',
     message: '404 {"type":"error","error":{"type":"not_found_error","message":"model: zz no such model"},"request_id":"req_1"}',
   }],
+  ["Anthropic's 404 through the openai-compatible adapter", {
+    httpStatus: 404, providerErrorCode: 'not_found_error', message: 'openai-compatible API error 404: model: zz no such model was not found.',
+  }],
 ].map(([name, fields]) => [name as string, Object.assign(new Error('zz no such model'), { type: 'invalid_request', retryable: false }, fields)]);
 /** The caller's provider admission refusing a call to a held model: no call was made. */
 const deferred = (retryAfterMs?: number) => Object.assign(
