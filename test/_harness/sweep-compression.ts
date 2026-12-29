@@ -136,6 +136,7 @@ const stuckAt = new WeakMap<Step, Violation[]>();
 
 export const everyLaterChunkCompresses: Invariant = (view, last) => {
   const { turn, calls } = view.now;
+  if (turn.drainCutOff) return [{ tracker: '#456', kind: 'the lane never goes idle', detail: 'its queue keeps changing, with calls to spare' }];
   if (last && !turn.idleBeforeCompile) return [{ tracker: '#456', kind: 'the lane never goes idle', detail: 'calls to spare, and more to make' }];
   if (!turn.idleBeforeCompile || !turn.windows) return [];
   const stuck = [...stuckChunks(view, view.kept()), ...unchunked(view), ...heldMerges(view), ...unmerged(view)];

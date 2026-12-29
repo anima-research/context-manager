@@ -128,6 +128,8 @@ export interface WatchedTurn extends TurnRecord {
   compiled: CompileResult | null;
   compileThrew?: unknown;
   idleBeforeCompile: StrategySnapshot | null;
+  /** The drain hit its tick limit: neither idle nor out of calls. */
+  drainCutOff: boolean;
   compressionsThisTurn: WatchedCall[];
 }
 
@@ -189,6 +191,12 @@ interface StrategyInternals {
 }
 
 const QUIET_TICKS = 3;
+/**
+ * Ticks do no I/O, so without a limit a lane that never settles hangs the
+ * process, and no test timeout fires. A tick can also skip a chunk without a
+ * call, so the limit isn't per call. The most a sweep step took is about 130.
+ */
+const GATED_TICKS = 1_000;
 
 class SummarizerAdapter extends MockAdapter {
   readonly refused = new WeakSet<ProviderRequest>();
@@ -371,6 +379,7 @@ export async function runStrategyOnWorkload(
       }
 
       let idleBeforeCompile: StrategySnapshot | null = null;
+      let drainCutOff = false;
 
       if (callsPerStep === undefined) {
         // Drain compression work so the next compile reflects post-tick state.
@@ -383,11 +392,13 @@ export async function runStrategyOnWorkload(
         // there's nothing to do.
         await cm.tick();
       } else {
-        for (let quiet = 0; made() < callsPerStep && !idleBeforeCompile;) {
+        let ticksLeft = GATED_TICKS;
+        for (let quiet = 0; made() < callsPerStep && !idleBeforeCompile && !drainCutOff;) {
           const [before, queued] = [made(), queueLength(strategy)];
           await cm.tick().catch((error: unknown) => { if (!isCompressionWithdrawn(error)) throw error; });
           quiet = made() === before && queueLength(strategy) === queued ? quiet + 1 : 0;
           if (quiet === QUIET_TICKS) idleBeforeCompile = snapshotStrategy(strategy);
+          else drainCutOff = --ticksLeft === 0 && made() < callsPerStep;
         }
       }
 
@@ -483,6 +494,7 @@ export async function runStrategyOnWorkload(
           compiled,
           compileThrew,
           idleBeforeCompile,
+          drainCutOff,
           compressionsThisTurn: watchedCalls,
         });
       }
