@@ -2,7 +2,7 @@
 import { after, describe, it, mock, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { NormalizedRequest } from '@animalabs/membrane';
@@ -68,9 +68,31 @@ function selection(strategy: Probe, key?: string): CompressionQuarantineReleaseS
 function bytes(path: string): [string, string][] {
   return readdirSync(path, { withFileTypes: true }).flatMap((entry): [string, string][] => {
     const p = join(path, entry.name);
-    return entry.isDirectory() ? bytes(p) : [[p, createHash('sha256').update(readFileSync(p)).digest('hex')]];
+    if (entry.isDirectory()) return bytes(p);
+    let contents: Buffer;
+    try {
+      contents = readFileSync(p);
+    } catch (error) {
+      // The native store can hold an empty LOCK open exclusively on Windows.
+      // Keep its path and exact empty digest. Never ignore a nonempty file.
+      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EBUSY'
+          || entry.name !== 'LOCK' || !entry.isFile() || statSync(p).size !== 0) throw error;
+      contents = Buffer.alloc(0);
+    }
+    return [[p, createHash('sha256').update(contents).digest('hex')]];
   }).sort(([a], [b]) => a.localeCompare(b));
 }
+it('includes an empty LOCK in the snapshot and detects new bytes and removal', () => {
+  const root = mkdtempSync(join(dir, 'snapshot-'));
+  const lock = join(root, 'LOCK');
+  writeFileSync(lock, '');
+  assert.deepEqual(bytes(root), [[lock, createHash('sha256').update('').digest('hex')]]);
+  writeFileSync(lock, 'changed');
+  assert.deepEqual(bytes(root), [[lock, createHash('sha256').update('changed').digest('hex')]]);
+  rmSync(lock);
+  assert.deepEqual(bytes(root), []);
+});
+
 async function fixture(t: TestContext, name: string) {
   const path = join(dir, name);
   const strategy = new Probe(config);
