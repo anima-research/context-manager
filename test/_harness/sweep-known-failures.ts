@@ -108,7 +108,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
   },
   {
     issue: '#456', kind: 'a chunk stays raw: one message in it is too large for the summarizer', modes: /hierarchical$/,
-    shownBy: inStore('autobiographical/hierarchical', [say(8_500), say(60), say(60), say(60), say(400)]),
+    shownBy: inStore('autobiographical/hierarchical', [say(8_500), say(60, 'refused'), say(60), say(60), say(400)]),
   },
   {
     issue: '#456', kind: 'a merge is held: its request is too long with the head window in it', modes: FOLDING,
