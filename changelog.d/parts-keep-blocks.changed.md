@@ -13,7 +13,7 @@
   reply goes out in two entries with the call's result between them: its
   thinking, its call and the text of its middle parts, then the result, then
   the rest of its text, then `[tool result moved during context repair]` where
-  the result was stored. It used to go out as text alone, without the call or
+  the result was stored, if that message held nothing else. It used to go out as text alone, without the call or
   its result. Where the reply's first part is folded into a summary, its call
   is folded with it, and a result still raw is left out, as before.
 - The middle now sends and prices each raw part cut at `maxMessageTokens`, as
