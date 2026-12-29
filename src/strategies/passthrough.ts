@@ -30,7 +30,9 @@ export class PassthroughStrategy implements ContextStrategy {
    * but for its system changes, and when those alone, or those and the
    * newest conversation message, can't fit, a committing select refuses with
    * OverBudgetError. It refuses the same way without changes where the newest
-   * message answers a call in an earlier message and the two don't fit.
+   * message answers a call in an earlier message and doesn't fit with every
+   * message back to the latest start that keeps every tool result with its
+   * call: the messages between the call and its result count too.
    */
   readonly renderedForms = ['raw', 'omitted'] as const;
 
@@ -100,13 +102,15 @@ export class PassthroughStrategy implements ContextStrategy {
    * budget refusal, which a newer conversation message that fits clears
    * while they leave room, unless a tool result in it answers a call in what
    * was refused. Without changes, it refuses only where the newest message
-   * holds a tool result whose call is in an earlier message: the two don't fit
-   * together, the result doesn't go out alone, and a request with no message
-   * fails at the provider for a reason that doesn't name the budget. Any other newest message that
-   * doesn't fit leaves a request with no message. Where a change can go in a
-   * request is membrane's to say (after a user turn): this strategy can't
-   * tell a user participant from another, and membrane refuses a request
-   * holding a change it can't place. The window starts only where no
+   * holds a tool result whose call is in an earlier message, and the
+   * messages from that call (or an earlier one, where pairs overlap) through
+   * the newest, those between included, don't fit together: the result
+   * doesn't go out alone, and a request with no message fails at the
+   * provider for a reason that doesn't name the budget. Any other newest
+   * message that doesn't fit leaves a request with no message. Where a change
+   * can go in a request is membrane's to say (after a user turn): this
+   * strategy can't tell a user participant from another, and membrane refuses
+   * a request holding a change it can't place. The window starts only where no
    * tool_result it sends has its tool_use left out (cleanStarts), so a cut
    * across a call and its result leaves both out, and the newest conversation
    * message counts with every message back to the latest start that keeps

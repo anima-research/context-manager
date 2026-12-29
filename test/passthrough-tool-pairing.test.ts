@@ -420,6 +420,28 @@ describe('passthrough strategies send no tool result without its call', () => {
       }
     });
 
+    it('messages between a call and its result count too: a pair that would fit without them refuses, counting them', async () => {
+      const strategy = priced(new PassthroughStrategy());
+      const cm = await open(strategy);
+      const ids = [
+        cm.addMessage('User', [text('hi')]),
+        cm.addMessage('Claude', [text('CALLING'), call('t1')]),
+        cm.addMessage('User', [text(`MEANWHILE ${'word '.repeat(400)}`)]),
+        cm.addMessage('User', [result('t1', 'FILE')]),
+      ];
+      try {
+        await cm.compile(OPEN);
+        const tight = cost(strategy, ids[1]!, ids[3]!) + 20;
+        await assert.rejects(cm.compile(budget(tight)), (err: unknown) => {
+          assert.ok(err instanceof OverBudgetError, String(err));
+          assert.equal(err.actual, cost(strategy, ids[1]!, ids[2]!, ids[3]!));
+          return true;
+        });
+      } finally {
+        cm.close();
+      }
+    });
+
     it('a result too large on its own refuses too', async () => {
       const strategy = priced(new PassthroughStrategy());
       const cm = await open(strategy);
