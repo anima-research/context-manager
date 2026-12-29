@@ -40,6 +40,12 @@ const WEEK = 7 * 24 * 3_600_000;
 /** A provider's rate limit, stating its wait. */
 const rateLimited = (retryAfterMs: number) =>
   Object.assign(new Error('zz rate limited'), { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs });
+/** The provider doesn't serve the model: OpenAI's 400 to a ChatGPT account and its 404, and Anthropic's 404, as membrane types them. */
+const UNSERVED: Array<[string, unknown]> = [
+  ['a 400 with model_not_found', { httpStatus: 400, providerErrorCode: 'model_not_found' }],
+  ['a 404 with model_not_found', { httpStatus: 404, providerErrorCode: 'model_not_found' }],
+  ['a 404 with not_found_error', { httpStatus: 404, providerErrorCode: 'not_found_error' }],
+].map(([name, fields]) => [name as string, Object.assign(new Error('zz no such model'), { type: 'invalid_request', retryable: false }, fields)]);
 /** The caller's provider admission refusing a call to a held model: no call was made. */
 const deferred = (retryAfterMs?: number) => Object.assign(
   new Error('zz the model is held; no call was made'),
@@ -344,6 +350,7 @@ describe('fallback-model rung: L1', () => {
       ["a stated wait that can't be held as an instant", rateLimited(Number.POSITIVE_INFINITY)],
       ['an admission deferral whose deadline is a week away', deferred(WEEK)],
       ['an admission deferral that gives no deadline', deferred()],
+      ...UNSERVED,
     ];
     for (const [name, hold] of holds) {
       const path = freshPath();
@@ -507,6 +514,7 @@ describe('fallback-model rung: merges', () => {
     const holds: Array<[string, unknown]> = [
       ["a week's stated wait", rateLimited(WEEK)],
       ['an admission deferral that gives no deadline', deferred()],
+      ...UNSERVED,
     ];
     for (const [name, hold] of holds) {
       // The compression model refuses the first merge's three attempts, then writes the second merge.
@@ -580,5 +588,42 @@ describe('fallback-model rung: merges', () => {
       assert.equal(fx.strategy.getMergeQuarantineStatus().count, 1);
       await fx.manager.close();
     }
+  });
+});
+
+describe('a compression model the provider does not serve', () => {
+  for (const [name, error] of UNSERVED) {
+    it(`${name}: a chunk is not quarantined, the lane pauses, and the chunk is compressed once the model is back`, async () => {
+      const mock = byModel({ [OWN]: [{ throw: error }, { throw: error }, ok('memory after the outage')] });
+      const fx = await buildL1(mock.membrane);
+      for (let i = 0; i < 2; i++) await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), /zz no such model/);
+      assert.equal(mock.calls.length, 2, 'one call each time: source-only-final would fail the same way');
+      assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 0);
+      assert.equal(fx.strategy.pause()?.model, OWN, 'the lane pauses on the model');
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.ok(fx.strategy.entries().some((entry) => entry.content === 'memory after the outage'));
+      await fx.manager.close();
+    });
+
+    it(`${name}: a merge keeps its attempts and its place in the queue`, async () => {
+      const mock = byModel({ [OWN]: [{ throw: error }] });
+      const fx = await buildMerge(mock.membrane, { mergeAttemptLimit: 1 });
+      await assert.rejects(fx.tick(1), /zz no such model/);
+      await fx.tick(3);
+      assert.equal(mock.calls.length, 1, 'the pause holds the lane');
+      assert.equal(fx.strategy.getMergeQuarantineStatus().count, 0);
+      assert.deepEqual(fx.strategy.queue().map((merge) => merge.sourceIds), [fx.sourceIds]);
+      await fx.manager.close();
+    });
+  }
+
+  it('control: another invalid_request 400 still quarantines the chunk', async () => {
+    const error = Object.assign(new Error('zz bad request'), { type: 'invalid_request', httpStatus: 400, providerErrorCode: 'invalid_value' });
+    const mock = byModel({ [OWN]: [{ throw: error }] });
+    const fx = await buildL1(mock.membrane);
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1);
+    assert.equal(fx.strategy.pause(), null);
+    await fx.manager.close();
   });
 });

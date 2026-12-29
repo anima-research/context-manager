@@ -174,7 +174,8 @@ function logCompressionCall(entry: Record<string, unknown>, namespace: string, c
  *   long, malformed, refused by policy, or asking for something the model does
  *   not support). Repeating it changes nothing; a ladder may try a different
  *   request, and a completed ladder of such outcomes exhausts the family.
- * - `transient`: capacity, transport, credentials, or anything unclassified.
+ * - `transient`: capacity, transport, credentials, a model the provider
+ *   doesn't serve this account, or anything unclassified.
  *   One says nothing about the request, so by itself it spends no ladder rung
  *   and exhausts no family: the compression lane pauses and the same request
  *   is tried again later. COMPRESSION_PERSISTENT_FAILURES of them on one
@@ -512,6 +513,18 @@ class CompressionModelBlocked extends Error {
   settleJoined?: (result: CompressionInFlightResult) => void;
 }
 
+/**
+ * The provider doesn't serve the named model to this account: retired,
+ * withdrawn from a plan, or not reachable yet. Every request to it fails the
+ * same way, whatever it holds. Membrane types it `invalid_request`: OpenAI
+ * answers 400 or 404 with the code `model_not_found`, Anthropic a 404.
+ */
+function isCompressionModelUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { httpStatus, providerErrorCode } = error as { httpStatus?: unknown; providerErrorCode?: unknown };
+  return providerErrorCode === 'model_not_found' || httpStatus === 404;
+}
+
 function compressionFailureKind(error: unknown): CompressionFailureKind {
   // A host's withdrawal is no outcome of the call, as an abort is none: it is
   // rethrown with nothing recorded, and the work keeps its place.
@@ -520,6 +533,7 @@ function compressionFailureKind(error: unknown): CompressionFailureKind {
   if (isCompressionPolicyBlock(error)) return 'rejection';
   const type = compressionErrorType(error);
   if (type === 'abort') return 'abort';
+  if (isCompressionModelUnavailable(error)) return 'transient';
   if (type === 'context_length' || type === 'invalid_request' || type === 'safety' || type === 'unsupported') {
     return 'rejection';
   }
@@ -7016,7 +7030,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * the deadline of the caller's provider admission, when it ends after the
    * lane's own backoff ceiling (COMPRESSION_PAUSE_MAX_BACKOFF_MS), and
    * Infinity for one with no end (a wait that can't be held as an instant, or
-   * a deferral that gives no deadline). Undefined for a shorter wait or none
+   * a deferral that gives no deadline, or a model the provider doesn't
+   * serve). Undefined for a shorter wait or none
    * stated, which pause the lane as the compression model's do, the ladder
    * resuming at the rung.
    *
@@ -7032,7 +7047,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const stated = (error as { retryAfterMs?: unknown } | null)?.retryAfterMs;
     const wait = typeof stated === 'number' && !Number.isNaN(stated) && stated >= 0
       ? stated
-      : isAdmissionDeferral(error) ? Number.POSITIVE_INFINITY : undefined;
+      : isAdmissionDeferral(error) || isCompressionModelUnavailable(error) ? Number.POSITIVE_INFINITY : undefined;
     if (wait === undefined || wait <= AutobiographicalStrategy.COMPRESSION_PAUSE_MAX_BACKOFF_MS) return undefined;
     const until = Date.now() + wait;
     return until <= MAX_DATE_MS ? until : Number.POSITIVE_INFINITY;
@@ -10457,7 +10472,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // prompt halves its recall budget per attempt (see executeMerge),
         // so each retry is a genuinely smaller request. The rule keys on the
         // errorType, not on the membrane's retryable flag: everything else
-        // (429, network, timeout, credentials, quota) pauses the lane.
+        // (429, network, timeout, credentials, quota, a model the provider
+        // doesn't serve) pauses the lane.
         const membraneType = (error as { type?: unknown; retryable?: unknown }) ?? {};
         // A provider's policy block of the model the merge was sent to: a
         // refusal of category cyber, which moves the entry to the fallback
