@@ -10727,6 +10727,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     budget: TokenBudget,
     opts?: SelectOptions
   ): ContextEntry[] {
+    // A listener can preview in the middle of a compile: that select's steps
+    // are its own, and the compile's stay as they were.
+    const outer = this.heldCommits;
+    this.heldCommits = null;
+    try {
+      return this.selectOnce(store, budget, opts);
+    } finally {
+      this.heldCommits = outer;
+    }
+  }
+
+  private selectOnce(store: MessageStoreView, budget: TokenBudget, opts?: SelectOptions): ContextEntry[] {
     // Only stats this select records are its own: on a throw before they're
     // written, an earlier select's must not pose as this one's.
     this._lastSelectStats = null;
@@ -18081,7 +18093,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const floorTokens = this.floorTokens(pickerInputs);
       this._plannedFloor = floorTokens === null ? null : { floorTokens, hardBudget: rejectionBudget };
     };
-    if (commits) this.onCommit(priceFloor);
+    // A refusal names the floor, so a plan that doesn't fit prices it now.
+    if (commits && result.finalTokens <= rejectionBudget) this.onCommit(priceFloor);
     else priceFloor();
 
     // Every trust-region override is loud (design §13.4) — silence was half
