@@ -516,13 +516,15 @@ class CompressionModelBlocked extends Error {
 /**
  * The provider doesn't serve the named model to this account: retired,
  * withdrawn from a plan, or not reachable yet. Every request to it fails the
- * same way, whatever it holds. Membrane types it `invalid_request`: OpenAI
- * answers 400 or 404 with the code `model_not_found`, Anthropic a 404.
+ * same way, whatever it holds. Membrane types it `invalid_request`, and the
+ * provider's code tells it apart: OpenAI's `model_not_found`, on a 400 or a
+ * 404, and Anthropic's `not_found_error`. A 404 without one can be about the
+ * request: OpenRouter's says no endpoint of the model takes an image.
  */
 function isCompressionModelUnavailable(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  const { httpStatus, providerErrorCode } = error as { httpStatus?: unknown; providerErrorCode?: unknown };
-  return providerErrorCode === 'model_not_found' || httpStatus === 404;
+  const { providerErrorCode } = error as { providerErrorCode?: unknown };
+  return providerErrorCode === 'model_not_found' || providerErrorCode === 'not_found_error';
 }
 
 function compressionFailureKind(error: unknown): CompressionFailureKind {

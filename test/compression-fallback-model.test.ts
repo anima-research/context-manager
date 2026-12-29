@@ -593,16 +593,27 @@ describe('fallback-model rung: merges', () => {
 
 describe('a compression model the provider does not serve', () => {
   for (const [name, error] of UNSERVED) {
-    it(`${name}: a chunk is not quarantined, the lane pauses, and the chunk is compressed once the model is back`, async () => {
-      const mock = byModel({ [OWN]: [{ throw: error }, { throw: error }, ok('memory after the outage')] });
-      const fx = await buildL1(mock.membrane);
-      for (let i = 0; i < 2; i++) await assert.rejects(fx.strategy.run(fx.target, managerContext(fx.manager)), /zz no such model/);
-      assert.equal(mock.calls.length, 2, 'one call each time: source-only-final would fail the same way');
-      assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 0);
-      assert.equal(fx.strategy.pause()?.model, OWN, 'the lane pauses on the model');
-      await fx.strategy.run(fx.target, managerContext(fx.manager));
-      assert.ok(fx.strategy.entries().some((entry) => entry.content === 'memory after the outage'));
-      await fx.manager.close();
+    it(`${name}: no chunk is quarantined, the lane pauses, and every chunk is compressed once the model is back`, async () => {
+      const mock = byModel({ [OWN]: [{ throw: error }, { throw: error }, ok('a memory after the outage')] });
+      const strategy = new ProbeStrategy({
+        compressionModel: OWN, targetChunkTokens: 50, headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
+        l1HoldbackChunks: 0, minChunkCharsForLLM: 0, mergeThreshold: 99, quarantineAlarmIntervalMs: 0, compressionRefusalCurveFallbacks: 0,
+      } as never);
+      const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: mock.membrane });
+      const ids: string[] = [];
+      for (let i = 0; i < 8; i++) ids.push(manager.addMessage(i % 2 ? 'Claude' : 'User', [text(`raw-${i} ` + 'word '.repeat(30))]));
+      const tick = () => strategy.tick(managerContext(manager));
+      for (let failed = 1; failed <= 2; failed++) {
+        await assert.rejects(tick(), /zz no such model/);
+        await tick();
+        assert.equal(mock.calls.length, failed, 'the pause holds the lane');
+        strategy.expirePause();
+      }
+      assert.equal(strategy.getCompressionQuarantineStatus().count, 0);
+      for (let i = 0; i < 4; i++) await tick();
+      const covered = new Set(strategy.entries().filter((entry) => entry.content === 'a memory after the outage').flatMap((entry) => entry.sourceIds));
+      assert.deepEqual(ids.filter((id) => !covered.has(id)), [], 'both chunks have their memory');
+      await manager.close();
     });
 
     it(`${name}: a merge keeps its attempts and its place in the queue`, async () => {
@@ -617,13 +628,18 @@ describe('a compression model the provider does not serve', () => {
     });
   }
 
-  it('control: another invalid_request 400 still quarantines the chunk', async () => {
-    const error = Object.assign(new Error('zz bad request'), { type: 'invalid_request', httpStatus: 400, providerErrorCode: 'invalid_value' });
-    const mock = byModel({ [OWN]: [{ throw: error }] });
-    const fx = await buildL1(mock.membrane);
-    await fx.strategy.run(fx.target, managerContext(fx.manager));
-    assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1);
-    assert.equal(fx.strategy.pause(), null);
-    await fx.manager.close();
-  });
+  for (const [name, fields] of [
+    ['another invalid_request 400', { httpStatus: 400, providerErrorCode: 'invalid_value' }],
+    ["a 404 without a code, as OpenRouter's for content no endpoint takes", { httpStatus: 404 }],
+  ] as Array<[string, object]>) {
+    it(`control: ${name} still quarantines the chunk and pauses nothing`, async () => {
+      const error = Object.assign(new Error('zz bad request'), { type: 'invalid_request' }, fields);
+      const mock = byModel({ [OWN]: [{ throw: error }] });
+      const fx = await buildL1(mock.membrane);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1);
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+  }
 });
