@@ -233,6 +233,7 @@ describe("a body's bytes stay put while its parts stay in their region", () => {
         let compared = 0;
         let comparedSplit = 0;
         let crossed = 0;
+        let inside = 0;
         for (let turn = 0; turn < 40; turn++) {
           o.add(turn % 2 ? 'u' : 'a', [text(`turn ${turn} ${long('T', 4_000)}`)]);
           const start = o.strategy.recentStart(o.view());
@@ -241,7 +242,18 @@ describe("a body's bytes stay put while its parts stay in their region", () => {
           if (regions.includes('recent') && regions.includes('middle')) crossed++;
           const sent = (await o.manager.compile(BIG)).messages as Sent[];
           const at = sent.findIndex((m) => m.content.some(isCall('call-1')));
-          assert.ok(sent[at + 1]?.content.some(isResult('call-1')), `turn ${turn}: the call's result follows it`);
+          const answer = sent[at + 1]?.content.find(isResult('call-1')) as { content?: unknown } | undefined;
+          assert.equal(answer?.content, 'RESULT-MARK what the tool said', `turn ${turn}: the call's own result follows it`);
+          assert.ok(!JSON.stringify(sent).includes(STUB), `turn ${turn}: no stub stands in for the result`);
+          if (start > reply[0]! && start <= reply.at(-1)!) {
+            inside++;
+            assert.deepEqual(
+              sent.slice(at, at + 4).map((m) => [m.participant, ...m.content.map((b) => b.type)]),
+              [['a', 'thinking', 'tool_use', 'text'], ['user', 'tool_result'], ['a', 'text'], ['u', 'text']],
+              `turn ${turn}: the result goes out between the reply's two runs of text`);
+            assert.equal(textOf(sent[at]!) + textOf(sent[at + 2]!), long('REPLY'), `turn ${turn}: the two runs are the reply's text`);
+            assert.equal(textOf(sent[at + 3]!), '[tool result moved during context repair]', `turn ${turn}: a placeholder stands where the result was`);
+          }
           const bytes = JSON.stringify(sent
             .filter((m) => textOf(m).includes('REPLY') || m.content.some(isCall('call-1')) || m.content.some(isResult('call-1')))
             .map((m) => ({ participant: m.participant, content: m.content })));
@@ -256,6 +268,7 @@ describe("a body's bytes stay put while its parts stay in their region", () => {
           }
           before = { regions, bytes };
         }
+        assert.ok(inside > 0, 'premise: the edge fell inside the reply');
         assert.ok(crossed > 0 && compared > 10 && comparedSplit > 0,
           `premise: the edge crossed the body (${crossed} turns), and turns were compared (${compared}), ${comparedSplit} of them with the body split`);
       } finally {
