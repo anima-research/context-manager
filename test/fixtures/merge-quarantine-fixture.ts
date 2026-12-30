@@ -38,7 +38,7 @@ export const FOLDING_MODES: ReadonlyArray<readonly [name: string, config: Record
 
 export interface Probe extends AutobiographicalStrategy {
   readonly all: SummaryEntry[];
-  readonly queue: Array<{ level: number; sourceIds: string[]; refusedRun?: string }>;
+  readonly queue: Array<{ level: number; sourceIds: string[]; attempts?: number; refusedRun?: string }>;
   readonly waiting: number;
   chunkList(): Chunk[];
   heldIds(): string[];
@@ -51,13 +51,14 @@ export interface Probe extends AutobiographicalStrategy {
   queued(store: MessageStoreView): boolean;
   requestLeavesOut(): string[];
   carryUp(summary: SummaryEntry): SummaryEntry;
+  alarm(): void;
 }
 export type ProbeClass = new (config: never) => Probe;
 
 function probe<T extends new (...args: any[]) => AutobiographicalStrategy>(Strategy: T) {
   return class extends Strategy {
     get all(): SummaryEntry[] { return this.summaries; }
-    get queue(): Array<{ level: number; sourceIds: string[]; refusedRun?: string }> { return this.mergeQueue; }
+    get queue(): Array<{ level: number; sourceIds: string[]; attempts?: number; refusedRun?: string }> { return this.mergeQueue; }
     get waiting(): number { return this.compressionQueue.length; }
     chunkList(): Chunk[] { return this.chunks; }
     heldIds(): string[] { return [...this.mergeHeldSourceIds()].sort(); }
@@ -69,6 +70,11 @@ function probe<T extends new (...args: any[]) => AutobiographicalStrategy>(Strat
     head(store: MessageStoreView, pos: number): { start: number; end: number } { return this.headAsOf(store, pos); }
     queued(store: MessageStoreView): boolean { return this.compressionWorkQueued(store, 'hierarchical'); }
     requestLeavesOut(): string[] { return [...(this as unknown as { requestExclusions(q: undefined): { summaryIds: Set<string> } }).requestExclusions(undefined).summaryIds]; }
+    alarm(): void {
+      this.set({ quarantineAlarmIntervalMs: 1 });
+      this.soundMergeQuarantineAlarmIfNeeded();
+      this.set({ quarantineAlarmIntervalMs: 0 });
+    }
     carryUp(summary: SummaryEntry): SummaryEntry {
       const carry = { ...summary, id: `${summary.id}-carried`, level: summary.level + 1, sourceLevel: summary.level, sourceIds: [summary.id], carriedFrom: summary.id };
       this.pushSummary(carry as SummaryEntry);
@@ -141,10 +147,13 @@ export class Fixture {
     readonly sent: Sent[], readonly state: ReturnType<typeof summarizer>['state'],
   ) {}
 
-  static async open(path: string, config: Record<string, unknown> = {}, Strategy: ProbeClass = Autobiographical): Promise<Fixture> {
+  static async open(
+    path: string, config: Record<string, unknown> = {}, Strategy: ProbeClass = Autobiographical,
+    host: Pick<Parameters<typeof ContextManager.open>[0], 'viewFilter'> = {},
+  ): Promise<Fixture> {
     const strategy = new Strategy({ ...CONFIG, ...config } as never);
     const { membrane, sent, state } = summarizer();
-    const { result: manager } = await quietly(() => ContextManager.open({ path, strategy, membrane }));
+    const { result: manager } = await quietly(() => ContextManager.open({ path, strategy, membrane, ...host }));
     return new Fixture(path, strategy, manager, sent, state);
   }
 
