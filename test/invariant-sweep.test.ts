@@ -1,8 +1,8 @@
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { MockAdapter, type ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry } from '../src/index.js';
+import { MockAdapter, type ContentBlock, type NormalizedRequest } from '@animalabs/membrane';
+import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry, type StoredMessage } from '../src/index.js';
 import type { RenderStats } from '../src/types/index.js';
 import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
@@ -94,6 +94,7 @@ interface Pricing {
   estimateTokens(content: ContentBlock[]): number;
   estimateCompressionRequestTokens(request: unknown): number;
   applyImageStripping(entries: ContextEntry[], ...more: unknown[]): unknown;
+  createToolResultStub(id: string): { type: 'tool_result'; toolUseId: string; content: string };
   renderCombinedRecallAnswer(...args: unknown[]): { content: ContentBlock[] };
 }
 
@@ -233,6 +234,46 @@ describe('the price check of the sweep', () => {
     const found = await kindsIn(memories);
     assert.ok(changed > 0, 'premise: a pair was sent');
     assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+  });
+
+  it('catches an image in an opaque Responses item that is sent twice, though such an image is known to be unpriced', async (t) => {
+    let changed = 0;
+    afterEachCompile(t, ({ messages }) => {
+      for (const message of messages) for (const block of message.content as Array<ContentBlock & { rawItem?: { id: string } }>) {
+        if (block.rawItem && message.content.length === 2) changed = message.content.push({ ...block, rawItem: { ...block.rawItem, id: 'ig_again' } } as ContentBlock);
+      }
+    });
+    const found = await kindsIn(inStore('autobiographical/kv-stable', [{ op: 'image', tokens: 400, from: 'a Responses item' }]));
+    assert.ok(changed > 0, 'premise: the image was sent');
+    assert.ok(found.includes(CHANGED), found.join('; '));
+  });
+
+  it('catches a stub longer than the one the pairing repair is known to leave unpriced', async ({ mock }) => {
+    const { createToolResultStub: create } = strategy;
+    mock.method(strategy, 'createToolResultStub', function (this: Pricing, id: string) {
+      const stub = create.call(this, id);
+      return { ...stub, content: `${stub.content}${' more'.repeat(80)}` };
+    });
+    const { shownBy } = KNOWN_FAILURES.find(({ kind }) => kind === 'a stub the pairing repair adds is not priced')!;
+    const found = await kindsIn(shownBy);
+    assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+  });
+
+  it('accepts a summarizer request stated at the rates of the store', async ({ mock }) => {
+    const { estimateTokens: price } = MessageStore.prototype;
+    let store: MessageStore;
+    mock.method(MessageStore.prototype, 'estimateTokens', function (this: MessageStore, message: StoredMessage) {
+      store = this;
+      return price.call(this, message);
+    });
+    mock.method(strategy, 'estimateCompressionRequestTokens', (request: NormalizedRequest) => {
+      const besides = [request.system ?? '', JSON.stringify(request.tools ?? '')].map((text) => ({ type: 'text', text }) as ContentBlock);
+      return price.call(store, { content: [...request.messages.flatMap(({ content }) => content), ...besides] } as StoredMessage);
+    });
+    for (const mode of ['autobiographical/hierarchical', 'knowledge/hierarchical']) {
+      const found = await kindsIn(inStore(mode, [say(20), say(600), { op: 'image', tokens: 400 }, pdf(), say(600), say(600)]));
+      assert.ok(!found.includes(UNEXPLAINED) && !found.some((kind) => kind.includes('stated by')), found.join('; '));
+    }
   });
 
   it('catches a block the strategy adds to the answer of a combined pair', async ({ mock }) => {

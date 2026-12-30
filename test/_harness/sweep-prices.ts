@@ -97,8 +97,9 @@ function bodyFrom<Body>(adapter: ProviderAdapter, request: ProviderRequest): Bod
   return body as Body;
 }
 
-/** What a request holds once its adapter has built the body, the images among `given` that it sends, and what that route leaves out or changes. */
-interface Sent { blocks: Block[]; tokens: number; images: Block[]; mediaCauses: Cause[] }
+/** What a request holds once its adapter has built the body, and how many tools it defines. Then, of the messages `given` to be sent, as they were
+ *  before anything could change them: the images that go out, and what that route leaves out or changes. */
+interface Sent { blocks: Block[]; tokens: number; tools: number; images: Block[]; mediaCauses: Cause[] }
 /** `excess` is what the cause alone puts between the price and the request: above 0, the price is too high. */
 interface Cause { kind: string; excess: number }
 
@@ -106,10 +107,10 @@ interface Cause { kind: string; excess: number }
 const pricesByType = (kind: string, blocks: readonly Block[]): Cause[] =>
   ['image', ...FILE_TYPES].map((type) => ({ kind, excess: sum(blocks.filter((b) => b.type === type), storePrice) }));
 
-/** A tool as asked for, or as either adapter wraps it. */
-interface Tool { name: string; description?: string; inputSchema?: unknown; input_schema?: unknown; parameters?: unknown }
-const besides = (system: string | Block[] = '', tools: unknown = []): number => (typeof system === 'string' ? count(system) : tokensIn(system))
-  + sum(tools as Tool[], (t) => count(JSON.stringify([t.name, t.description, t.inputSchema ?? t.input_schema ?? t.parameters]), DENSE));
+const besides = (system: string | Block[] = '', tools?: unknown): number =>
+  (typeof system === 'string' ? count(system) : tokensIn(system)) + (tools === undefined ? 0 : count(JSON.stringify(tools), DENSE));
+
+const toolsIn = (tools: unknown): number => (tools as unknown[] | undefined)?.length ?? 0;
 
 const anthropic = new AnthropicAdapter({ apiKey: 'none', cacheKeepalive: { enabled: false } });
 const responses = new OpenAIResponsesAPIAdapter({ apiKey: 'none' });
@@ -122,7 +123,7 @@ function sentToAnthropic(request: ProviderRequest, given: readonly NormalizedMes
   const all = flat(given.flatMap(blocksOf));
   const dropped = given.flatMap(blocksOf).filter((b) => isImage(b) && !b.source!.data);
   return {
-    blocks, tokens: tokensIn(blocks) + besides(system, tools), images: all.filter((b) => isImage(b) && !dropped.includes(b)),
+    blocks, tokens: tokensIn(blocks) + besides(system, tools), tools: toolsIn(tools), images: all.filter((b) => isImage(b) && !dropped.includes(b)),
     mediaCauses: [
       ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', all.filter(isFile)),
       { kind: 'an image given by URL in a message is priced, and the native formatter leaves it out', excess: sum(dropped, storePrice) },
@@ -130,8 +131,8 @@ function sentToAnthropic(request: ProviderRequest, given: readonly NormalizedMes
   };
 }
 
-function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'system' | 'tools' | 'maxTokens'>, given: readonly NormalizedMessage[]): Sent {
-  const { messages } = responsesFormatter.buildMessages([...given], { participantMode: 'multiuser', assistantParticipant: ASSISTANT });
+function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'system' | 'tools' | 'maxTokens'>, sent: readonly NormalizedMessage[], given: readonly NormalizedMessage[]): Sent {
+  const { messages } = responsesFormatter.buildMessages([...sent], { participantMode: 'multiuser', assistantParticipant: ASSISTANT });
   const body = bodyFrom<{ input: Item[]; instructions?: string; tools?: unknown }>(responses, { model: 'gpt-5.6', messages, system, tools, maxTokens });
   const blocks = body.input.flatMap(blocksOfItem);
   const unsent = given.flatMap((m) => blocksOf(m).filter((b) => isFile(b) || (isImage(b) && m.participant === ASSISTANT)));
@@ -141,7 +142,7 @@ function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'sy
     : sum(inner(result).filter((b) => !isFile(b)), storePrice) - count(JSON.stringify(result.content), DENSE));
   const inJson = 'a tool result given in blocks goes to the Responses API as JSON, its base64 included';
   return {
-    blocks, tokens: tokensIn(blocks) + besides(body.instructions, body.tools), images: flat(given.flatMap(blocksOf)).filter((b) => isImage(b) && !unsent.includes(b)),
+    blocks, tokens: tokensIn(blocks) + besides(body.instructions, body.tools), tools: toolsIn(body.tools), images: flat(given.flatMap(blocksOf)).filter((b) => isImage(b) && !unsent.includes(b)),
     mediaCauses: [
       ...pricesByType('media in a message is priced, and nothing of it reaches the Responses API', unsent),
       ...pricesByType(inJson, files), { kind: inJson, excess: sum(results, asJson) },
@@ -169,9 +170,10 @@ const formCauses = ({ blocks, images, mediaCauses }: Sent): Cause[] => {
   ];
 };
 
-const slackOf = ({ blocks, tokens }: Pick<Sent, 'blocks' | 'tokens'>): number => {
+/** An API wraps each tool it defines in about 15 tokens of its own. */
+const slackOf = ({ blocks, tokens, tools }: Pick<Sent, 'blocks' | 'tokens' | 'tools'>): number => {
   const all = flat(blocks);
-  return 8 + all.length + 6 * all.filter((b) => b.type === 'tool_use').length + 0.01 * tokens;
+  return 8 + all.length + 6 * all.filter((b) => b.type === 'tool_use').length + 16 * tools + 0.01 * tokens;
 };
 
 const REPAIR_NOTE = /\[tool call omitted\]$|\[tool result moved during context repair\]$/;
@@ -254,7 +256,7 @@ function compiledRequest(view: StoreView): Checked {
   const asked = rawRequest as ProviderRequest;
   const routes: Array<[name: string, sent: Sent]> = [
     ...(compileError === undefined ? [['', sentToAnthropic(asked, handedOver.messages)] as [string, Sent]] : []),
-    [', sent to the Responses API', sentToResponses(asked, handedOver.messages)],
+    [', sent to the Responses API', sentToResponses(asked, compiled.messages, handedOver.messages)],
   ];
   const { planVsActual: plan, request } = compiled.renderStats ?? {};
   const prices: Array<[by: string, price: number]> = [
@@ -278,7 +280,7 @@ function summarizerRequest({ record: { callIndex, statedTokens, request, asked }
   const media = sum(images, imageTokens);
   const words = besides(asked.system as string, asked.tools) + sum(blocks, storePrice) - sum([...images, ...files], storePrice);
   const priced: Priced = {
-    by, price: statedTokens, sent: words + media, slack: slackOf({ blocks, tokens: words + media }),
+    by, price: statedTokens, sent: words + media, slack: slackOf({ blocks, tokens: words + media, tools: toolsIn(asked.tools) }),
     ways: [
       [...sizeCauses(images), ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', files)],
       [
@@ -291,7 +293,7 @@ function summarizerRequest({ record: { callIndex, statedTokens, request, asked }
     priced: [priced],
     changed: [
       ...goesOutAsHandedOver(by, sentToAnthropic(request, asked.messages), asked),
-      ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, asked.messages), asked),
+      ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, request.extra!.normalizedMessages as NormalizedMessage[], asked.messages), asked),
     ],
   };
 }
