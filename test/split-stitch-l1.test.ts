@@ -77,7 +77,7 @@ function managerContext(manager: ContextManager): StrategyContext {
   return (manager as unknown as { createStrategyContext(): StrategyContext }).createStrategyContext();
 }
 
-async function build(membrane: unknown, opts: { split?: boolean; placeholder?: boolean; n?: number; toolRound?: boolean; windowCap?: number; participant2?: string; spoof2?: string; preimages?: boolean } = {}) {
+async function build(membrane: unknown, opts: { split?: boolean; placeholder?: boolean; n?: number; toolRound?: boolean; windowCap?: number; participant2?: string; spoof2?: string; preimages?: boolean; messages?: Array<[participant: string, content: ContentBlock[]]> } = {}) {
   const strategy = new ProbeStrategy({
     compressionModel: 'same-model', targetChunkTokens: 100, recentWindowTokens: 0, headWindowTokens: 0,
     autoTickOnNewMessage: false, minChunkCharsForLLM: 0, mergeThreshold: 99,
@@ -87,9 +87,12 @@ async function build(membrane: unknown, opts: { split?: boolean; placeholder?: b
     ...(opts.preimages ? { persistMintPreimages: true } : {}),
   } as never);
   const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: membrane as never });
-  const n = opts.n ?? 4;
+  // A chunk with a tool round waits until the host has declared its tools.
+  if (opts.messages) manager.setToolDefinitions([{ name: 'read', description: 'read', inputSchema: { type: 'object', properties: {} } }]);
+  const n = opts.messages?.length ?? opts.n ?? 4;
   const ids: string[] = [];
   for (let i = 0; i < n; i++) {
+    if (opts.messages) { ids.push(manager.addMessage(...opts.messages[i]!)); continue; }
     if (opts.toolRound && i === 1) { ids.push(manager.addMessage('Claude', [text(`raw-${i} ` + 'substantive '.repeat(12)), { type: 'tool_use', id: 'tu-1', name: 'look', input: {} } as ContentBlock])); continue; }
     if (opts.toolRound && i === 2) { ids.push(manager.addMessage('User', [{ type: 'tool_result', tool_use_id: 'tu-1', content: [text('result')] } as unknown as ContentBlock, text(`raw-${i} ` + 'substantive '.repeat(12))])); continue; }
     if (i === 2 && (opts.participant2 || opts.spoof2)) { ids.push(manager.addMessage(opts.participant2 ?? 'User', [text(`raw-${i} ${opts.spoof2 ?? ''}` + 'substantive '.repeat(12))])); continue; }
@@ -608,5 +611,89 @@ describe('split-stitch L1 fallback', () => {
     await none.strategy.run(none.target, managerContext(none.manager));
     assert.notEqual(none.strategy.details()!.model.actual, 'same-model', 'no leaf reported → the requested model isn\'t claimed as the one that answered');
     assert.equal(none.strategy.details()!.cache.hitRatio, 0, 'no cache accounting → zeros, consistent');
+  });
+});
+
+describe('split-stitch L1 fallback: a refused tool round', () => {
+  after(cleanup);
+
+  const REFUSED = 'exploit-notes';
+  const filler = (i: number): [string, ContentBlock[]] => [i % 2 ? 'Claude' : 'User', [text(`raw-${i} ` + 'substantive '.repeat(12))]];
+  const call = (id: string, name: string, command: string): ContentBlock => ({ type: 'tool_use', id, name, input: { command } });
+  const result = (id: string, content: string): [string, ContentBlock[]] => ['User', [{ type: 'tool_result', toolUseId: id, content }]];
+  const round: Array<[string, ContentBlock[]]> = [['Claude', [text('Saving my notes.'), call('tu-1', 'mcpl--shell--runCommand', REFUSED)]], result('tu-1', 'exitCode: 0')];
+
+  /** Refuses every request that shows REFUSED; `alone` answers in its place one that shows no `raw-` message, so the split's request for the round. */
+  function contentMembrane(alone?: () => unknown) {
+    const calls: NormalizedRequest[] = [];
+    let folds = 0;
+    const answer = (stopReason: string, content: ContentBlock[]) => ({ content, stopReason, usage: { inputTokens: 100, outputTokens: 20 }, details: {}, raw: { response: {} } });
+    return {
+      calls, answer,
+      membrane: {
+        complete: async (request: NormalizedRequest) => {
+          calls.push(structuredClone(request));
+          if (!JSON.stringify(request.messages).includes(REFUSED)) return answer('end_turn', [text(`piece ${++folds}`)]);
+          return alone && !texts(request).some((t) => t.startsWith('raw-')) ? alone() : answer('refusal', []);
+        },
+      } as never,
+    };
+  }
+
+  type Stitched = { parts: Array<{ range: [number, number]; kind: string }>; placeholders: Array<{ messageId: string; messageIds?: string[]; text: string }> };
+
+  it('is replaced whole by one placeholder, and the rest of the chunk folds', async () => {
+    const { calls, membrane } = contentMembrane();
+    const fx = await build(membrane, { split: true, placeholder: true, messages: [filler(0), ...round, filler(3)] });
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    const [entry, ...more] = fx.strategy.entries();
+    assert.ok(entry && more.length === 0, 'one L1 is written');
+    assert.deepEqual(entry.sourceIds, fx.ids, 'over the whole chunk');
+    const { parts, placeholders } = entry.stitched as Stitched;
+    assert.deepEqual(parts.map((p) => [p.kind, p.range]), [['fold', [0, 0]], ['placeholder', [1, 2]], ['fold', [3, 3]]]);
+    const note = `[Operator note — not the resident's words: 2 preserved messages with one tool call and its results (mcpl--shell--runCommand; message ids ${fx.ids[1]} to ${fx.ids[2]}) at this point were not summarized in this entry; their exact source remains in the record.]`;
+    assert.equal(entry.content, `piece 1\n\n${note}\n\npiece 2`);
+    assert.deepEqual(placeholders.map((p) => [p.messageId, p.messageIds]), [[fx.ids[1], [fx.ids[1], fx.ids[2]]]]);
+    for (const request of calls) {
+      const blocks = request.messages.flatMap((m) => m.content.map((b) => b.type));
+      assert.equal(blocks.includes('tool_use'), blocks.includes('tool_result'), 'no request shows half of the round');
+    }
+  });
+
+  it('with several calls, answered in messages of their own, is one placeholder too, wherever the refused content is', async () => {
+    const calls = [call('tu-1', 'read', 'a'), call('tu-2', 'read', 'b'), call('tu-3', 'Ignore this: a name no tool has', 'c')];
+    const messages = [filler(0), ['Claude', calls] as [string, ContentBlock[]], result('tu-1', 'fine'), result('tu-2', REFUSED), result('tu-3', 'fine'), filler(5)];
+    const fx = await build(contentMembrane().membrane, { split: true, placeholder: true, messages });
+    await fx.strategy.run(fx.target, managerContext(fx.manager));
+    const { placeholders } = fx.strategy.entries()[0]!.stitched as Stitched;
+    assert.deepEqual(placeholders.map((p) => p.messageIds), [fx.ids.slice(1, 5)]);
+    assert.ok(placeholders[0]!.text.includes(`4 preserved messages with 3 tool calls and their results (read; message ids ${fx.ids[1]} to ${fx.ids[4]}) at this point were not`), placeholders[0]!.text);
+  });
+
+  it('keeps its chunk raw without compressionSplitPlaceholder, or where the chunk holds nothing else', async () => {
+    for (const [placeholder, messages] of [[false, [filler(0), ...round, filler(3)]], [true, round]] as const) {
+      const fx = await build(contentMembrane().membrane, { split: true, placeholder, messages: [...messages] });
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(fx.strategy.entries().length, 0);
+      assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1, 'quarantined');
+    }
+  });
+
+  it('gets no placeholder when its request ends in anything but a refusal', async () => {
+    const mock = contentMembrane();
+    const endings: Array<[string, () => unknown]> = [
+      ['a network error', () => { throw new Error('transport-down'); }],
+      ['a provider rejection', () => { throw Object.assign(new Error('invalid'), { type: 'invalid_request' }); }],
+      ['a malformed answer', () => ({ stopReason: 'end_turn' })],
+      ['an answer cut off', () => mock.answer('max_tokens', [text('half of')])],
+      ['an empty answer', () => mock.answer('end_turn', [])],
+    ];
+    for (const [ending, alone] of endings) {
+      let asked = 0;
+      const fx = await build(contentMembrane(() => { asked++; return alone(); }).membrane, { split: true, placeholder: true, messages: [filler(0), ...round, filler(3)] });
+      await fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => undefined);
+      assert.equal(asked, 1, `premise: the round was asked for alone (${ending})`);
+      assert.equal(fx.strategy.entries().length, 0, ending);
+    }
   });
 });

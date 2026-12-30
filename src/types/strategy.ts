@@ -2870,7 +2870,10 @@ export interface AutobiographicalConfig {
   /**
    * With compressionSplitFallback: allow a one-line bracketed operator placeholder for a
    * SINGLE message that refuses in every form (names the message id; the message stays in
-   * the record). Without it, such a chunk falls through to quarantine. Off by default.
+   * the record), or for a whole tool round the model refuses: the messages with the call and
+   * its results, which are never split (names the tool and the first and last message id).
+   * Without it, such a chunk falls through to quarantine, as does one with no other piece
+   * that folds. Off by default.
    */
   compressionSplitPlaceholder?: boolean;
   /** Split-stitch: max sub-calls per chunk (default 40). */
