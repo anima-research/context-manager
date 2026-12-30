@@ -21,10 +21,10 @@ const CONFIG: KnowledgeOptions = {
   compressionModel: 'test-model', targetChunkTokens: 400, summaryTargetTokens: 80, headWindowTokens: 0, recentWindowTokens: 0,
   autoTickOnNewMessage: false, l1HoldbackChunks: 0, minChunkCharsForLLM: 0,
 };
-/** The defaults before #142. */
-const COLON_NAMES: KnowledgeOptions = {
-  researchToolPrefixes: ['mcpl:', 'zulip:'], subagentToolPrefixes: ['subagent:'], lessonToolNames: ['lessons:create', 'lessons:update'],
-};
+/** Cuts chunks as before #142, and like that version puts no `chunkRules` on its L1s. */
+class EarlierKnowledgeStrategy extends KnowledgeStrategy {
+  protected override get chunkRules(): undefined { return undefined; }
+}
 const INSTRUCTION = {
   research: 'Summarize the research performed',
   subagent: 'Summarize the subagent work',
@@ -43,9 +43,9 @@ function recordingMembrane() {
   };
 }
 
-async function open(path: string, options: KnowledgeOptions, tools: readonly string[]) {
+async function open(path: string, options: KnowledgeOptions, tools: readonly string[], Strategy = KnowledgeStrategy) {
   const membrane = recordingMembrane();
-  const strategy = new KnowledgeStrategy(options);
+  const strategy = new Strategy(options);
   const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
   manager.setToolDefinitions(tools.map((name) => ({ name, description: name, inputSchema: { type: 'object' } })) as never);
   return { manager, requests: membrane.requests };
@@ -64,6 +64,13 @@ async function settle(manager: ContextManager): Promise<void> {
 function call(manager: ContextManager, id: string, name: string, words: number): void {
   manager.addMessage('Claude', [{ type: 'tool_use', id, name, input: { q: id } } as ContentBlock]);
   manager.addMessage('User', [{ type: 'tool_result', toolUseId: id, content: `Result ${id} ${'word '.repeat(words)}` } as ContentBlock]);
+}
+
+/** Two calls in one message, or in two, answered together. */
+function parallelCalls(manager: ContextManager, id: string, names: readonly string[], together: boolean): void {
+  const uses = names.map((name, i) => ({ type: 'tool_use', id: `${id}-${i}`, name, input: {} }) as ContentBlock);
+  for (const content of together ? [uses] : uses.map((use) => [use])) manager.addMessage('Claude', content);
+  manager.addMessage('User', names.map((_, i) => ({ type: 'tool_result', toolUseId: `${id}-${i}`, content: `Result ${id}-${i} ${'word '.repeat(60)}` }) as ContentBlock));
 }
 
 function talk(manager: ContextManager, words: number): void {
@@ -162,7 +169,7 @@ describe('KnowledgeStrategy default tool names', () => {
 
   it('keeps a call and its result in one request when its reply was sharded', async () => {
     const { manager, requests } = await open(join(dir, `store-${opened++}`),
-      { ...CONFIG, adaptiveResolution: true, maxSynthesisChunkTokens: 1600, maxResearchChunkTokens: 1600 }, ['mcpl--gitlab--search']);
+      { ...CONFIG, adaptiveResolution: true, maxSynthesisChunkTokens: 1600 }, ['mcpl--gitlab--search']);
     try {
       manager.addMessage('Claude', [
         { type: 'text', text: 'This is the report. '.repeat(180) },
@@ -178,29 +185,52 @@ describe('KnowledgeStrategy default tool names', () => {
       await manager.close();
     }
   });
+
+  it('holds only its own chunk together for a call that is never answered', async () => {
+    const { manager } = await open(join(dir, `store-${opened++}`), CONFIG, ['mcpl--gitlab--search']);
+    try {
+      manager.addMessage('Claude', [{ type: 'tool_use', id: 'lost', name: 'mcpl--gitlab--search', input: {} } as ContentBlock]);
+      for (let i = 0; i < 4; i++) talk(manager, 100);
+      call(manager, 'c0', 'mcpl--gitlab--search', 60);
+      talk(manager, 100);
+      await manager.compile();
+      const { chunks } = manager.getStrategy() as unknown as { chunks: Array<{ phaseType: string; messages: unknown[] }> };
+      assert.deepEqual(chunks.map((c) => c.phaseType), ['synthesis', 'synthesis', 'research', 'synthesis']);
+    } finally {
+      await manager.close();
+    }
+  });
 });
 
-describe('KnowledgeStrategy reopens a store whose summaries were cut under other tool names', () => {
+describe('KnowledgeStrategy reopens a store whose summaries were cut before #142', () => {
   const TOOLS = ['mcpl--gitlab--search', 'subagent--spawn', 'lessons--create', 'workspace--read'];
   const BUDGET = { maxTokens: 9000, reserveForResponse: 500 };
 
   for (const [mode, config] of FOLDING_MODES) {
     it(`${mode}: it opens, compiles as before the reopen, and folds what comes next by phase`, async () => {
       const phases = new Set<string | undefined>();
-      for (const seed of [1, 2, 3]) {
+      // A host that set one list has the other two change under it.
+      for (const [seed, lists] of [[1, {}], [2, {}], [3, { researchToolPrefixes: ['mcpl--'] }], [4, { researchToolPrefixes: ['mcpl--'] }]] as const) {
         const path = join(dir, `store-${opened++}`);
-        const options: KnowledgeOptions = { ...CONFIG, headWindowTokens: 300, recentWindowTokens: 1500, ...config };
+        const options = { ...CONFIG, headWindowTokens: 300, recentWindowTokens: 1500, ...config, ...lists } as KnowledgeOptions;
         let state = seed * 7919;
         const random = (): number => (state = (state * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
         let calls = 0;
         const work = (manager: ContextManager, turns: number): void => {
           for (let i = 0; i < turns; i++) {
-            if (random() < 0.6) call(manager, `c${calls++}`, TOOLS[Math.floor(random() * TOOLS.length)]!, 20 + Math.floor(random() * 80));
-            else talk(manager, 15 + Math.floor(random() * 40));
+            const tool = (): string => TOOLS[Math.floor(random() * TOOLS.length)]!;
+            const shape = random();
+            if (shape < 0.45) call(manager, `c${calls++}`, tool(), 20 + Math.floor(random() * 80));
+            else if (shape < 0.6) parallelCalls(manager, `c${calls++}`, [tool(), tool()], shape < 0.52);
+            else {
+              // A call that is never answered.
+              if (shape < 0.65) manager.addMessage('Claude', [{ type: 'tool_use', id: `c${calls++}`, name: tool(), input: {} } as ContentBlock]);
+              talk(manager, 15 + Math.floor(random() * 40));
+            }
           }
         };
 
-        const first = await open(path, { ...options, ...COLON_NAMES }, TOOLS);
+        const first = await open(path, options, TOOLS, EarlierKnowledgeStrategy);
         for (let round = 0; round < 10; round++) {
           work(first.manager, 10);
           await first.manager.compile(BUDGET);
@@ -210,7 +240,7 @@ describe('KnowledgeStrategy reopens a store whose summaries were cut under other
         const written = first.manager.getSummariesInRange({}).map((s) => s.id);
         const used = new Map(first.manager.getAllMessages().map((m) => [m.id, m.content.flatMap((b) => b.type === 'tool_use' ? [b.name] : [])]));
         const l1s = first.manager.getSummariesInRange({ level: 1 }).map((s) => first.manager.getSummary(s.id)!);
-        assert.ok(l1s.every((s) => s.phaseType === 'synthesis'), 'premise: every summary was written as dialogue');
+        assert.ok(l1s.every((s) => s.chunkRules === undefined && (seed > 2 || s.phaseType === 'synthesis')), 'premise: every summary was written by the earlier rules');
         assert.ok(l1s.some((s) => new Set(s.sourceIds.flatMap((id) => used.get(id)!)).size > 1), 'premise: one spans calls that are different phases now');
         assert.ok(first.manager.getSummariesInRange({ level: 2 }).length > 0, 'premise: the store holds merged summaries');
         await first.manager.close();

@@ -26,6 +26,13 @@ const DEFAULT_NAMES = {
 };
 
 /**
+ * The rules rebuildChunks cuts by, stored on each L1 (SummaryEntry.chunkRules).
+ * An L1 without them was cut by the earlier rules: only the colon names were
+ * defaults, and a phase could end before a call's result or after a thin run.
+ */
+const CHUNK_RULES = 2;
+
+/**
  * Domain-aware compression strategy for knowledge extraction workflows.
  *
  * Builds on AutobiographicalStrategy's hierarchical pyramid (L1/L2/L3)
@@ -89,6 +96,16 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       for (const id of s.sourceIds) claimed.add(id);
     }
     return live;
+  }
+
+  /** The rules messages no L1 covers are cut by. */
+  protected get chunkRules(): number | undefined {
+    return CHUNK_RULES;
+  }
+
+  protected override pushSummary(entry: SummaryEntry): void {
+    if (entry.level === 1) entry.chunkRules = this.chunkRules;
+    super.pushSummary(entry);
   }
 
   protected heldBackChunks(): Set<number> {
@@ -182,13 +199,12 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         // parts a pair only in a shape that refusal leaves alone.
         closeAt(i);
       }
-      // Until the defaults held the `--` names (#142), those tools counted as
-      // dialogue. Under a summary written as dialogue they still do: cut by
-      // today's names its chunk would no longer match it, and the load audit
-      // could refuse the store.
+      // A summary's messages are cut by the rules its chunk was cut by. Cut by
+      // others the chunk may no longer match it, and the load audit could
+      // refuse the store.
       const summary = coveredBy.get(msg.id);
-      const defaults = summary && (summary.phaseType ?? 'synthesis') === 'synthesis' ? COLON_NAMES : DEFAULT_NAMES;
-      const phase = this.classifyMessage(msg, lastToolPhase, defaults);
+      const earlierRules = (summary ? summary.chunkRules : this.chunkRules) !== CHUNK_RULES;
+      const phase = this.classifyMessage(msg, lastToolPhase, earlierRules ? COLON_NAMES : DEFAULT_NAMES);
 
       // Track tool phase for tool_result inheritance
       if (this.getToolNames(msg).length > 0) {
@@ -209,8 +225,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // apart. Nor does it end a chunk the thin-chunk guard would write off as
       // a quiet stretch: a short exchange joins the work after it.
       const phaseChanged = currentPhase !== null && phase !== currentPhase
-        && unanswered.size === 0
-        && this.thinChunkChars({ messages: currentChunk }) === undefined;
+        && (earlierRules || (unanswered.size === 0 && this.thinChunkChars({ messages: currentChunk }) === undefined));
       const maxTokens = this.getMaxChunkTokens(currentPhase ?? phase);
       const sizeExceeded = currentTokens >= maxTokens;
       // Same tool-pair boundary guard as the base chunker (rebuildChunks in
@@ -230,10 +245,9 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
 
       if (shouldClose) closeAt(i);
 
-      // What comes before the answer belongs to the call's phase.
-      if (unanswered.size === 0) currentPhase = phase;
       currentChunk.push(msg);
       currentTokens += msgTokens;
+      currentPhase = phase;
       for (const block of msg.content) {
         if (block.type === 'tool_use') unanswered.add(block.id);
         else if (block.type === 'tool_result') unanswered.delete(block.toolUseId);

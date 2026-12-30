@@ -3256,6 +3256,12 @@ export interface SummaryEntry {
   /** Phase type tag (used by KnowledgeStrategy for asymmetric budget) */
   phaseType?: string;
   /**
+   * On an L1 KnowledgeStrategy wrote: the version of its chunking rules the
+   * chunk was cut by, which a rebuild cuts its messages by again. Absent on
+   * one written before the `--` tool names became defaults (#142).
+   */
+  chunkRules?: number;
+  /**
    * Verbatim summarizer response blocks in provider order (thinking /
    * redacted_thinking / text), captured when the compression response
    * carried reasoning blocks. Fable-5/Sonnet-5-class models require the
