@@ -304,8 +304,11 @@ describe('a Responses reply stored in parts goes out of the middle in the item o
           assert.ok(place === 'raw in the middle' ? start > res! : start === 0, `premise: the reply renders ${place} (recent starts ${start})`);
 
           const compiled = (await o.manager.compile(BIG)).messages as Sent[];
-          const items = new OpenAIResponsesFormatter().buildMessages(compiled as never, { participantMode: 'multiuser', assistantParticipant: 'a' } as never).messages as unknown[];
-          assert.deepEqual(items.slice(1, 5), [
+          const items = new OpenAIResponsesFormatter().buildMessages(compiled as never, { participantMode: 'multiuser', assistantParticipant: 'a' } as never).messages as unknown as Array<Record<string, unknown>>;
+          // From 0.11.0 the formatter marks a cache breakpoint with `cache_control` on the item, which its adapter
+          // turns into the API's own field or takes off before it sends. Where kv-unified marks isn't this test's question.
+          const unmarked = items.map(({ cache_control: _mark, ...item }) => item);
+          assert.deepEqual(unmarked.slice(1, 5), [
             reasoning,
             fn,
             { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: said }] },
