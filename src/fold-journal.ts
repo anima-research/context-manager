@@ -59,7 +59,9 @@
  * An acceptance is durable before it is reported, and never outlives what it
  * names: the store syncs before the record is appended (so the messages and
  * summaries it names are durable first) and again after (so the record is),
- * and only then does `accept` return or tell its listeners.
+ * and only then does `accept` return or tell its listeners. Where chronicle
+ * reports that an fsync of its log failed, the journal says so once and
+ * throws DurabilityLostError.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -344,6 +346,68 @@ interface LatestLayout extends StoredLayout {
   deltaBytes: number;
 }
 
+/**
+ * Chronicle couldn't make the store's records durable: an fsync of its log
+ * failed, and the failure stands. Thrown by what syncs the fold journal:
+ * `acceptRound`, `listFoldReceipts`, `getStoreId` and `storeIdentity`. An
+ * acceptance that throws it hasn't told listeners of its own receipt, and can be
+ * retried with the same provenance once durable writes resume. On chronicle
+ * 0.8 or later each later sync or write tries again, and they resume when
+ * one succeeds; on 0.6 and 0.7 only reopening the store resumes them.
+ * Reopening is the host's: context-manager never does it.
+ *
+ * `cause` is chronicle's error. The message is that error's, and `code` is
+ * the one chronicle gives it from 0.7, so a host that matches either still
+ * does.
+ */
+export class DurabilityLostError extends Error {
+  readonly code = 'DurabilityLost';
+  override readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    super(describeThrown(cause));
+    this.name = 'DurabilityLostError';
+    this.cause = cause;
+  }
+}
+
+/** Store objects whose lost durability is reported, until one of the journal's syncs succeeds. */
+const durabilityLost = new WeakSet<JsStore>();
+
+/** Whether chronicle threw this for a failed fsync of its log. Chronicle 0.6 gives it no code, only the message's start. */
+function isDurabilityLost(err: unknown): boolean {
+  return err instanceof Error && ((err as { code?: unknown }).code === 'DurabilityLost' || err.message.startsWith('Durability lost:'));
+}
+
+/** Run a sync or an append; lost durability is reported once, and thrown as DurabilityLostError. */
+function reportingLoss<T>(store: JsStore, write: () => T): T {
+  try {
+    return write();
+  } catch (err) {
+    if (!isDurabilityLost(err)) throw err;
+    if (!durabilityLost.has(store)) {
+      durabilityLost.add(store);
+      console.error(
+        `[fold-journal] durable writes to the store have stopped, and no round is accepted until they resume. On chronicle ` +
+          `0.8 or later each sync or write tries again; on 0.6 and 0.7 only reopening the store resumes them. ` +
+          `Chronicle's error: ${describeThrown(err)}`,
+      );
+    }
+    throw new DurabilityLostError(err);
+  }
+}
+
+function syncStore(store: JsStore): void {
+  reportingLoss(store, () => store.sync());
+  // Durable writes work, so a later loss is another one to report.
+  durabilityLost.delete(store);
+}
+
+/** An append can throw lost durability too: on chronicle 0.8 or later, whenever its own retry fails. */
+function appendRecord(store: JsStore, type: string, payload: unknown): { id: string } {
+  return reportingLoss(store, () => store.appendJson(type, payload));
+}
+
 const storeIdentityCache = new WeakMap<JsStore, string>();
 
 /** The store's id if this process has read or minted it, or null: the store isn't read. */
@@ -360,7 +424,7 @@ export function existingStoreIdentity(store: JsStore): string | null {
     if (parsed && typeof parsed.storeId === 'string' && parsed.storeId) {
       // It may be the record of a mint whose sync failed, durable or not:
       // make it durable before anyone is told it, as after a mint.
-      store.sync();
+      syncStore(store);
       storeIdentityCache.set(store, parsed.storeId);
       return parsed.storeId;
     }
@@ -379,8 +443,8 @@ export function storeIdentity(store: JsStore): string {
     // splits its receipts' storeId instead, so say why it changed.
     console.error(`[fold-journal] the store's identity record${ids.length === 1 ? '' : 's'} ${ids.join(', ')} can't be read; receipts from now on name a new storeId, ${storeId}`);
   }
-  store.appendJson(STORE_IDENTITY_RECORD, { v: 1, storeId, mintedAt: new Date().toISOString() });
-  store.sync();
+  appendRecord(store, STORE_IDENTITY_RECORD, { v: 1, storeId, mintedAt: new Date().toISOString() });
+  syncStore(store);
   storeIdentityCache.set(store, storeId);
   return storeId;
 }
@@ -537,7 +601,7 @@ function storeIndex(store: JsStore): StoreIndex {
       // One sync makes everything present at open durable, so a compile can
       // carry any of it as its mark: a record a crash could still take might
       // have its id reissued.
-      store.sync();
+      syncStore(store);
       built.durable = built.ids.length;
       built.newest = readHead(store, built, built.ids[built.ids.length - 1]!);
       for (let i = built.ids.length - 1; i >= 0 && !built.mark; i--) {
@@ -878,7 +942,7 @@ export class FoldJournal {
   /** Sync, unless the record is known durable already. */
   private makeDurable(index: StoreIndex, id: string): void {
     if (positionAfter(index.ids, id) <= index.durable) return;
-    this.store.sync();
+    syncStore(this.store);
     markDurable(index);
   }
 
@@ -1197,13 +1261,13 @@ export class FoldJournal {
       // only by sync, and Chronicle 0.4 does not advance it from the log on
       // open, so a record synced alone could outlive the state it names
       // after an unclean stop: make that state durable first.
-      this.store.sync();
+      syncStore(this.store);
       markDurable(index);
-      written = this.store.appendJson(ACCEPTED_LAYOUT_RECORD, record);
+      written = appendRecord(this.store, ACCEPTED_LAYOUT_RECORD, record);
       // Then the record itself, before anyone hears of it: the caller marks
       // the round accepted and listeners project the receipt once this
       // returns.
-      this.store.sync();
+      syncStore(this.store);
     } catch (err) {
       this.latest.delete(key);
       index.stale = true;

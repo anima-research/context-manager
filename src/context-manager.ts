@@ -3696,6 +3696,10 @@ export class ContextManager {
    * has no word of it (one an earlier release's compile returned, carried
    * across the upgrade), is read as counting store sequences, which it did;
    * a layout of any other version without it is refused, writing nothing.
+   *
+   * Throws DurabilityLostError while the store can't make records durable,
+   * which is logged once until one of the fold journal's syncs succeeds:
+   * see it for when durable writes resume.
    */
   acceptRound(args: {
     provenance: CompileProvenance;

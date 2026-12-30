@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { inspect } from 'node:util';
 import type { ContentBlock } from '@animalabs/membrane';
 import { JsStore } from '@animalabs/chronicle';
-import { ContextManager, PassthroughStrategy } from '../src/index.js';
+import { ContextManager, DurabilityLostError, PassthroughStrategy } from '../src/index.js';
 import { FoldJournal, applyLayoutChain, applyLayoutDelta, decodeMembers, encodeMembers, layoutDelta } from '../src/fold-journal.js';
 import type { StoredLayout } from '../src/fold-journal.js';
 import type {
@@ -685,6 +685,82 @@ describe('fold journal', () => {
     assert.deepEqual(kinds, ['change', 'change', 'baseline'], 'one receipt per committed change, none duplicated');
     cm.close();
   });
+
+  // Chronicle's failed fsync is simulated: sync() and appendJson() throw the
+  // error it documents, without a code as 0.6 does, or with one as from 0.7.
+  for (const code of [undefined, 'DurabilityLost']) {
+    it(`throws DurabilityLostError and logs once while the store has lost durability (chronicle's error ${code ? 'with' : 'without'} a code)`, async () => {
+      const real = JsStore.openOrCreate({ path: STORE });
+      const lost = Object.assign(new Error('Durability lost: fsync of the record log failed (os error 5)'), code ? { code } : {});
+      let failing: 'nothing' | 'sync' | 'append' | 'other' = 'nothing';
+      const store = wrapStore(real, {
+        sync: () => {
+          if (failing === 'sync') throw lost;
+          if (failing === 'other') throw new Error('disk full');
+          real.sync();
+        },
+        appendJson: (type: string, payload: unknown) => {
+          if (failing === 'append') throw lost;
+          return real.appendJson(type, payload);
+        },
+      });
+      const lines: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
+      const isLost = (err: unknown): boolean => {
+        assert.ok(err instanceof DurabilityLostError, String(err));
+        assert.equal(err.cause, lost);
+        assert.equal(err.message, lost.message);
+        assert.equal(err.code, 'DurabilityLost');
+        return true;
+      };
+      try {
+        const strategy = new ScriptedStrategy();
+        const cm = await ContextManager.open({ store, strategy, namespace: 'agents/tester' });
+        const [first] = add(cm, 3);
+
+        failing = 'sync';
+        assert.throws(() => cm.getStoreId(), isLost);
+        for (let round = 0; round < 3; round++) {
+          add(cm, 1);
+          const { provenance } = await cm.compile(BUDGET);
+          assert.throws(() => cm.acceptRound({ provenance: provenance! }), isLost);
+        }
+        assert.equal(lines.length, 1, lines.join('\n'));
+        assert.match(lines[0]!, /durable writes to the store have stopped/);
+        assert.match(lines[0]!, /only reopening the store resumes them/);
+        assert.ok(lines[0]!.includes(lost.message));
+
+        failing = 'nothing';
+        assert.equal((await acceptCompile(cm))?.kind, 'baseline', 'accepted once syncs succeed');
+
+        strategy.plan.set(first!, 'omit');
+        const { provenance } = await cm.compile(BUDGET);
+        failing = 'append';
+        assert.throws(() => cm.acceptRound({ provenance: provenance! }), isLost);
+        assert.equal(lines.length, 2, 'a later loss is logged again');
+        failing = 'sync';
+        assert.throws(() => cm.acceptRound({ provenance: provenance! }), isLost);
+        assert.equal(lines.length, 2);
+        failing = 'other';
+        assert.throws(() => cm.acceptRound({ provenance: provenance! }), (err: unknown) => !(err instanceof DurabilityLostError) && /disk full/.test(String(err)));
+        assert.equal(lines.length, 2, 'another error passes as it is');
+        failing = 'nothing';
+        assert.equal(cm.acceptRound({ provenance: provenance! })?.kind, 'change', 'the retry records the round');
+        cm.close();
+
+        // A record already in the log is synced before anyone reads it.
+        const reopened = wrapStore(real, { sync: () => { throw lost; } });
+        const journal = new FoldJournal(reopened, 'agents/tester');
+        assert.throws(() => journal.query(), isLost);
+        assert.throws(() => journal.accept(provenance!, Date.now(), undefined), isLost);
+        assert.equal(lines.length, 3, 'one line for another store object');
+      } finally {
+        console.error = original;
+        if (!real.isClosed()) real.close();
+      }
+    });
+  }
 
   it('announces the branch\'s newest receipt to a journal that missed it, across later records without a receipt', async () => {
     const { cm, strategy } = await open();
