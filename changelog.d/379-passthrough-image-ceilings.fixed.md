@@ -16,4 +16,6 @@
   placeholder for each replacement (#379). A picture already described as
   unsupported can get both notices. This also fixes the strategies with a
   live-image window, whose XML replay sent none of the remaining pictures.
-  Compression requests are unchanged.
+  There, a result that had already lost pictures reads as changed once after
+  the upgrade, in the native format too: with thinking binding enabled, that
+  can remove thinking from later replies. Compression requests are unchanged.

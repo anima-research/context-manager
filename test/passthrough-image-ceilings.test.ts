@@ -176,7 +176,8 @@ describe('a tool result membrane split around its images still sends the images 
 
   it('a round that reads the same keeps its own text and images, under each strategy', async () => {
     const limits = { maxLiveImages: 1 };
-    for (const strategy of [new PassthroughStrategy(), new WindowedPassthroughStrategy(limits), new AutobiographicalStrategy(limits)]) {
+    for (const strategy of [new PassthroughStrategy(), new WindowedPassthroughStrategy(limits), new AutobiographicalStrategy(limits),
+      new AutobiographicalStrategy({ ...limits, adaptiveResolution: true })]) {
       await withManager(async (cm) => {
         const passthrough = strategy instanceof PassthroughStrategy;
         cm.addMessage('User', [text('go')]);
@@ -196,5 +197,13 @@ describe('a tool result membrane split around its images still sends the images 
     let asked = 0;
     const [out] = replaceLiveImages([{ ...split!, rawXmlImagesAt: 5 } as ContentBlock], () => asked++ === 0, PLACEHOLDER);
     assert.deepEqual(out, { type: 'tool_result', toolUseId: 'rb', toolName: 'shot', content: [text('a shot'), text(PLACEHOLDER), png('a2')], rawXmlImagesAt: 5 });
+  });
+
+  it('leaves another split result that reads the same as it was, right beside it', () => {
+    const [split] = round('r', '', [png('a1')]).filter((b) => 'rawXmlImagesAt' in b);
+    const beside = { ...split! };
+    let asked = 0;
+    const out = replaceLiveImages([split!, beside], () => asked++ === 0, PLACEHOLDER);
+    assert.equal(out[1], beside);
   });
 });

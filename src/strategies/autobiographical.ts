@@ -23030,7 +23030,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Every image the entry carries, nested in a tool_result included, in
       // the order postStripEstimates and imageStripReplay count them. A block
       // is copied only when an image in it goes, and the raw forms an edited
-      // block carried are released, so a replay can't bring the image back.
+      // block carried are released, or for a split result rewritten, so a
+      // replay can't bring the image back.
       entry.content = replaceLiveImages(entry.content, () => {
         if (imagesOf[k]![next++]?.keep) return false;
         // Stats-neutral: the bucket stays as its path tallied it (see the
