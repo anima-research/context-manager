@@ -10,15 +10,20 @@
     `listPins` shows it, and a document mark can now span several messages. A
     wider pin costs more budget, so a compile whose budget was only just enough
     can now be refused with `OverBudgetError` or `UncoveredDropError`.
-  - Pin once both messages are visible to the strategy (after `presentRows`,
-    when used). A half that is further away, not visible yet, or behind a
-    message locked with `lockChunk` isn't covered, and the pin logs a warning.
-    Pinning each half separately can work for two that are further apart.
+  - Pin after the calls and results are visible to the strategy (after
+    `presentRows`, when used). If a message the pin names isn't visible, the pin
+    keeps the named ids and logs a warning. Otherwise it widens for the pairs it
+    finds, and still warns about a call or result whose other half is further
+    away, not visible, or behind a message locked with `lockChunk`. Later
+    arrivals don't extend it: remove it and pin again. Pinning each half
+    separately can work for two that are further apart.
   - A lock stored under adaptive resolution isn't seen by a pin made without
     it. Under `kv-unified`, a lock that is incompatible with a pin over it in
     the folded middle can refuse compiles.
   - If either end of the range leaves the view, the range stops applying.
     Presenting an end again (`presentRows`) can stretch it.
-  - A pin with a `level` or `maxLevel` above 0 is stored as named under every
-    solver, as before, and so is any pin of `KnowledgeStrategy`, until #566 is
-    fixed.
+  - A positive effective bound (a valid `level`, otherwise a valid `maxLevel`)
+    keeps the named ids under every solver, as before. A bound of 0, or none,
+    allows widening. A document mark uses the same range rules as a pin.
+  - `KnowledgeStrategy` doesn't widen new pins until #566 is fixed. It still
+    reads ranges already stored in the same namespace, including widened ones.

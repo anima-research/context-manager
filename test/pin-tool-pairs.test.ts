@@ -316,6 +316,23 @@ describe('a pin on one half of a tool call and its result covers both', () => {
     });
   });
 
+  it('a pin whose log line makes the host remove another pin is still stored', async (t) => {
+    await using(ADAPTIVE, async (f) => {
+      f.add(text('start'), call('a'));
+      for (const make of [() => f.pin(1), () => f.cm.markDocument(f.ids[1]!)]) {
+        const other = f.pin(0);
+        const warn = t.mock.method(console, 'warn', () => { f.cm.unpin(other); });
+        const made = make();
+        assert.equal(warn.mock.callCount(), 1, 'premise: the pin logs a line');
+        warn.mock.restore();
+        assert.deepEqual(f.cm.listPins().map((p) => p.id), [made]);
+        await f.reopen();
+        assert.deepEqual(f.cm.listPins().map((p) => p.id), [made], 'reopened');
+        f.cm.unpin(made);
+      }
+    });
+  });
+
   it('a call in a message stored in parts: any part and the result each cover all of it', async () => {
     await using(ADAPTIVE, async (f) => {
       f.add(text('start'), [...text('long', 6000), ...call('a')], result('a'), text('end'));

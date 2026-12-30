@@ -69,7 +69,9 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   /**
    * Off until #566: rebuildChunks here doesn't close a chunk at a gap a pin
    * leaves, so a wider pin can give a store a summary with a gap in it, which
-   * kv-unified refuses at every compile, also once the pin is gone.
+   * kv-unified refuses at every compile, also once the pin is gone. Only new
+   * pins: ranges already stored in the namespace, widened ones included, are
+   * read as they are.
    */
   protected override get pinsWholeToolPairs(): boolean {
     return false;

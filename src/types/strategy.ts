@@ -3468,8 +3468,9 @@ export function getSummaryParentId(s: SummaryEntry): string | undefined {
  *
  * `AutobiographicalStrategy` stores either kind, made raw on one half of a
  * tool call and its result, with a wider first and last id, over both, so a
- * document mark can span several messages. One with a bound above 0 keeps
- * the ids it was made with.
+ * document mark can span several messages. A positive effective bound (a
+ * valid `level`, otherwise a valid `maxLevel`) keeps the ids the pin was made
+ * with, under every solver.
  */
 export interface ProtectedRange {
   /** Stable id assigned at pin time. */

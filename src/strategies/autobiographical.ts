@@ -4365,9 +4365,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.requireLoadedBranch('pinRange');
     const id = `pin-${this.pinIdCounter++}`;
     const bounds = normalizePinLevels(opts);
+    // Before `this.pins` is read: its warning can run host code that replaces that array (`unpin`).
+    const span = this.toolPairSpan(id, firstMessageId, lastMessageId, bounds);
     this.pins.push({
       id,
-      ...this.toolPairSpan(id, firstMessageId, lastMessageId, bounds),
+      ...span,
       kind: 'pin',
       name: opts?.name,
       created: Date.now(),
@@ -4395,9 +4397,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.requireLoadedBranch('markDocument');
     const id = `pin-${this.pinIdCounter++}`;
     const bounds = normalizePinLevels(opts);
+    // Before `this.pins` is read: its warning can run host code that replaces that array (`unpin`).
+    const span = this.toolPairSpan(id, messageId, messageId, bounds);
     this.pins.push({
       id,
-      ...this.toolPairSpan(id, messageId, messageId, bounds),
+      ...span,
       kind: 'document',
       name: opts?.name,
       created: Date.now(),
@@ -4448,13 +4452,16 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *    pin would override or, under kv-unified, contradict. Locks are read
    *    only under adaptive resolution, so a stored lock isn't seen without it.
    * A message stored in parts counts as one under adaptive resolution, and
-   * what a span covers of it is what `pinPositions` says (`spanPositions`). A
-   * half left uncovered is logged, as is a named message that isn't in the
-   * strategy's view, where nothing can be followed.
+   * what a span covers of it is what `pinPositions` says (`spanPositions`).
+   * Where a named message isn't in the strategy's view, the ids stay as named
+   * and that is logged. Otherwise the span grows for the pairs in view, and a
+   * covered half whose other half isn't covered is still logged. That checks
+   * for a covered partner, not that a compile sends every result.
    *
-   * A pin with a bound above 0 is stored as named, whether or not the solver
-   * reads it now: where one does, a bound takes a raw pin's place, so over
-   * more messages it could fold one that another pin keeps raw.
+   * A positive effective bound (a valid `level`, otherwise a valid `maxLevel`)
+   * keeps the named ids, whether or not the solver reads it now: where one
+   * does, a bound takes a raw pin's place, so over more messages it could fold
+   * one that another pin keeps raw.
    */
   private toolPairSpan(
     pinId: string,

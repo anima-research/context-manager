@@ -4236,12 +4236,14 @@ export class ContextManager {
    * `AutobiographicalStrategy` widens a new raw pin that covers only one half
    * of a tool call and its result, like a single range pin over both: it
    * includes the messages between them, and follows the other pairs it meets,
-   * up to 7 messages per pair and 7 extra messages at each end. A pin with a
-   * bound above 0 is stored as named, under every solver, and so is any pin
-   * of `KnowledgeStrategy`. Pin once both messages are in the strategy's view
-   * (after `presentRows` where a host uses it): one that comes in later
-   * doesn't widen the pin. Returns the new pin id; `listPins` shows the range
-   * it was stored with.
+   * up to 7 messages per pair and 7 extra messages at each end. A positive
+   * effective bound (a valid `level`, otherwise a valid `maxLevel`) keeps the
+   * named ids under every solver. `KnowledgeStrategy` doesn't widen new pins,
+   * but still reads widened ranges already stored in its namespace. Pin after
+   * the calls and results are in the strategy's view (after `presentRows`
+   * where a host uses it): the pin widens for the pairs it finds, and later
+   * arrivals don't extend it. Returns the new pin id; `listPins` shows the
+   * range it was stored with.
    *
    * Throws if the active strategy doesn't support pins.
    */
