@@ -12,7 +12,7 @@ import { AnthropicXmlFormatter, NativeFormatter } from '@animalabs/membrane';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, type ContextStrategy } from '../src/index.js';
 import { defaultTokenEstimator } from '../src/message-store.js';
-import { imagesIn, inlineImageBytes } from '../src/inline-images.js';
+import { imagesIn, inlineImageBytes, replaceImages } from '../src/inline-images.js';
 
 const MiB = 1024 * 1024;
 const PLACEHOLDER = '[image not shown: this context keeps only some images]';
@@ -126,16 +126,17 @@ describe('a tool result membrane split around its images still sends the images 
     ({ type: 'image', source: { type: 'base64', data: `iVBORw0KGgo${id}`.padEnd(32, 'A'), mediaType: 'image/png' } }) as ContentBlock;
   const open = '<result>\n<tool_name>shot</tool_name>\n<stdout>\n';
   const close = '\n</stdout>\n</result>\n';
-  /** Two calls and their results: one of text, and one of `said` and the images. */
+  /** Three calls and their results: one of `said` and the images, between two of text. */
   const round = (key: string, said: string, images: ContentBlock[]): ContentBlock[] => {
     const head = `<function_results>\n${open}plain${close}${open}${said}`;
-    const rawXml = `${head}${close}</function_results>`;
+    const rawXml = `${head}${close}${open}tail${close}</function_results>`;
     const result = (id: string, content: ContentBlock[], at?: number) =>
       ({ type: 'tool_result', toolUseId: key + id, toolName: 'shot', content, rawXml, ...(at && { rawXmlImagesAt: at }) }) as ContentBlock;
     return [
-      ...['a', 'b'].map((id) => ({ type: 'tool_use', id: key + id, name: 'shot', input: {} }) as ContentBlock),
+      ...['a', 'b', 'c'].map((id) => ({ type: 'tool_use', id: key + id, name: 'shot', input: {} }) as ContentBlock),
       result('a', [text('plain')]),
       result('b', [...(said ? [text(said)] : []), ...images], head.length),
+      result('c', [text('tail')]),
     ];
   };
   /** The compiled request in each format: the ids of the images sent, and the XML text with <image> where one goes. */
@@ -163,7 +164,7 @@ describe('a tool result membrane split around its images still sends the images 
           assert.deepEqual(xml, kept);
           assert.deepEqual(native, kept);
           const lines = [...(said ? [said] : []), ...Array(3 - kept.length).fill(PLACEHOLDER)].join('\n');
-          const expected = `<function_results>\n${open}plain${close}${open}${lines}${'<image>'.repeat(kept.length)}${close}</function_results>`;
+          const expected = `<function_results>\n${open}plain${close}${open}${lines}${'<image>'.repeat(kept.length)}${close}${open}tail${close}</function_results>`;
           // The formatter trims the newline a turn would end with, before the images.
           assert.ok(xmlText.includes(expected.replace('\n<image>', '<image>')), xmlText.slice(0, 1000));
           assert.equal(occurrences(xmlText, '<function_results>'), 1, 'the results replay once');
@@ -179,14 +180,21 @@ describe('a tool result membrane split around its images still sends the images 
       await withManager(async (cm) => {
         const passthrough = strategy instanceof PassthroughStrategy;
         cm.addMessage('User', [text('go')]);
-        cm.addMessage('Claude', [...round('r', '', [png('a1'), png('a2')]), ...round('s', '', [png('b1'), png('b2')])]);
+        cm.addMessage('Claude', [...round('r', '', [png('a1')]), ...round('s', '', [png('b1'), png('b2')])]);
         if (passthrough) cm.addMessage('User', Array.from({ length: 499 }, () => png('z0')));
         const { xml, native, xmlText } = await sent(cm);
         assert.deepEqual(native, ['a1'], strategy.name);
         assert.deepEqual(xml, ['a1'], strategy.name);
-        assert.equal(occurrences(xmlText, PLACEHOLDER), 3, strategy.name);
+        assert.equal(occurrences(xmlText, PLACEHOLDER), 2, strategy.name);
         assert.equal(occurrences(xmlText, '<function_results>'), 2, strategy.name);
       }, strategy);
     }
+  });
+
+  it('gives up the text and the offset where the offset is not at a split', () => {
+    const [split] = round('r', 'a shot', [png('a1'), png('a2')]).filter((b) => 'rawXmlImagesAt' in b);
+    let asked = 0;
+    const [out] = replaceImages([{ ...split!, rawXmlImagesAt: 5 } as ContentBlock], () => asked++ === 0, PLACEHOLDER);
+    assert.deepEqual(out, { type: 'tool_result', toolUseId: 'rb', toolName: 'shot', content: [text('a shot'), text(PLACEHOLDER), png('a2')] });
   });
 });
