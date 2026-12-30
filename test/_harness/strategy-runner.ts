@@ -33,6 +33,7 @@ import {
   MockAdapter,
   NativeFormatter,
   type ContentBlock,
+  type NormalizedMessage,
   type NormalizedRequest,
   type ProviderRequest,
 } from '@animalabs/membrane';
@@ -66,7 +67,7 @@ export interface CompressionCallRecord {
 export interface WatchedCall extends CompressionCallRecord {
   request: ProviderRequest;
   refused: boolean;
-  /** The request as the strategy handed it to membrane, before any formatter. */
+  /** A copy of the request as the strategy handed it to membrane, before any formatter. */
   asked: NormalizedRequest;
   /** The `estimatedTokens` the strategy recorded for this request in its attempt trace, under `recordTraces`. A merge has no trace. */
   statedTokens: number | null;
@@ -132,8 +133,11 @@ export interface WatchedTurn extends TurnRecord {
   pins: ReadonlyArray<readonly [first: string, last: string]>;
   callOpen: boolean;
   compiled: CompileResult | null;
+  /** A copy of what the request was to be made of, from before the compile made it: the system prompt, each entry as the strategy
+   *  returned it, and each injection as it was passed in. A change after that, in place too, doesn't reach it. */
+  handedOver: { system: string; messages: NormalizedMessage[] };
   /** What the compile priced its request at: the select's own figures, or for a strategy that reports none the store's price
-   *  of each entry it selected and of each injection asked for, as a request limit is checked. Never of what the compile returned. */
+   *  of `handedOver`, as a request limit is checked. */
   pricedTokens: number | null;
   compileThrew?: unknown;
   idleBeforeCompile: StrategySnapshot | null;
@@ -223,7 +227,7 @@ class GatedMembrane extends Membrane {
   asked: NormalizedRequest | null = null;
   override async complete(...args: Parameters<Membrane['complete']>): ReturnType<Membrane['complete']> {
     if (!this.mayCall()) throw new CompressionWithdrawn("this step's calls are spent");
-    this.asked = args[0];
+    this.asked = structuredClone(args[0]);
     return super.complete(...args);
   }
 }
@@ -360,13 +364,16 @@ export async function runStrategyOnWorkload(
 
   let cm: ContextManager | null = null;
   let compileErrors = 0;
-  // What the strategy last selected, before the compile makes messages of it.
-  let selected: readonly ContextEntry[] = [];
+  let selected: NormalizedMessage[] = [];
   const makeStrategy = (config?: Record<string, unknown>): ContextStrategy => {
     const made = strategyFactory(config);
     if (opts.onTurn) {
       const select = made.select.bind(made);
-      made.select = (...args) => (selected = select(...args));
+      made.select = (...args) => {
+        const entries: ContextEntry[] = select(...args);
+        selected = structuredClone(entries.map(({ participant, content }) => ({ participant, content })));
+        return entries;
+      };
     }
     return made;
   };
@@ -452,6 +459,9 @@ export async function runStrategyOnWorkload(
       let compiled: CompileResult | null = null;
       let compileThrew: unknown;
       const injections: ContextInjection[] | undefined = turn.injections;
+      selected = [];
+      const injected = structuredClone((injections ?? []).filter(({ position }) => position !== 'system')
+        .map(({ namespace, content }) => ({ participant: `system_context:${namespace}`, content })));
       const callOpen = 'callOpen' in turn && turn.callOpen === true;
       if (!callOpen) try {
         // The compile itself can throw (e.g. the adaptive path's
@@ -533,6 +543,7 @@ export async function runStrategyOnWorkload(
         const stored = cm.getAllMessages();
         const price = (content: ContentBlock[]): number => view.estimateTokens({ content } as StoredMessage);
         const { total, request } = compiled?.renderStats ?? {};
+        const handedOver = { system: agentSystem, messages: [...selected, ...injected] };
         opts.onTurn({
           ...record,
           stored,
@@ -541,10 +552,10 @@ export async function runStrategyOnWorkload(
           pins: cm.listPins().map((pin) => [pin.firstMessageId, pin.lastMessageId] as const),
           callOpen,
           compiled,
+          handedOver,
           pricedTokens: compiled && (total
             ? total.tokens + (request?.injectedTokens ?? 0) + (request?.overheadTokens ?? 0)
-            : [{ content: [{ type: 'text', text: agentSystem }] as ContentBlock[] }, ...selected, ...(injections ?? []).filter(({ position }) => position !== 'system')]
-              .reduce((sum, { content }) => sum + price(content), 0)),
+            : handedOver.messages.reduce((sum, { content }) => sum + price(content), price([{ type: 'text', text: agentSystem }]))),
           compileThrew,
           idleBeforeCompile,
           drainCutOff,

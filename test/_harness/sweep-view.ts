@@ -41,7 +41,7 @@ export function askedPart({ inputMessages }: CompressionCallRecord): unknown[] |
 const callText = ({ name, input }: Pick<Block, 'name' | 'input'>): string => JSON.stringify([name, input]);
 
 // STUB_TOOL_RESULT_TEXT in src/strategies/autobiographical.ts.
-const STUB = "[this call's result isn't shown in this context";
+export const STUB = "[this call's result isn't shown in this context. If you need its output and the tool only reads, call it again; you'll get what it returns now.]";
 
 export interface Reading {
   text: string; words: ReadonlySet<string>; called: ReadonlyMap<string, string>; answered: ReadonlyMap<string, string>;
