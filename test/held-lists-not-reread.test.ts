@@ -126,10 +126,16 @@ describe('summaries held as the store holds them', () => {
     const { manager, store, strategy } = await open(t, 1000);
     await take(manager, 20);
     const before = stored(store);
-    const [first, second] = strategy.held();
+    const [first, second, third] = strategy.held();
     first!.id = second!.id;
-    (strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void }).setMergedInto(second!, 'L2-900');
+    const marking = strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void };
+    marking.setMergedInto(second!, 'L2-900');
     assert.deepEqual(stored(store), before.map((row, i) => (i === 1 ? { ...row, mergedInto: 'L2-900' } : row)));
+    // That write doesn't make memory the store's list again: the next one looks its place up in the store too.
+    strategy.reads = 0;
+    marking.setMergedInto(third!, 'L2-900');
+    assert.ok(strategy.reads > 0, 'the stored list was read');
+    assert.deepEqual(stored(store), before.map((row, i) => (i === 1 || i === 2 ? { ...row, mergedInto: 'L2-900' } : row)));
   });
 
   for (const changed of [false, true]) {

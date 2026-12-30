@@ -7820,6 +7820,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
     }
+    // Memory wasn't trusted for the place, so these edits don't make it the store's list again.
+    if (!held) this.heldAsStoredAt.delete(this.summariesStateId);
     let found = false;
     const payload = storedJson(entry);
     for (let i = 0; i < stored.length; i++) {
