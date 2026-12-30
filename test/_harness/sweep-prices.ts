@@ -22,7 +22,8 @@ interface Block {
 const count = (text: string, rate = PROSE): number => Math.ceil(text.length / rate);
 const sum = <T>(items: readonly T[], of: (item: T) => number): number => items.reduce((total, item) => total + of(item), 0);
 const isImage = (block: Block): boolean => block.type === 'image';
-const isFile = (block: Block): boolean => ['document', 'audio', 'video', 'generated_image'].includes(block.type!);
+const FILE_TYPES = ['document', 'audio', 'video', 'generated_image'];
+const isFile = (block: Block): boolean => FILE_TYPES.includes(block.type!);
 /** What a limit on live images counts, and strips. */
 const isPicture = (block: Block): boolean => isImage(block) || block.type === 'generated_image';
 const isInBlocks = (block: Block): boolean => block.type === 'tool_result' && Array.isArray(block.content);
@@ -98,6 +99,10 @@ interface Sent { blocks: Block[]; tokens: number; images: Block[]; mediaCauses: 
 /** `excess` is what the cause alone puts between the price and the request: above 0, the price is too high. */
 interface Cause { kind: string; excess: number }
 
+/** What the store asks for `blocks`, with each type apart: a price can be cured for one type of media and stay wrong for another. */
+const pricesByType = (kind: string, blocks: readonly Block[]): Cause[] =>
+  ['image', ...FILE_TYPES].map((type) => ({ kind, excess: sum(blocks.filter((b) => b.type === type), storePrice) }));
+
 const besides = (system: string | Block[] = '', tools?: unknown): number =>
   (typeof system === 'string' ? count(system) : tokensIn(system)) + (tools === undefined ? 0 : count(JSON.stringify(tools), DENSE));
 
@@ -114,10 +119,7 @@ function sentToAnthropic(request: ProviderRequest, given: readonly NormalizedMes
   return {
     blocks, tokens: tokensIn(blocks) + besides(system, tools), images: all.filter((b) => isImage(b) && !dropped.includes(b)),
     mediaCauses: [
-      ...[true, false].map((isDocument): Cause => ({
-        kind: 'a document, clip or generated image is priced, and nothing of it reaches Anthropic',
-        excess: sum(all.filter((b) => isFile(b) && (b.type === 'document') === isDocument), storePrice),
-      })),
+      ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', all.filter(isFile)),
       { kind: 'an image given by URL in a message is priced, and the native formatter leaves it out', excess: sum(dropped, storePrice) },
     ],
   };
@@ -129,13 +131,15 @@ function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'sy
   const blocks = body.input.flatMap(blocksOfItem);
   const unsent = given.flatMap((m) => blocksOf(m).filter((b) => isFile(b) || (isImage(b) && m.participant === ASSISTANT)));
   const results = given.flatMap(blocksOf).filter(isInBlocks);
-  const asJson = (result: Block): number => (inner(result).some(isImage) ? sum(inner(result).filter(isFile), (b) => storePrice(b) - count(JSON.stringify(b)))
-    : storePrice(result) - count(JSON.stringify(result.content), DENSE));
+  const files = results.flatMap(inner).filter(isFile);
+  const asJson = (result: Block): number => (inner(result).some(isImage) ? -sum(inner(result).filter(isFile), (b) => count(JSON.stringify(b)))
+    : sum(inner(result).filter((b) => !isFile(b)), storePrice) - count(JSON.stringify(result.content), DENSE));
+  const inJson = 'a tool result given in blocks goes to the Responses API as JSON, its base64 included';
   return {
     blocks, tokens: tokensIn(blocks) + besides(body.instructions, body.tools), images: flat(given.flatMap(blocksOf)).filter((b) => isImage(b) && !unsent.includes(b)),
     mediaCauses: [
-      { kind: 'media in a message is priced, and nothing of it reaches the Responses API', excess: sum(unsent, storePrice) },
-      { kind: 'a tool result given in blocks goes to the Responses API as JSON, its base64 included', excess: sum(results, asJson) },
+      ...pricesByType('media in a message is priced, and nothing of it reaches the Responses API', unsent),
+      ...pricesByType(inJson, files), { kind: inJson, excess: sum(results, asJson) },
       { kind: 'an image in an opaque Responses item is not priced', excess: -tokensIn(blocks.filter((b) => b.isOpaque)) },
     ],
   };
@@ -195,7 +199,10 @@ function compiledRequest(view: StoreView): Priced[] {
         ...formCauses(sent),
         { kind: 'a call or result is priced, and the pairing repair leaves it out', excess: sum(lost, storePrice) },
         { kind: 'a stub the pairing repair adds is not priced', excess: -tokensIn(added) },
-        { kind: 'a stripped image is priced whole', excess: sum(stripped, sizeOfPicture) - (stripped.length > 0 ? placeholders.length * count(IMAGE_PLACEHOLDER) : 0) },
+        ...['image', 'generated_image'].map((type) => ({
+          kind: 'a stripped image is priced whole',
+          excess: sum(stripped.filter((b) => b.type === type), (b) => sizeOfPicture(b) - (placeholders.length / stripped.length) * count(IMAGE_PLACEHOLDER)),
+        })),
         ...sizeCauses(stripped.filter(isImage)),
         { kind: 'a recall pair is priced whole, and the message cap cuts it', excess: sum(recalled, uncut) },
         { kind: 'a combined recall pair is counted by its summaries, not as it goes out',

@@ -7,7 +7,7 @@ import type { RenderStats } from '../src/types/index.js';
 import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
 import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
-import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed, type SweepStore } from './_harness/sweep.js';
+import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed, type SweepOp, type SweepStore } from './_harness/sweep.js';
 import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
@@ -171,6 +171,25 @@ describe('the price check of the sweep', () => {
       });
       const found = await kindsIn(inStore(mode, [{ op: 'inject', tokens: 98 }, say(20)]));
       assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+    });
+  }
+
+  for (const type of ['document', 'audio', 'video', 'generated_image'] as const) {
+    it(`accepts a price of 0 for media of type ${type}, with other media beside it that is not`, async ({ mock }) => {
+      const store = MessageStore.prototype as unknown as { computeBlockTokensRaw(block: ContentBlock): number };
+      const { computeBlockTokensRaw: price } = store;
+      mock.method(store, 'computeBlockTokensRaw', function (this: MessageStore, block: ContentBlock) {
+        return block.type === type ? 0 : price.call(this, block);
+      });
+      const file = (of: typeof type, inMessage: boolean): SweepOp => ({ op: 'file', type: of, bytes: 3_000, inMessage });
+      const inMessages = [file('video', true), file('generated_image', true)];
+      const inResults = (['document', 'audio', 'video', 'generated_image'] as const).map((of) => file(of, false));
+      const image: SweepOp = { op: 'image', tokens: 1_600 };
+      const stripped = inStore('autobiographical/hierarchical', [file('generated_image', true), image, image], { liveImages: 1 });
+      for (const media of [...[inMessages, inResults].map((ops) => inStore('autobiographical/kv-stable', ops)), stripped]) {
+        const found = await kindsIn(media);
+        assert.ok(!found.includes(UNEXPLAINED), found.join('; '));
+      }
     });
   }
 
