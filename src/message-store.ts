@@ -1,4 +1,5 @@
 import { type Diagnostics, namespaceDiagnostics } from './diagnostics.js';
+import { decode, encode, factsOf, LightMessage, type Loaded, measure, TableBuilder } from './message-facts.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import type {
@@ -300,6 +301,23 @@ function cacheDiag(msg: string, log: Diagnostics): void {
  * allCache). WeakMap: entries die with the materialization that owns them.
  */
 const storedViews = new WeakMap<object, StoredMessage>();
+
+/** A chronicle that says where each item of a list is kept, and reads items there. */
+interface PlacedStore {
+  getStateItemPlaces?(stateId: string): Buffer | null;
+  getItemsAtPlaces(places: number[]): Buffer;
+  putDerived(name: string, data: Buffer, replace: boolean): void;
+  getDerived(name: string): Buffer[];
+}
+
+/** Below this many messages, reading them all is quick and they are all kept in memory. */
+const LIGHT_FROM = Number(process.env.CONTEXT_MANAGER_LIGHT_FROM ?? 5000);
+/** How many of the newest messages stay whole while the store is in use. */
+const WHOLE_TAIL = Number(process.env.CONTEXT_MANAGER_WHOLE_TAIL ?? 1000);
+const RECENT_BYTES = 32 << 20;
+
+/** Keeps a message's loaded form as long as its content or a block of it, so rereading gives the same objects. */
+const heldBy = new WeakMap<object, Loaded>();
 
 /**
  * Internal: what a derived MessageStore starts from instead of
@@ -1156,6 +1174,12 @@ export class MessageStore {
       return null;
     }
 
+    // A light listing already holds the message, with its content still in the store.
+    if (this.cacheIsCurrent()) {
+      const listed = this.allCache!.internals[index];
+      if (listed instanceof LightMessage) return listed.toStored();
+    }
+
     const internal = this.getInternal(index);
     if (!internal) {
       return null;
@@ -1203,6 +1227,7 @@ export class MessageStore {
    */
   getAll(): StoredMessage[] {
     const internals = this.getAllInternal();
+    this.lightenOlder(internals);
     // Reuse the mapped StoredMessage[] view when the store is unchanged. A
     // compile calls getAll() ~10-14x with no writes in between; rebuilding the
     // view (internalToStored + resolveBlobs + new Date() per message) each time
@@ -1233,6 +1258,7 @@ export class MessageStore {
     const stored = internals.map((internal, i) => {
       let view = storedViews.get(internal);
       if (!view) {
+        if (internal instanceof LightMessage) return internal.toStored();
         view = this.internalToStored(internal, internal.id, i);
         storedViews.set(internal, view);
       }
@@ -1318,6 +1344,13 @@ export class MessageStore {
    * Estimate tokens for a message.
    */
   estimateTokens(message: StoredMessage): number {
+    const facts = factsOf(message);
+    if (facts) {
+      if (typeof facts.tokens === 'number') return Math.round(facts.tokens * this.tokenCalibration);
+      let tokens = 0;
+      for (const raw of facts.tokens) tokens += Math.round(raw * this.tokenCalibration);
+      return tokens;
+    }
     const content = message.content;
     const hit = this._messageTokens.get(message);
     if (hit && hit.calibration === this.tokenCalibration && hit.blocks.length === content.length) {
@@ -2286,13 +2319,122 @@ export class MessageStore {
       missReason = `${missReason}, not appends only (cached ${this.allCache.internals.length} + ${added} writes, live ${this.length()})`;
     }
     const _t = CACHE_DIAG ? Date.now() : 0;
-    const state = this.store.getStateJson(this.stateId);
-    const internals =
-      !state || !Array.isArray(state) ? [] : (state as StoredMessageInternal[]);
+    let internals = this.loadLight();
+    if (!internals) {
+      const state = this.store.getStateJson(this.stateId);
+      internals = !state || !Array.isArray(state) ? [] : (state as StoredMessageInternal[]);
+    }
     this.allCache = { branchId, sequence, internals, writeVersion, writeCount, gapCount: currentGapCount(this.store, this.stateId), exact: true };
     cacheDiag(`getAllInternal MISS (${missReason}) stateId=${this.stateId} rebuilt ${internals.length} in ${Date.now() - _t}ms`, this.log);
     return internals;
   }
+
+  /** The light messages of the last listing, in its order, which the next one takes what it can from. */
+  private light: LightMessage[] | null = null;
+  private savedParts = 0;
+
+  /** The store, where it says where it keeps a list's items and this slot is long enough to leave them there. */
+  private placed(): (JsStore & PlacedStore) | null {
+    const store = this.store as JsStore & PlacedStore;
+    return typeof store.getStateItemPlaces === 'function' && this.tokenEstimator === defaultTokenEstimator && this.length() >= LIGHT_FROM ? store : null;
+  }
+
+  private placesOf(store: PlacedStore): BigUint64Array | null {
+    const buffer = store.getStateItemPlaces!(this.stateId);
+    return buffer && new BigUint64Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.length));
+  }
+
+  /**
+   * Every message of the slot as its few always-needed fields, with its content and larger metadata
+   * left in the store until they're read. Null where the store can't say where its items are.
+   */
+  private loadLight(): StoredMessageInternal[] | null {
+    const store = this.placed();
+    const places = store && this.placesOf(store);
+    if (!places) return null;
+    if (!this.light) {
+      const saved = store.getDerived(this.factsName());
+      this.savedParts = saved.length;
+      this.light = [];
+      for (const part of saved) for (const light of decode(part.toString('utf8'), this.readLight)) this.light.push(light);
+      // An image is wanted again only while it's in the context, so not many are kept.
+      this.blobManager.keepAtMost(256 << 20);
+    }
+    const had = this.light;
+    const out = new Array<LightMessage>(places.length);
+    const missing: number[] = [];
+    let byPlace: Map<number, number> | null = null;
+    let next = 0;
+    for (let i = 0; i < places.length; i++) {
+      const place = Number(places[i]);
+      let k: number | undefined = next;
+      if (had[next]?.place !== place) k = (byPlace ??= new Map(had.map((l, at) => [l.place, at]))).get(place);
+      if (k === undefined) missing.push(i);
+      else { out[i] = had[k]!; next = k + 1; }
+    }
+    const builder = new TableBuilder();
+    for (let a = 0; a < missing.length; a += 2000) {
+      const at = missing.slice(a, a + 2000);
+      const items = JSON.parse(store.getItemsAtPlaces(at.map((i) => Number(places[i]))).toString('utf8')) as StoredMessageInternal[];
+      items.forEach((internal, k) => { out[at[k]!] = this.lighten(internal, Number(places[at[k]!]), builder); });
+    }
+    this.light = out;
+    if (missing.length > 0) this.saveFacts(store, missing.map((i) => out[i]!));
+    return out.slice() as unknown as StoredMessageInternal[];
+  }
+
+  private factsName(): string { return `${this.stateId}#facts`; }
+
+  private saveFacts(store: PlacedStore, fresh: LightMessage[]): void {
+    const whole = this.savedParts >= 16 || fresh.length * 2 > this.light!.length;
+    store.putDerived(this.factsName(), Buffer.from(encode(whole ? this.light! : fresh)), whole);
+    this.savedParts = whole ? 1 : this.savedParts + 1;
+  }
+
+  private lighten(internal: StoredMessageInternal, place: number, builder: TableBuilder): LightMessage {
+    const { id, sequence, timestamp, participant, content: _content, metadata, ...rest } = internal;
+    const facts = measure(this.internalToStored(internal, id, 0, false, true), (block) => this.computeBlockTokensRaw(block));
+    const [shape, at] = builder.add(metadata);
+    return new LightMessage(place, id, sequence, timestamp, participant, Object.keys(rest).length > 0 ? rest : undefined, builder.table, shape, at, facts, this.readLight);
+  }
+
+  /** Messages that came since the listing was made are whole; all but the newest are made light once there are enough of them. */
+  private lightenOlder(internals: StoredMessageInternal[]): void {
+    if (!this.light || internals.length - this.light.length < 2 * WHOLE_TAIL) return;
+    const store = this.placed();
+    const places = store && this.placesOf(store);
+    if (!places || places.length !== internals.length) return;
+    const builder = new TableBuilder();
+    const fresh: LightMessage[] = [];
+    const end = internals.length - WHOLE_TAIL;
+    for (let i = 0; i < end; i++) {
+      if (internals[i] instanceof LightMessage) continue;
+      const light = this.lighten(internals[i]!, Number(places[i]), builder);
+      internals[i] = light as unknown as StoredMessageInternal;
+      fresh.push(light);
+    }
+    this.light = internals.slice(0, end) as unknown as LightMessage[];
+    this.allStoredCache = null;
+    if (fresh.length > 0) this.saveFacts(store, fresh);
+  }
+
+  /** Reads a light message's content, resolved, which stays while anyone holds it or a block of it. */
+  private readonly readLight = (light: LightMessage): Loaded => {
+    const text = (this.store as JsStore & PlacedStore).getItemsAtPlaces([light.place]).toString('utf8');
+    const internal = JSON.parse(text)[0] as StoredMessageInternal;
+    const loaded: Loaded = { internal, content: this.internalToStored(internal, light.id, 0).content };
+    light.loaded = new WeakRef(loaded);
+    heldBy.set(loaded.content, loaded);
+    for (const block of loaded.content) heldBy.set(block, loaded);
+    // The latest ones stay too: one pass of a compile often comes back to what another read.
+    const size = (light.images ?? []).reduce((sum, image) => sum + image[1], text.length);
+    this.recent.push([loaded, size]);
+    this.recentBytes += size;
+    while (this.recentBytes > RECENT_BYTES) this.recentBytes -= this.recent.shift()![1];
+    return loaded;
+  };
+  private recent: Array<[Loaded, number]> = [];
+  private recentBytes = 0;
 
   /**
    * The `added` records appended to the slot after `cached`, an earlier
@@ -2352,6 +2494,7 @@ export class MessageStore {
     id: MessageId,
     _index: number,
     resolveBlobs: boolean = true,
+    measuring = false,
   ): StoredMessage {
     // What doesn't match ContentBlock is left out before anything reads it,
     // blob resolution included (well-formed-content.ts).
@@ -2374,8 +2517,8 @@ export class MessageStore {
       // When resolveBlobs is false, blob_ref placeholder blocks are passed
       // through un-inflated (StoredContentBlock ⊂ wire-safe superset of
       // ContentBlock for viewer purposes).
-      content: resolveBlobs
-        ? this.blobManager.resolveBlobs(content)
+      content: resolveBlobs || measuring
+        ? this.blobManager.resolveBlobs(content, !measuring)
         : (content as unknown as ContentBlock[]),
       metadata: internal.metadata,
       timestamp: new Date(internal.timestamp),

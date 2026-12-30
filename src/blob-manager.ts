@@ -131,7 +131,12 @@ export class BlobManager {
    * CONTEXT_MANAGER_BLOB_CACHE_BYTES; 0 disables.
    */
   private static readonly DEFAULT_RESOLVE_CACHE_BYTES = 3 * 1024 * 1024 * 1024;
-  private readonly resolveCacheMaxBytes = (() => {
+  /** Lower the cache's limit, unless the environment set one. */
+  keepAtMost(bytes: number): void {
+    if (process.env.CONTEXT_MANAGER_BLOB_CACHE_BYTES === undefined) this.resolveCacheMaxBytes = Math.min(this.resolveCacheMaxBytes, bytes);
+  }
+
+  private resolveCacheMaxBytes = (() => {
     const env = Number(process.env.CONTEXT_MANAGER_BLOB_CACHE_BYTES);
     return Number.isFinite(env) && env >= 0
       ? env
@@ -178,8 +183,8 @@ export class BlobManager {
   /**
    * Resolve blob references back to inline content.
    */
-  resolveBlobs(content: StoredContentBlock[]): ContentBlock[] {
-    return content.map((block) => this.resolveBlobInBlock(block));
+  resolveBlobs(content: StoredContentBlock[], keep = true): ContentBlock[] {
+    return content.map((block) => this.resolveBlobInBlock(block, keep));
   }
 
   private extractBlobFromBlock(block: ContentBlock): StoredContentBlock {
@@ -208,13 +213,14 @@ export class BlobManager {
     };
   }
 
-  private resolveBlobInBlock(block: StoredContentBlock): ContentBlock {
+  private resolveBlobInBlock(block: StoredContentBlock, keep: boolean): ContentBlock {
     if (block.type !== 'blob_ref') {
       return block as ContentBlock;
     }
 
     const { ref } = block;
-    const data = this.cachedBlobBase64(ref.hash);
+    // Measuring a whole history once would only push everything else out of the cache.
+    const data = keep ? this.cachedBlobBase64(ref.hash) : this.store.getBlob(ref.hash)?.toString('base64') ?? null;
 
     if (data === null) {
       throw new Error(`Blob not found: ${ref.hash}`);

@@ -119,7 +119,8 @@ import {
 import type { MessageId } from '../types/message.js';
 import type { CarrierPolicy, IngressChunkResult } from '../types/strategy.js';
 import { type Diagnostics, namespaceDiagnostics } from '../diagnostics.js';
-import { holdsSystemChange, isSystemChange, systemChangePositions } from '../system-changes.js';
+import { holdsSystemChange, isSystemChange } from '../system-changes.js';
+import { factsOf, type ImageFact, messageHoldsSystemChange, staticSalience, systemChangePositions, textOnlyTokens } from '../message-facts.js';
 import { storedJson } from '../stored-json.js';
 
 /** A persisted reset record is trusted only if it has the expected shape. */
@@ -772,12 +773,24 @@ type AnsweredCall = { message: number; place: number; results: Array<{ message: 
  * Epoch 4's predicate reads the same calls, so it sees what the count sees.
  */
 function answeredToolCalls(messages: readonly StoredMessage[]): Map<string, AnsweredCall[]> {
+  // Only calls and results answer or are answered, and a place is only compared with another in its message.
   const blocks: ContentBlock[] = [];
   const where: Array<{ message: number; index: number }> = [];
-  messages.forEach((m, message) => m.content.forEach((block, index) => {
-    blocks.push(block);
-    where.push({ message, index });
-  }));
+  messages.forEach((m, message) => {
+    const facts = factsOf(m);
+    if (facts) {
+      for (const [index, result, id, name] of facts.tools ?? []) {
+        blocks.push((result ? { type: 'tool_result', toolUseId: id } : { type: 'tool_use', id, name }) as ContentBlock);
+        where.push({ message, index });
+      }
+      return;
+    }
+    m.content.forEach((block, index) => {
+      if (block.type !== 'tool_use' && block.type !== 'tool_result') return;
+      blocks.push(block);
+      where.push({ message, index });
+    });
+  });
   const calls = new Map<number, AnsweredCall>();
   const byTool = new Map<string, AnsweredCall[]>();
   answeredCallIndexes(blocks).forEach((callAt, place) => {
@@ -4846,10 +4859,39 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return value;
   }
 
+  /**
+   * The persisted summary list for callers that look at its ids, levels and links. Where the store
+   * says where it keeps each item, an entry is read once and kept without its texts, which are read
+   * when asked for, and only entries written since are read again: the whole list is hundreds of
+   * megabytes on a long-lived resident, and one merge looked at it four times. Otherwise the list
+   * as stored. Callers must not mutate what it returns.
+   */
+  private storedSummaries(): unknown {
+    const store = this.store as (JsStore & {
+      getStateItemPlaces?(id: string): Buffer | null; getItemsAtPlaces(places: number[]): Buffer; stateHeadOffset(id: string): number | null;
+    }) | undefined | null;
+    if (!store) return undefined;
+    const buffer = typeof store.getStateItemPlaces === 'function' ? store.getStateItemPlaces(this.summariesStateId) : null;
+    if (!buffer) return store.getStateJson(this.summariesStateId);
+    const places = Array.from(new BigUint64Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.length)), Number);
+    const had = this._storedSummaries?.store === store ? this._storedSummaries.byPlace : new Map<number, unknown>();
+    const missing = places.filter((place) => !had.has(place));
+    for (let i = 0; i < missing.length; i += 200) {
+      const part = missing.slice(i, i + 200);
+      const items = JSON.parse(store.getItemsAtPlaces(part).toString('utf8')) as unknown[];
+      items.forEach((item, k) => had.set(part[k]!, withoutTexts(item, () => JSON.parse(store.getItemsAtPlaces([part[k]!]).toString('utf8'))[0])));
+    }
+    // What is no longer in the list isn't kept, so that branches and edits don't pile up.
+    const byPlace = had.size > places.length + 1000 ? new Map(places.map((place) => [place, had.get(place)])) : had;
+    this._storedSummaries = { store, byPlace };
+    return places.map((place) => byPlace.get(place));
+  }
+  private _storedSummaries: { store: object; byPlace: Map<number, unknown> } | null = null;
+
   private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
-    const persisted = this.readPersistedSummariesShared();
+    const persisted = this.storedSummaries();
     if (!Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
@@ -7757,7 +7799,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // duplicate-id copies with diverging mergedInto). Update every stored
     // copy with this id so past duplicates converge too.
     const store = this.store;
-    const stored = store.getStateJson(this.summariesStateId);
+    const stored = this.storedSummaries();
     if (!Array.isArray(stored)) {
       this.heldAsStoredAt.delete(this.summariesStateId);
       return;
@@ -7897,7 +7939,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
     if (!this.store) return undefined;
     if (view?.lineage !== undefined) return view.lineage;
-    const stored = this.store.getStateJson(this.summariesStateId);
+    const stored = this.storedSummaries();
     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
     if (byId) for (const entry of stored as SummaryEntry[]) {
       // Do not authorize against one arbitrarily chosen copy.
@@ -9091,7 +9133,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     this.refreshMergeQuarantine();
     if (this.mergeQuarantine.size === 0) return;
     // The local archive can predate a sibling's new summaries or parents.
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.storedSummaries();
     if (this.store && !Array.isArray(stored) && this.summaries.length > 0) return;
     const summaries = Array.isArray(stored) ? stored as SummaryEntry[] : this.summaries;
     const byId = new Map(summaries.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]));
@@ -10760,7 +10802,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
     const held = parented.size;
-    const stored = this.store?.getStateJson(this.summariesStateId);
+    const stored = this.storedSummaries();
     let dropped = false;
     if (Array.isArray(stored)) {
       const ids = new Set(sources.map((source) => source.id));
@@ -11956,7 +11998,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // system change, which stays raw there, except while the head window
         // holds messages, which is where a reset leaves it (headPositions).
         if (pos < regions.headStart) {
-          return holdsSystemChange(messages[pos].content) && Math.min(regions.headEnd, messages.length) > regions.headStart
+          return messageHoldsSystemChange(messages[pos]) && Math.min(regions.headEnd, messages.length) > regions.headStart
             ? 'in-head-not-rendered'
             : 'before-head-start-not-rendered';
         }
@@ -12286,7 +12328,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const accepted: number[] = [];
     let acceptedTokens = 0;
     for (let i = messages.length - 1; i >= recentStart; i--) {
-      const tokens = est(i) + this.cappedForSend(store, messages[i], msgCap).extra;
+      const tokens = est(i) + this.cappedExtra(store, messages[i], msgCap);
       if (this.isOverBudget(totalTokensBefore + acceptedTokens + tokens, maxTokens)) {
         // Newest-first eviction: everything from recentStart..i is being
         // dropped. These live in the RECENT window, so by definition no
@@ -17471,7 +17513,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       exactL1.add(summary.sourceIds.join(':'));
     }
     // tick adopts an exact L1 the store holds too (findExactL1).
-    const persisted = this.store?.getStateJson(this.summariesStateId);
+    const persisted = this.storedSummaries();
     for (const summary of Array.isArray(persisted) ? (persisted as SummaryEntry[]) : []) {
       if (summary?.level === 1 && isIdList(summary.sourceIds)) exactL1.add(summary.sourceIds.join(':'));
     }
@@ -17788,7 +17830,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A middle message's raw price, as the plan prices it, its refusal
     // prices the pins that keep it raw (rawPinsDiagnostics), and the shard
     // path in step 5 prices each raw shard it joins.
-    const middlePrice = (i: number): number => pse[i]! + this.cappedForSend(store, messages[i]!, msgCap).extra;
+    const middlePrice = (i: number): number => pse[i]! + this.cappedExtra(store, messages[i]!, msgCap);
 
     // ----- 1. Build head/tail sets and reserve the tail before emitting -----
     const headStart = this.getHeadWindowStartIndex(store);
@@ -17808,7 +17850,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const head = this.headPositions(messages, headStart, headEnd);
     for (const i of head) {
       const msg = messages[i];
-      const tokens = pse[i] + this.cappedForSend(store, msg, msgCap).extra;
+      const tokens = pse[i] + this.cappedExtra(store, msg, msgCap);
       headMessageIds.add(msg.id);
       headTokens += tokens;
     }
@@ -17819,11 +17861,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let middleChangeTokens = 0;
     for (const i of systemChangePositions(messages)) {
       if (i >= effectiveRecentStart || headMessageIds.has(messages[i].id)) continue;
-      middleChangeTokens += pse[i] + this.cappedForSend(store, messages[i], msgCap).extra;
+      middleChangeTokens += pse[i] + this.cappedExtra(store, messages[i], msgCap);
     }
     for (let i = effectiveRecentStart; i < messages.length; i++) {
       const msg = messages[i];
-      const tokens = pse[i] + this.cappedForSend(store, msg, msgCap).extra;
+      const tokens = pse[i] + this.cappedExtra(store, msg, msgCap);
       tailMessageIds.add(msg.id);
       tailTokens += tokens;
     }
@@ -17855,21 +17897,21 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // the newest that isn't one, and the changes after it stay raw with
         // it (counted from floorStart below).
         let newest = messages.length - 1;
-        while (newest > 0 && holdsSystemChange(messages[newest].content)) newest--;
+        while (newest > 0 && messageHoldsSystemChange(messages[newest])) newest--;
         const newestBody = bodyStart((k) => messages[k], newest);
         const newestTurn = newestBody > 0 && this.hasToolResult(messages[newestBody])
           ? bodyStart((k) => messages[k], newestBody - 1)
           : newest;
         const floorStart = Math.min(newestTurn, this.holdBoundary(store));
         for (let i = floorStart; i < messages.length; i++) {
-          floorTokens += pse[i] + this.cappedForSend(store, messages[i], msgCap).extra;
+          floorTokens += pse[i] + this.cappedExtra(store, messages[i], msgCap);
         }
         // A system change outside the head stays raw wherever the recent
         // window starts, so the floor holds every one before it too, and
         // when the changes alone exceed the budget nothing is named.
         for (const i of systemChangePositions(messages)) {
           if (i >= floorStart) break;
-          if (!headMessageIds.has(messages[i].id)) floorTokens += pse[i] + this.cappedForSend(store, messages[i], msgCap).extra;
+          if (!headMessageIds.has(messages[i].id)) floorTokens += pse[i] + this.cappedExtra(store, messages[i], msgCap);
         }
       }
       throw this.overBudgetError(budget, {
@@ -18015,7 +18057,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // — but mark them as in-head/in-tail so the picker won't fold them.
     for (const i of head) {
       const msg = messages[i];
-      const tokens = pse[i] + this.cappedForSend(store, msg, msgCap).extra;
+      const tokens = pse[i] + this.cappedExtra(store, msg, msgCap);
       pickerChunks.push({
         id: msg.id,
         sequence: i,
@@ -18031,7 +18073,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const middleCount = pickerChunks.length - head.length;
     for (let i = effectiveRecentStart; i < messages.length; i++) {
       const msg = messages[i];
-      const tokens = pse[i] + this.cappedForSend(store, msg, msgCap).extra;
+      const tokens = pse[i] + this.cappedExtra(store, msg, msgCap);
       sentPrices.set(msg.id, tokens);
       pickerChunks.push({
         id: msg.id,
@@ -18703,7 +18745,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // A system change is no turn and always stays raw, so the newest turn is
     // the newest message that isn't one, as for the floor above.
     let newestAt = messages.length - 1;
-    while (newestAt > 0 && holdsSystemChange(messages[newestAt].content)) newestAt--;
+    while (newestAt > 0 && messageHoldsSystemChange(messages[newestAt])) newestAt--;
     const newest = messages[newestAt];
     if (newest) {
       const newestBody = bodyBoundsIn(messages, newestAt);
@@ -20907,6 +20949,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private static _salienceCache = new WeakMap<StoredMessage, number>();
 
   protected static staticSalience(msg: StoredMessage): number {
+    const facts = factsOf(msg);
+    if (facts) return facts.salience;
     const cached = this._salienceCache.get(msg);
     if (cached !== undefined) return cached;
     const result = this.computeStaticSalience(msg);
@@ -20920,66 +20964,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  tool payloads runs once instead of over every middle message every compile
    *  (Sol, 2026-07-31). */
   protected static computeStaticSalience(msg: StoredMessage): number {
-    let totalChars = 0;
-    let externalChars = 0;
-    for (const block of msg.content) {
-      const b = block as {
-        type?: string;
-        text?: string;
-        input?: unknown;
-        content?: unknown;
-      };
-      switch (b.type) {
-        case 'text': {
-          const t = b.text ?? '';
-          totalChars += t.length;
-          // Fenced code blocks.
-          const fences = t.split('```');
-          for (let i = 1; i < fences.length; i += 2) externalChars += fences[i].length;
-          // Bare link-drop lines (the URL is the payload).
-          for (const line of t.split('\n')) {
-            const trimmed = line.trim();
-            if (/^https?:\/\/\S+$/.test(trimmed)) externalChars += trimmed.length;
-          }
-          break;
-        }
-        case 'tool_use': {
-          const n = JSON.stringify(b.input ?? {}).length;
-          totalChars += n;
-          externalChars += n;
-          break;
-        }
-        case 'tool_result': {
-          const n =
-            typeof b.content === 'string'
-              ? b.content.length
-              : JSON.stringify(b.content ?? '').length;
-          totalChars += n;
-          externalChars += n;
-          break;
-        }
-        case 'image':
-        case 'generated_image': {
-          // Estimate parity with the renderer's flat image cost. An image is
-          // payload a summary can't carry, so it counts as fully externalized,
-          // wherever its bytes sit: an image's in a blob, at a URL or inline,
-          // a generated image's always inline. A generated image goes to the
-          // provider as an image and is priced as one.
-          totalChars += 6400; // ≈1600 tokens × 4 chars
-          externalChars += 6400;
-          break;
-        }
-        default: {
-          const t = (b as { text?: string }).text ?? '';
-          totalChars += t.length;
-        }
-      }
-    }
-    if (totalChars <= 0) return 1;
-    const externalized = Math.min(1, externalChars / totalChars);
-    // Fully-externalized content bottoms out at 0.2 — cheap, never free
-    // (hard protections, not salience, are what make content unfoldable).
-    return Math.max(0.2, 1 - 0.8 * externalized);
+    return staticSalience(msg);
   }
 
   /** Memoized price of a summary's recall answer as the LIVE WINDOW renders
@@ -21302,7 +21287,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let changeTokens = 0;
     for (const i of systemChangePositions(messages)) {
       const msg = messages[i];
-      changeTokens += store.estimateTokens(this.prunedForSend(store, msg)) + this.cappedForSend(store, msg, msgCap).extra;
+      changeTokens += store.estimateTokens(this.prunedForSend(store, msg)) + this.cappedExtra(store, msg, msgCap);
     }
     if (changeTokens > graceLimit) {
       throw this.overBudgetError(budget, {
@@ -22277,7 +22262,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     let headReplacements = 0;
     for (const m of headMessages) {
       // A message of system changes has no text: it adds no entry.
-      if (holdsSystemChange(m.content)) continue;
+      if (messageHoldsSystemChange(m)) continue;
       // Counted as the request sends it: only the message's text blocks
       // reach it, with their serialized media replaced on a copy, so a
       // payload doesn't spend the cap. The request carries the markers, so
@@ -23134,8 +23119,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       const out = new Map<MessageId, number>();
       const brought: CeilingKinds = { images: false, bytes: false };
       for (let i = 0; i < messages.length; i++) {
-        for (const image of imagesIn(this.cappedForSend(store, messages[i]!, msgCap).content)) {
-          const bytes = inlineImageBytes(image);
+        const known = this.sentImages(store, messages[i]!, msgCap);
+        for (const bytes of known ? known.map((image) => image[1]) : [...imagesIn(this.cappedForSend(store, messages[i]!, msgCap).content)].map(inlineImageBytes)) {
           live.push({ at: i, bytes });
           liveBytes += bytes;
         }
@@ -23284,32 +23269,40 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // applies, so a cut that leaves one out takes it off at its full
         // price, through the cut's extra, rather than here.
         // Block by block, which walks the cut's images in imagesIn's order.
-        const cut = this.cappedForSend(store, messages[i]!, msgCap).content;
         const groups = new Map<unknown, ImageVerdict[]>();
         let ruleLeft = replay !== undefined ? replay.get(messages[i]!.id) ?? 0 : undefined;
-        for (const block of cut) {
-          const group = imageGroup(block);
-          for (const b of imagesIn([block])) {
-            const bytes = inlineImageBytes(b);
-            const beyondDepth = stripDepth > 0 && rawDepth > stripDepth;
-            const beyondCount = maxLive > 0 && liveImagesSeen >= maxLive;
-            const beyondBytes = maxLiveBytes > 0 && liveImageBytes + bytes > maxLiveBytes;
-            let keep: boolean;
-            if (ruleLeft !== undefined) {
-              keep = !(ruleLeft > 0);
-              if (!keep) ruleLeft--;
-            } else {
-              keep = !(beyondDepth || beyondCount || beyondBytes);
+        const judge = (group: unknown, bytes: number, price: number, keyed: { readonly key: unknown }): void => {
+          const beyondDepth = stripDepth > 0 && rawDepth > stripDepth;
+          const beyondCount = maxLive > 0 && liveImagesSeen >= maxLive;
+          const beyondBytes = maxLiveBytes > 0 && liveImageBytes + bytes > maxLiveBytes;
+          let keep: boolean;
+          if (ruleLeft !== undefined) {
+            keep = !(ruleLeft > 0);
+            if (!keep) ruleLeft--;
+          } else {
+            keep = !(beyondDepth || beyondCount || beyondBytes);
+          }
+          if (keep) {
+            liveImagesSeen++;
+            liveImageBytes += bytes;
+          } else {
+            est -= strippedImageSaving({ type: 'image', tokenEstimate: price } as unknown as ContentBlock, placeholderPrice, calibration);
+          }
+          let judged = groups.get(group);
+          if (!judged) groups.set(group, judged = []);
+          judged.push(Object.assign(keyed, { keep, over: { images: beyondCount, bytes: beyondBytes } }) as ImageVerdict);
+        };
+        const known = this.sentImages(store, messages[i]!, msgCap);
+        if (known) {
+          const message = messages[i]!;
+          known.forEach(([group, bytes, price], n) => judge(group ?? TOP_LEVEL_IMAGES, bytes, price, {
+            get key() { return imagePayload([...imagesIn(message.content)][n]!); },
+          }));
+        } else {
+          for (const block of this.cappedForSend(store, messages[i]!, msgCap).content) {
+            for (const b of imagesIn([block])) {
+              judge(imageGroup(block), inlineImageBytes(b), b.type === 'generated_image' ? 1600 : (b as { tokenEstimate?: number }).tokenEstimate ?? 1600, { key: imagePayload(b) });
             }
-            if (keep) {
-              liveImagesSeen++;
-              liveImageBytes += bytes;
-            } else {
-              est -= strippedImageSaving(b, placeholderPrice, calibration);
-            }
-            let judged = groups.get(group);
-            if (!judged) groups.set(group, judged = []);
-            judged.push({ key: imagePayload(b), keep, over: { images: beyondCount, bytes: beyondBytes } });
           }
         }
         if (groups.size > 0) verdicts.set(i, groups);
@@ -24860,6 +24853,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const pruning = this._toolPruningInUse?.store === store ? this._toolPruningInUse.pruning : this.toolPruning(store);
     const results = pruning.replaced.get(msg.id);
     if (!results && !(pruning.inputCap > 0)) return msg;
+    if (!results && factsOf(msg)?.tools === undefined && factsOf(msg)) return msg;
     const kept = this._prunedForSend.get(msg);
     if (kept && kept.inputCap === pruning.inputCap && sameMarkers(kept.results, results)) return kept.sent;
     let content: ContentBlock[] | null = null;
@@ -25009,6 +25003,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   protected estimateTextOnlyTokens(msg: StoredMessage): number {
+    const facts = factsOf(msg);
+    if (facts) return facts.text;
     const cached = AutobiographicalStrategy._textOnlyTokens.get(msg);
     if (cached !== undefined) return cached;
     const tokens = AutobiographicalStrategy.computeTextOnlyTokens(msg);
@@ -25022,21 +25018,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private static _textOnlyTokens = new WeakMap<StoredMessage, number>();
 
   private static computeTextOnlyTokens(msg: StoredMessage): number {
-    let tokens = 0;
-    for (const block of msg.content) {
-      if (block.type === 'text') {
-        tokens += Math.ceil(block.text.length / 4);
-      } else if (block.type === 'thinking') {
-        tokens += Math.ceil(block.thinking.length / 4);
-      } else if (block.type === 'tool_use') {
-        tokens += Math.ceil(JSON.stringify(block.input).length / 4) + 20;
-      } else if (block.type === 'tool_result') {
-        if (typeof block.content === 'string') {
-          tokens += Math.ceil(block.content.length / 4);
-        }
-      }
-    }
-    return tokens;
+    return textOnlyTokens(msg);
   }
 
   /**
@@ -25534,6 +25516,31 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * which counts thinking and tool calls too and is cached on the message,
    * so a message under the cap costs each site a lookup.
    */
+  protected cappedExtra(store: MessageStoreView, msg: StoredMessage, msgCap: number): number {
+    const facts = factsOf(msg);
+    if (!facts || this.prunedForSend(store, msg) !== msg || !this.cutIsOurs()) return this.cappedForSend(store, msg, msgCap).extra;
+    if (!(msgCap > 0) || facts.text <= msgCap) return 0;
+    const calibration = store.getTokenCalibration?.() ?? 1;
+    const kept = facts.extra;
+    if (kept && kept.cap === msgCap && kept.calibration === calibration) return kept.value;
+    const value = this.cappedForSend(store, msg, msgCap).extra;
+    facts.extra = { cap: msgCap, calibration, value };
+    return value;
+  }
+
+  private cutIsOurs(): boolean {
+    return this.truncateContent === AutobiographicalStrategy.prototype.truncateContent
+      && this.cappedForSend === AutobiographicalStrategy.prototype.cappedForSend;
+  }
+
+  /** The images of a message that goes out whole, as facts; undefined where its content has to be cut first. */
+  private sentImages(store: MessageStoreView, msg: StoredMessage, msgCap: number | undefined): readonly ImageFact[] | undefined {
+    const facts = factsOf(msg);
+    if (!facts || !this.cutIsOurs() || this.prunedForSend(store, msg) !== msg) return undefined;
+    if (facts.images === undefined) return [];
+    return !((msgCap ?? 0) > 0) || facts.text <= msgCap! ? facts.images : undefined;
+  }
+
   protected cappedForSend(
     store: MessageStoreView,
     msg: StoredMessage,
@@ -25750,6 +25757,18 @@ function windowOrdered(ids: readonly MessageId[], place: ReadonlyMap<MessageId, 
   }
   placed.sort((a, b) => place.get(a[0]!)! - place.get(b[0]!)!);
   return [...lead, ...placed.flat()];
+}
+
+
+/** A stored summary with its two long texts, which `read` gives when they're asked for, left in the store. */
+function withoutTexts(item: unknown, read: () => Record<string, unknown>): unknown {
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(item)) {
+    if (key === 'content' || key === 'responseContent') Object.defineProperty(out, key, { enumerable: true, configurable: true, get: () => read()[key] });
+    else out[key] = (item as Record<string, unknown>)[key];
+  }
+  return out;
 }
 
 /**
