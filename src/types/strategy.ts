@@ -3544,7 +3544,8 @@ export type PhaseType = 'research' | 'synthesis' | 'lesson' | 'subagent';
  * list is unset, the names agent-framework gives those tools today (`mcpl--`,
  * `zulip--`, `subagent--`, `lessons--create`, `lessons--update`) count too, but
  * only for the prompt and `phaseType` of a new summary, where all its tool work
- * is of one kind and it holds no discussion.
+ * is of one kind and it holds no text but what comes ahead of a call in the
+ * call's own message.
  */
 export interface KnowledgeConfig extends AutobiographicalConfig {
   /** Tool name prefixes that indicate research/retrieval activity.
