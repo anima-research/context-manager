@@ -134,8 +134,9 @@ export interface WatchedTurn extends TurnRecord {
   callOpen: boolean;
   compiled: CompileResult | null;
   /** A copy of what the request was to be made of, from before the compile made it: the system prompt, each entry as the strategy
-   *  returned it, and each injection as it was passed in. A change after that, in place too, doesn't reach it. */
-  handedOver: { system: string; messages: NormalizedMessage[] };
+   *  returned it, and each injection as it was passed in; and the stored rows as they were then, whose content the compiled
+   *  messages can share. A change after that, in place too, doesn't reach it. */
+  handedOver: { system: string; messages: NormalizedMessage[]; stored: StoredMessage[] };
   /** What the compile priced its request at: the select's own figures, or for a strategy that reports none the store's price
    *  of `handedOver`, as a request limit is checked. */
   pricedTokens: number | null;
@@ -364,6 +365,7 @@ export async function runStrategyOnWorkload(
   let cm: ContextManager | null = null;
   let compileErrors = 0;
   let selected: NormalizedMessage[] = [];
+  let storedThen: StoredMessage[] = [];
   const makeStrategy = (config?: Record<string, unknown>): ContextStrategy => {
     const made = strategyFactory(config);
     if (opts.onTurn) {
@@ -371,6 +373,7 @@ export async function runStrategyOnWorkload(
       made.select = (...args) => {
         const entries: ContextEntry[] = select(...args);
         selected = structuredClone(entries.map(({ participant, content }) => ({ participant, content })));
+        storedThen = structuredClone(args[0].getAll());
         return entries;
       };
     }
@@ -461,6 +464,7 @@ export async function runStrategyOnWorkload(
       let compileThrew: unknown;
       const injections: ContextInjection[] | undefined = turn.injections;
       selected = [];
+      storedThen = [];
       const injected = structuredClone((injections ?? []).filter(({ position }) => position !== 'system')
         .map(({ namespace, content }) => ({ participant: `system_context:${namespace}`, content })));
       const callOpen = 'callOpen' in turn && turn.callOpen === true;
@@ -544,7 +548,7 @@ export async function runStrategyOnWorkload(
         const stored = cm.getAllMessages();
         const price = (content: ContentBlock[]): number => view.estimateTokens({ content } as StoredMessage);
         const { total, request } = compiled?.renderStats ?? {};
-        const handedOver = { system: agentSystem, messages: [...selected, ...injected] };
+        const handedOver = { system: agentSystem, messages: [...selected, ...injected], stored: storedThen };
         opts.onTurn({
           ...record,
           stored,

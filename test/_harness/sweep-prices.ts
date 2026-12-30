@@ -211,7 +211,7 @@ function inTurns(messages: readonly NormalizedMessage[]): Array<{ content: Block
 interface Checked { priced: Priced[]; changed: Violation[] }
 
 function compiledRequest(view: StoreView): Checked {
-  const { compiled, compileError, rawRequest, pricedTokens, handedOver, stored, snapshot } = view.now.turn;
+  const { compiled, compileError, rawRequest, pricedTokens, handedOver, snapshot } = view.now.turn;
   if (!compiled) return { priced: [], changed: [] };
   const summaries = new Map(snapshot.summaries.map((s) => [s.id, s]));
   // The injections come last in what was handed over, and the generator makes no message that the compile splits.
@@ -233,7 +233,8 @@ function compiledRequest(view: StoreView): Checked {
   const given = flat(handedOver.messages.flatMap(blocksOf));
   const reading = read(inTurns(handedOver.messages));
   const raw = new Set(compiled.provenance!.messages.flatMap((s) => (s.kind === 'raw' ? s.bodies.map((b) => b.messageId) : [])));
-  const lost = stored.filter((row) => raw.has(row.id)).flatMap((row) => partsOf(row).flatMap((p): Block[] =>
+  const rows = handedOver.stored.filter((row) => raw.has(row.id));
+  const lost = rows.flatMap((row) => partsOf(row).flatMap((p): Block[] =>
     (p.type === 'text' || (shownRaw(p, reading) === 'raw' && !reading.stubbed.has(p.id)) ? []
       : (row.content as Block[]).filter((b) => (p.type === 'call' ? b.type === 'tool_use' && b.id === p.id : b.type === 'tool_result' && b.toolUseId === p.id)))));
   const added: Block[] = [
@@ -241,7 +242,7 @@ function compiledRequest(view: StoreView): Checked {
     ...given.flatMap((b) => (b.type === 'text' ? REPAIR_NOTE.exec(b.text!) ?? [] : [])).map((text) => ({ type: 'text', text })),
   ];
   const placeholders = given.filter((b) => b.type === 'text' && b.text!.endsWith(IMAGE_PLACEHOLDER));
-  const kept = (stored.filter((row) => raw.has(row.id)).flatMap((row) => row.content) as Block[]).filter((b) => !lost.includes(b));
+  const kept = (rows.flatMap((row) => row.content) as Block[]).filter((b) => !lost.includes(b));
   const shown = given.filter(isPicture).map(pictureOf);
   const stripped = !view.store.mode.endsWith('hierarchical') ? [] : flat(kept).filter(isPicture).filter((b) => {
     const at = shown.indexOf(pictureOf(b));

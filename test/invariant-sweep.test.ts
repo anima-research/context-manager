@@ -331,6 +331,29 @@ describe('the price check of the sweep', () => {
     });
   }
 
+  /** The compiled message shares its content with the stored row, so a change in place reaches both. */
+  async function withImageChangedInPlace(t: TestContext, extraPrice: number): Promise<string[]> {
+    let changed = 0;
+    afterEachCompile(t, ({ messages, renderStats }) => {
+      if (changed++ > 0) return;
+      const image = messages[0]!.content[1] as { source: { data: string } };
+      image.source.data += 'AAAA';
+      renderStats!.total.tokens += extraPrice;
+    });
+    const { found, turns } = await runStore(inStore('autobiographical/hierarchical', [{ op: 'image', tokens: 1_600 }]));
+    const stored = turns[0]!.stored[0]!.content[1] as { source: { data: string } };
+    assert.ok(changed > 0 && stored.source.data.endsWith('AAAA'), 'premise: the change reached the stored row');
+    return found.map(({ kind }) => kind);
+  }
+
+  it('accepts bytes appended in place to an image after the compile, which cost nothing', async (t) => {
+    assert.deepEqual(await withImageChangedInPlace(t, 0), []);
+  });
+
+  it('catches an image priced twice whose bytes change in place after the compile, and does not take it for a stripped one', async (t) => {
+    assert.deepEqual(await withImageChangedInPlace(t, 1_600), [UNEXPLAINED]);
+  });
+
   it('puts the log setting back when the strategy cannot be made', async () => {
     const setting = 'CONTEXT_MANAGER_COMPRESSION_LOG';
     const before = process.env[setting];
