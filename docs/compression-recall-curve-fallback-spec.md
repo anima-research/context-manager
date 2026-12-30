@@ -501,9 +501,12 @@ good only if each of its three tries is refused; then another model or
 `clearMergeQuarantine` tries it again. Two managers that send the
 same try at the same moment both make the call.
 
-The count is the store's summary-id counter, which only rises and which every
-manager on the store reads and writes, so the waits need no state of their own
-and hold over restarts.
+Due isn't sent: with several groups due, a try can come a few landings later.
+
+The count is the summary-id counter, which only rises. It is kept per branch and
+namespace of the store (`<namespace>/autobio:counter`), and every manager on
+the same branch and namespace reads and writes it, so the waits need no state of
+their own and hold over restarts.
 
 The hash covers the instruction as it goes out, rendered for the group's level
 and summaries, with its templates, a subclass's `getSourceMergeInstruction` and

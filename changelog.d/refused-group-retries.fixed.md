@@ -1,18 +1,20 @@
-- A group of summaries refused alone gets its second and third try also where
-  the model, the system prompt, the tools and the merge instruction stay the
-  same (#557). Before, once a try that followed a landed merge was refused, no
-  later landing brought another, so two refusals in a passing spell could keep a
-  healthy group out of later compression requests until its record was cleared.
-  - The second try now comes with the first merge that lands after the store
-    has written 50 more summaries, the third with the first after 400 more:
-    about 8 and 64 merges at the default `mergeThreshold`. A change of those
-    parts still brings it sooner, at the next landing.
-  - The limit stays three tries on a model. So a group the model refuses every
-    time costs two refused calls more than before, spread over that time.
+- A group of summaries that later compression requests leave out because the
+  model refused it alone (#456) is tried alone again, up to three times on a
+  model, so a passing spell of refusals needn't keep a healthy group out (#557).
+  - The first try is due with the next merge that lands on `compressionModel`,
+    or without one when that model, the system prompt, the tools or the merge
+    instruction change.
+  - After a try that is refused, the next is due with the first merge that
+    lands once more summaries have been written, of any level: 50 before the
+    second try, 400 before the third. That is about 8 and 64 merges at the
+    default `mergeThreshold`. A change of the prompt, the tools or the
+    instruction makes it due sooner, with the next merge that lands. Another
+    model has three tries of its own.
+  - One try waits at a time, and the group tried least goes first, so where
+    several groups are due, a try can come later than that.
+  - A group the model refuses every time costs three refused calls on that
+    model, spread over that time. A provider's policy block uses up all the
+    tries on the model it came from.
   - The merge instruction counts as changed when the text that is sent changes:
-    also where a release rewords the built-in one, or a strategy's own
-    `getSourceMergeInstruction` does. Before, only the configured templates and
-    reminders counted, also ones the group doesn't use.
-  - Records already in a store count as changed once: a group in them gets its
-    next try, if it has one left, at the next landing, or at once if it wasn't
-    tried again yet.
+    by a template or reminder the group uses, by a release that rewords the
+    built-in text, or by a strategy's own `getSourceMergeInstruction`.
