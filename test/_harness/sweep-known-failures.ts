@@ -83,14 +83,6 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/kv-stable', [say(25), apart(4, 93, 21), together(1, 45, 18), say(584), together(4, 99, 3)], { budget: 1_500 }),
   },
   {
-    issue: '#426', kind: 'a budget cut starts the window inside a call and its results', modes: /^passthrough/,
-    shownBy: inStore('passthrough', [apart(4, 94, 15), apart(3, 50, 560)], { budget: 1_500 }),
-  },
-  {
-    issue: '#370', kind: 'a budget cut starts the window inside a call and its results', modes: /^windowed/,
-    shownBy: inStore('windowed-passthrough', [apart(4, 94, 15), apart(3, 50, 560)], { budget: 1_500 }),
-  },
-  {
     issue: '#427', kind: 'nothing is sent once every message of the window is removed', modes: /^windowed/,
     shownBy: inStore('windowed-passthrough', [say(717), say(695), remove(0)], { budget: 1_500 }),
   },
@@ -146,10 +138,6 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
   {
     issue: '#460', kind: 'the head window starts inside a summary, and every compile is refused', modes: /kv-unified/,
     shownBy: inStore('autobiographical/kv-unified', [say(42), newTopic, apart(4, 42, 19), together(3, 81, 23), say(615), reopen(450)], { budget: 1_500 }),
-  },
-  {
-    issue: '#457', kind: 'a call stored in shards is sent as text alone', modes: ADAPTIVE, avoided: true,
-    shownBy: inStore('autobiographical/kv-stable', [together(1, 60, 560)]),
   },
   {
     issue: '#457', kind: 'a chunk closes between the shards of a call', modes: ADAPTIVE, avoided: true,

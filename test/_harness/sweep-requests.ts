@@ -99,15 +99,13 @@ function brokenUnit(view: StoreView, request: Request, unit: Unit, show: (part: 
   const { edges, places, isParted } = piecesOf(unit, show, (a, b) => isEdge(view, request, a, b));
   const parts = unit.rows.flatMap(partsOf);
   const as = (kind: string): Violation => ({ tracker: '#457', kind, detail: `${request.by}: ${parts.map((p) => `${p.key} ${show(p)}`).join(', ')}` });
-  // Cut inside a piece, where nothing ends. Three causes are known; the rest is a new failure.
+  // Cut inside a piece, where nothing ends. Two causes are known; the rest is a new failure.
   const allRaw = places.every((shown) => shown.length === 1 && shown[0] === 'raw');
   if (parts.some((p) => show(p) === 'cut') || places.some((shown) => shown.length > 1) || (allRaw && unit.waiting.size === 0 && parts.some((p) => show(p) !== 'raw'))) {
     const odd = parts.filter((p) => show(p) !== 'raw' && !(p.type === 'result' && request.by === 'compile' && request.stubbed.has(p.id) && isFarFromCall(view, unit, p.id)));
     if (edges.length > 0 && odd.length === 0) return [{ ...as('a result sent far from its call is replaced by a stub'), tracker: '#319' }];
     if (isLeftApart(view, unit, show)) return [as('a summary lost a message, and a call it covers is sent apart from its results')];
-    // #478, #559: the calls on a sharded message are dropped when it is sent raw.
-    const lost = unit.rows[0]!.bodyGroupId !== undefined && parts.every((p) => (p.type === 'text') === (show(p) === 'raw'));
-    return [as(lost ? 'a call stored in shards is sent as text alone' : 'a call and its results are cut where nothing ends')];
+    return [as('a call and its results are cut where nothing ends')];
   }
   // Each piece is whole. An edge breaks the unit when its sides are sent differently, or when both are folded and a memory lacks the other half.
   const partedAndLost = parts.some((p) => isParted(p) && show(p) === 'absent');
@@ -142,12 +140,10 @@ function foldingRequest(view: StoreView, request: Request): Violation[] {
   ];
 }
 
-function whereCutsStart(view: StoreView): number {
-  const { store, now, steps } = view;
+// WindowedPassthroughStrategy.select re-anchors once the window is over the budget, and keeps that anchor.
+function anchoredStart(view: StoreView): number {
+  const { store, steps } = view;
   const room = store.budget - RESERVE;
-  // #426: PassthroughStrategy.selectFromEnd stops at the message that goes over the budget.
-  if (store.mode === 'passthrough') return startWithin(now.turn.storedTokens, room);
-  // #370: WindowedPassthroughStrategy.select re-anchors at any message once the window is over the budget, and keeps that anchor.
   let anchor = 0;
   let start = 0;
   for (const { turn: { callOpen, stored, storedTokens } } of steps) {
@@ -166,7 +162,7 @@ function windowRequest(view: StoreView, request: Request): Violation[] {
   const start = stored.findIndex((r) => partsOf(r).some((p) => shownRaw(p, request) !== 'absent'));
   if (start < 0) {
     // #427: the anchor stays after every message behind it is removed.
-    const isGone = view.store.mode !== 'passthrough' && whereCutsStart(view) === stored.length;
+    const isGone = view.store.mode !== 'passthrough' && anchoredStart(view) === stored.length;
     return [{ tracker: '#457', kind: isGone ? 'nothing is sent once every message of the window is removed' : 'nothing is sent', detail: `stored: ${idsOf(stored)}` }];
   }
   const firstOf = (at: number): number => stored.indexOf(unitOf.get(stored[at]!)?.rows[0] ?? stored[at]!);
@@ -174,7 +170,7 @@ function windowRequest(view: StoreView, request: Request): Violation[] {
   const fits = view.store.mode === 'passthrough' && start > 0 && sum(storedTokens.slice(firstOf(start - 1))) <= view.store.budget - RESERVE;
   const as = (kind: string, detail: string): Violation => ({ tracker: '#457', kind, detail: `compile: starts at ${stored[start]?.id}; ${detail}` });
   return [
-    ...(firstOf(start) < start ? [as(`${start === whereCutsStart(view) ? 'a budget cut starts the window' : 'the window starts'} inside a call and its results`, `call ${stored[firstOf(start)]!.id}`)] : []),
+    ...(firstOf(start) < start ? [as('the window starts inside a call and its results', `call ${stored[firstOf(start)]!.id}`)] : []),
     ...(lost.length > 0 ? [as('a message is left out or cut', idsOf(lost))] : []),
     ...(fits ? [as('messages that fit are left out', idsOf(stored.slice(firstOf(start - 1), start)))] : []),
   ];
