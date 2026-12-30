@@ -4097,6 +4097,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // halt, and an open clears both (clearBranchMirrors).
     this._overlapBlocked.clear();
     this.heldAsStoredAt.clear();
+    this._persistedSummariesMemo = null; // the load reads a list of its own
     if (!this.store) {
       this.summaries = [];
       this.summaryIdCounter = 0;
@@ -4159,8 +4160,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     // Memory now holds the summaries and chunk records as the store does,
     // a record the load leaves out apart (storeWrittenElsewhere compares
-    // what the load keeps).
-    this.heldAsStored(this.summariesStateId);
+    // what the load keeps). A stored value that isn't a list isn't held as
+    // an empty one: the store counts 0 items in it, and appends to it.
+    if (Array.isArray(this.listOrUnwritten(summaries))) this.heldAsStored(this.summariesStateId);
     if (this.chunkPersistenceEnabled) this.heldAsStored(this.chunksStateId);
 
     const storedQueue = this.store.getStateJson(this.mergeQueueStateId);
@@ -4887,7 +4889,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
     const persisted = this.readStoredSummaries();
-    if (!Array.isArray(persisted)) return undefined;
+    if (!Array.isArray(persisted) || persisted === this.summaries) return undefined; // heldExactL1 looked there
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
     );
@@ -7810,6 +7812,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   /** Write a summary this instance changed in memory over every stored copy of it. */
   private writeStoredSummary(entry: SummaryEntry, operation: string, what: string): void {
     if (!this.store) return;
+    const payload = keepAsStored(entry); // first: the look-up below can throw, and memory has the change already
     // The position comes from the stored list, or from memory only while that is the same list
     // (heldList) and the entry is the only one there with its id. A position from a list that had
     // drifted once wrote merge marks over neighbouring rows, and 4 summaries were lost.
@@ -7822,8 +7825,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const stored = held ? this.summaries : this.storedSummaries();
     if (!Array.isArray(stored)) return;
     let found = false;
-    keepAsStored(entry);
-    const payload = storedJson(entry);
     for (let i = 0; i < stored.length; i++) {
       const item = stored[i] as SummaryEntry | null;
       if (item && item.id === entry.id) {
@@ -9691,7 +9692,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         if (!apart && revision !== undefined) this.heldAsStoredAt.set(stateId, revision);
         return apart;
       };
-      return differs(this.summariesStateId, this.summaries, (stored) => stored ?? []) ||
+      return differs(this.summariesStateId, this.summaries, (stored) => this.listOrUnwritten(stored)) ||
         (this.chunkPersistenceEnabled &&
           differs(this.chunksStateId, this.chunkRecords, (stored) => loadedChunkRecords<ChunkRecord>(stored)));
     } catch {
@@ -9708,6 +9709,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     } catch {
       return undefined;
     }
+  }
+
+  /** `stored`, read from the summaries' state, with an empty list for a state never written. A null
+   *  someone wrote reads the same, but has a revision, and stays null. */
+  private listOrUnwritten(stored: unknown): unknown {
+    return stored ?? (this.stateRevision(this.summariesStateId) == null ? [] : null);
   }
 
   /** This instance holds the state as the store does, as of now (heldAsStoredAt). */
@@ -25821,11 +25828,13 @@ function withoutTexts(item: unknown, read: () => Record<string, unknown>): unkno
 /**
  * Give a summary about to be written the texts the store will keep: U+FFFD for each lone surrogate half
  * (storedJson). Memory is read as the stored list from then on, so a recall variant built from it must be
- * the one the store's copy gives.
+ * the one the store's copy gives. Returns the JSON to store.
  */
-function keepAsStored(entry: SummaryEntry): void {
-  const stored = storedJson(entry).toString('utf8');
+function keepAsStored(entry: SummaryEntry): Buffer {
+  const payload = storedJson(entry);
+  const stored = payload.toString('utf8');
   if (stored !== JSON.stringify(entry)) Object.assign(entry, JSON.parse(stored));
+  return payload;
 }
 
 /**

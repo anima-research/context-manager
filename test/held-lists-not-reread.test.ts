@@ -208,6 +208,20 @@ describe('summaries held as the store holds them', () => {
     assert.deepEqual(stored(store), JSON.parse(JSON.stringify(strategy.held())));
   });
 
+  it('an edited text whose place the store refused to look up is held as the store would keep it', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    store.setStateJson(SUMMARIES, stored(store)); // another writer's, so the place is looked up in the store
+    const read = store.getStateJson;
+    store.getStateJson = () => { throw new Error('zz no read'); };
+    try {
+      assert.throws(() => strategy.editSummaryText(strategy.held()[0]!.id, 'edited \ud83d', { by: 'test' }, { apply: true }), /zz no read/);
+    } finally {
+      store.getStateJson = read;
+    }
+    assert.equal(strategy.held()[0]!.content, 'edited \ufffd');
+  });
+
   it('a mark that the store refused to look up leaves memory not trusted as its list', async (t) => {
     const { manager, store, strategy } = await open(t, 1000);
     await take(manager, 20);
@@ -296,6 +310,21 @@ describe("the strategy never takes its list for the store's where the two differ
     assert.equal(trusts(store, other, "after the first's append"), false);
   });
 
+  for (const value of [{}, 'no list', 42, null]) {
+    it(`a stored ${JSON.stringify(value)} where the list belongs`, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      const trusted = () => inside(strategy).heldList(SUMMARIES, strategy.held());
+      assert.equal(trusted(), true, 'premise: a list never written is held as an empty one');
+      store.setStateJson(SUMMARIES, value);
+      await manager.setStrategy(strategy);
+      assert.equal(trusted(), false, 'after the load');
+      (strategy as unknown as { storeWrittenElsewhere(): boolean }).storeWrittenElsewhere();
+      assert.equal(trusted(), false, 'after a compare');
+      inside(strategy).pushSummary({ ...FOREIGN });
+      assert.equal(trusted(), false, 'after an append');
+    });
+  }
+
   for (const landed of [false, true]) {
     it(`a write that ${landed ? 'lands and then throws' : 'the store refuses'}`, async (t) => {
       const { manager, store, strategy } = await open(t, 1000);
@@ -343,6 +372,19 @@ describe("the strategy never takes its list for the store's where the two differ
     assert.ok(shared._persistedSummariesMemo, 'premise: a copy is shared');
     inside(strategy).setMergedInto(strategy.held()[0]!, 'L2-900');
     assert.equal(shared._persistedSummariesMemo, null);
+  });
+
+  it('a reload lets the shared copy go before it reads the list', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const shared = strategy as unknown as { readPersistedSummariesShared(): unknown; _persistedSummariesMemo: unknown; takeUpStoreState(): void };
+    shared.readPersistedSummariesShared();
+    assert.ok(shared._persistedSummariesMemo, 'premise: a copy is shared');
+    const read = store.getStateJson;
+    const during: unknown[] = [];
+    store.getStateJson = (id: string) => { if (id === SUMMARIES) during.push(shared._persistedSummariesMemo); return read(id); };
+    try { shared.takeUpStoreState(); } finally { store.getStateJson = read; }
+    assert.deepEqual(during, [null]);
   });
 });
 
