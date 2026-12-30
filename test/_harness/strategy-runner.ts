@@ -38,7 +38,7 @@ import {
 } from '@animalabs/membrane';
 import { ContextManager } from '../../src/context-manager.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../../src/compression-withdrawn.js';
-import type { CompileResult, ContextInjection, ContextStrategy, MessageStoreView, SelectOptions, StoredMessage } from '../../src/types/index.js';
+import type { CompileResult, ContextEntry, ContextInjection, ContextStrategy, MessageStoreView, SelectOptions, StoredMessage } from '../../src/types/index.js';
 
 import type { WorkloadStep } from './workload.js';
 
@@ -132,8 +132,8 @@ export interface WatchedTurn extends TurnRecord {
   pins: ReadonlyArray<readonly [first: string, last: string]>;
   callOpen: boolean;
   compiled: CompileResult | null;
-  /** What the compile priced its request at: the select's own figures, or for a strategy that reports none the store's
-   *  price of each entry, as a request limit is checked. */
+  /** What the compile priced its request at: the select's own figures, or for a strategy that reports none the store's price
+   *  of each entry it selected and of each injection asked for, as a request limit is checked. Never of what the compile returned. */
   pricedTokens: number | null;
   compileThrew?: unknown;
   idleBeforeCompile: StrategySnapshot | null;
@@ -360,7 +360,17 @@ export async function runStrategyOnWorkload(
 
   let cm: ContextManager | null = null;
   let compileErrors = 0;
-  let strategy = strategyFactory();
+  // What the strategy last selected, before the compile makes messages of it.
+  let selected: readonly ContextEntry[] = [];
+  const makeStrategy = (config?: Record<string, unknown>): ContextStrategy => {
+    const made = strategyFactory(config);
+    if (opts.onTurn) {
+      const select = made.select.bind(made);
+      made.select = (...args) => (selected = select(...args));
+    }
+    return made;
+  };
+  let strategy = makeStrategy();
   const open = async (): Promise<ContextManager> => {
     const manager = await ContextManager.open({
       path: tmpPath,
@@ -405,7 +415,7 @@ export async function runStrategyOnWorkload(
       summarizer.mayCall = () => callsPerStep === undefined || made() < callsPerStep;
       if ('reopen' in turn) {
         await cm.close();
-        strategy = strategyFactory(turn.reopen);
+        strategy = makeStrategy(turn.reopen);
         cm = await open();
       } else if ('act' in turn) {
         await turn.act(cm);
@@ -441,6 +451,7 @@ export async function runStrategyOnWorkload(
       let compileError: string | undefined;
       let compiled: CompileResult | null = null;
       let compileThrew: unknown;
+      const injections: ContextInjection[] | undefined = turn.injections;
       const callOpen = 'callOpen' in turn && turn.callOpen === true;
       if (!callOpen) try {
         // The compile itself can throw (e.g. the adaptive path's
@@ -449,8 +460,7 @@ export async function runStrategyOnWorkload(
         // Count it the same as a downstream composition failure: this
         // harness measures survival, it doesn't require every compile
         // point to be a valid inference point.
-        const injections = 'injections' in turn ? turn.injections : undefined;
-        const result = await cm.compile(budget, injections as ContextInjection[] | undefined, opts.compileOptions);
+        const result = await cm.compile(budget, injections, opts.compileOptions);
         compiled = result;
 
         // Tag the last compiled message with a cache breakpoint — production
@@ -533,7 +543,8 @@ export async function runStrategyOnWorkload(
           compiled,
           pricedTokens: compiled && (total
             ? total.tokens + (request?.injectedTokens ?? 0) + (request?.overheadTokens ?? 0)
-            : compiled.messages.reduce((sum, message) => sum + price(message.content), price([{ type: 'text', text: agentSystem }]))),
+            : [{ content: [{ type: 'text', text: agentSystem }] as ContentBlock[] }, ...selected, ...(injections ?? []).filter(({ position }) => position !== 'system')]
+              .reduce((sum, { content }) => sum + price(content), 0)),
           compileThrew,
           idleBeforeCompile,
           drainCutOff,

@@ -2,7 +2,7 @@ import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, type ContextEntry } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, type ContextEntry } from '../src/index.js';
 import type { RenderStats } from '../src/types/index.js';
 import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
@@ -90,6 +90,8 @@ interface Pricing {
 describe('the price check of the sweep', () => {
   const strategy = AutobiographicalStrategy.prototype as unknown as Pricing;
   const UNEXPLAINED = 'a request costs other than its price';
+  /** After the store's one message. */
+  const INJECTED_AT = 1;
   const kindsIn = async (store: SweepStore): Promise<string[]> => (await runStore(store)).found.map((found) => found.kind);
   const memories = inStore('autobiographical/hierarchical', [say(600), say(600), say(600), say(600)], { combinedRecall: true });
 
@@ -154,6 +156,20 @@ describe('the price check of the sweep', () => {
       });
       const found = await kindsIn(store);
       assert.ok(asked.length === 2 && asked[0] === asked[1], 'premise: one request, sent twice');
+      assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+    });
+  }
+
+  for (const mode of ['passthrough', 'windowed-passthrough', 'autobiographical/kv-stable']) {
+    it(`${mode}: catches an injection that is priced once and sent twice`, async ({ mock }) => {
+      const { compile } = ContextManager.prototype;
+      mock.method(ContextManager.prototype, 'compile', async function (this: ContextManager, ...args: Parameters<typeof compile>) {
+        const result = await compile.apply(this, args);
+        for (const list of [result.messages, result.provenance!.messages] as unknown[][]) list.splice(INJECTED_AT, 0, list[INJECTED_AT]);
+        assert.match(result.messages[INJECTED_AT]!.participant, /^system_context:/, 'premise: the message sent twice is the injection');
+        return result;
+      });
+      const found = await kindsIn(inStore(mode, [{ op: 'inject', tokens: 98 }, say(20)]));
       assert.ok(found.includes(UNEXPLAINED), found.join('; '));
     });
   }
