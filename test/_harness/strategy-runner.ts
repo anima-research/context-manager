@@ -314,7 +314,6 @@ export async function runStrategyOnWorkload(
   const tmpPath = join(tmpRoot, 'store.chronicle');
   const traceLog = join(tmpRoot, 'compression.jsonl');
   const logBefore = process.env[LOG_SETTING];
-  if (opts.recordTraces) process.env[LOG_SETTING] = traceLog;
 
   let totalCompressions = 0;
   let callsThisTurn: CompressionCallRecord[] = [];
@@ -377,7 +376,7 @@ export async function runStrategyOnWorkload(
     }
     return made;
   };
-  let strategy = makeStrategy();
+  let strategy: ContextStrategy;
   const open = async (): Promise<ContextManager> => {
     const manager = await ContextManager.open({
       path: tmpPath,
@@ -397,6 +396,8 @@ export async function runStrategyOnWorkload(
     return manager;
   };
   try {
+    if (opts.recordTraces) process.env[LOG_SETTING] = traceLog;
+    strategy = makeStrategy();
     cm = await open();
 
     const perTurn: TurnRecord[] = [];
@@ -582,8 +583,10 @@ export async function runStrategyOnWorkload(
       compileErrors,
     };
   } finally {
-    if (logBefore === undefined) delete process.env[LOG_SETTING];
-    else process.env[LOG_SETTING] = logBefore;
+    if (opts.recordTraces) {
+      if (logBefore === undefined) delete process.env[LOG_SETTING];
+      else process.env[LOG_SETTING] = logBefore;
+    }
     if (cm) {
       try {
         cm.close();

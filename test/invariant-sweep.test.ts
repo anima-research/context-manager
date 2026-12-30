@@ -331,6 +331,14 @@ describe('the price check of the sweep', () => {
     });
   }
 
+  it('puts the log setting back when the strategy cannot be made', async () => {
+    const setting = 'CONTEXT_MANAGER_COMPRESSION_LOG';
+    const before = process.env[setting];
+    const { found } = await runStore(inStore('no such mode', [say(20)]));
+    assert.match(found[0]!.kind, /^a crash/);
+    assert.equal(process.env[setting], before);
+  });
+
   it('catches a stub longer than the one the pairing repair is known to leave unpriced', async ({ mock }) => {
     const { createToolResultStub: create } = strategy;
     mock.method(strategy, 'createToolResultStub', function (this: Pricing, id: string) {
