@@ -12,7 +12,7 @@ import { AnthropicXmlFormatter, NativeFormatter } from '@animalabs/membrane';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, type ContextStrategy } from '../src/index.js';
 import { defaultTokenEstimator } from '../src/message-store.js';
-import { imagesIn, inlineImageBytes, replaceImages } from '../src/inline-images.js';
+import { imagesIn, inlineImageBytes, replaceLiveImages } from '../src/inline-images.js';
 
 const MiB = 1024 * 1024;
 const PLACEHOLDER = '[image not shown: this context keeps only some images]';
@@ -191,10 +191,10 @@ describe('a tool result membrane split around its images still sends the images 
     }
   });
 
-  it('gives up the text and the offset where the offset is not at a split', () => {
+  it('releases the text where the offset is not at a split', () => {
     const [split] = round('r', 'a shot', [png('a1'), png('a2')]).filter((b) => 'rawXmlImagesAt' in b);
     let asked = 0;
-    const [out] = replaceImages([{ ...split!, rawXmlImagesAt: 5 } as ContentBlock], () => asked++ === 0, PLACEHOLDER);
-    assert.deepEqual(out, { type: 'tool_result', toolUseId: 'rb', toolName: 'shot', content: [text('a shot'), text(PLACEHOLDER), png('a2')] });
+    const [out] = replaceLiveImages([{ ...split!, rawXmlImagesAt: 5 } as ContentBlock], () => asked++ === 0, PLACEHOLDER);
+    assert.deepEqual(out, { type: 'tool_result', toolUseId: 'rb', toolName: 'shot', content: [text('a shot'), text(PLACEHOLDER), png('a2')], rawXmlImagesAt: 5 });
   });
 });

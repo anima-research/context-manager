@@ -15,7 +15,7 @@ import { OverBudgetError } from '../adaptive/picker.js';
 import { roomUnderRequestLimit } from '../request-limit.js';
 import { holdsSystemChange, systemChangePositions } from '../system-changes.js';
 import { cleanStarts, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
-import { hasImage, inlineImageBytes, replaceImages } from '../inline-images.js';
+import { hasImage, inlineImageBytes, replaceLiveImages } from '../inline-images.js';
 import { DEFAULT_IMAGE_BYTE_CEILING, DEFAULT_IMAGE_CEILING } from '../live-image-limits.js';
 import { IMAGE_PLACEHOLDER } from './windowed-passthrough.js';
 
@@ -41,7 +41,7 @@ function withinImageCeilings(messages: readonly StoredMessage[]): readonly Store
   for (let i = out.length - 1; i >= 0; i--) {
     const msg = out[i]!;
     if (!hasImage(msg.content)) continue;
-    const content = replaceImages(msg.content, pastCeiling, IMAGE_PLACEHOLDER);
+    const content = replaceLiveImages(msg.content, pastCeiling, IMAGE_PLACEHOLDER);
     if (content === msg.content) continue;
     // Read by name, since a spread misses a field a class holds behind a getter.
     const { id, sequence, participant, timestamp } = msg;

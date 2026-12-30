@@ -96,16 +96,19 @@ export function strippedImageSaving(image: ContentBlock, placeholderPrice: numbe
  * true for is replaced. Every raw form an edited block carried is
  * released, from the blocks that share it too (see raw-forms.ts), so a
  * replayed `rawXml` or `rawItem` can't carry an image the placeholder
- * replaced. A result membrane's XML loop split around its images keeps its
- * `rawXml`, with the placeholder written into it, so the images it has left
- * are still sent. A block is copied only when an image in it is replaced or
- * a raw form it shared with one changes; every other block keeps its
+ * replaced. A block is copied only when an image in it is replaced or it
+ * gives up a raw form it shared with one; every other block keeps its
  * identity. Returns `content` itself when nothing was replaced.
+ *
+ * Compression requests use this one: they're identified by a hash of all
+ * they hold, raw forms included, so what it returns for a stored message
+ * must not change between versions. `release` is replaceLiveImages' own.
  */
 export function replaceImages(
   content: ContentBlock[],
   strip: (image: ContentBlock) => boolean,
   placeholder: string,
+  release = releaseEditedRawForms,
 ): ContentBlock[] {
   let changed = false;
   const next = content.map((block) => {
@@ -121,7 +124,21 @@ export function replaceImages(
     changed = true;
     return { ...block, content: inner } as ContentBlock;
   });
-  if (!changed) return content;
-  const { before, after } = noteReplacedSplitImages(content, next, placeholder);
-  return releaseEditedRawForms(before, after);
+  return changed ? release(content, next) : content;
+}
+
+/**
+ * replaceImages for the live request. A result membrane's XML loop split
+ * around its images keeps its `rawXml`, with the placeholder written into
+ * it, so the XML formatter still sends the images it has left.
+ */
+export function replaceLiveImages(
+  content: ContentBlock[],
+  strip: (image: ContentBlock) => boolean,
+  placeholder: string,
+): ContentBlock[] {
+  return replaceImages(content, strip, placeholder, (was, now) => {
+    const { before, after } = noteReplacedSplitImages(was, now, placeholder);
+    return releaseEditedRawForms(before, after);
+  });
 }

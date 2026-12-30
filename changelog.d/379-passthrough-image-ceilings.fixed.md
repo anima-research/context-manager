@@ -11,8 +11,9 @@
   Replacing an image an earlier compile sent can invalidate the prompt cache
   from that point, and with thinking binding enabled, a changed prefix can also
   remove thinking from later replies.
-- Where an image limit replaces some of the images of a tool result that
-  membrane's XML tool loop split around its images (`rawXmlImagesAt`), the
-  others are still sent. The strategies with a live-image window dropped the
-  result's raw text, and membrane then described the images left instead of
-  sending them. The placeholder is now written into that text.
+- When an image limit replaces pictures in a result split by membrane's XML
+  loop, the XML replay now sends the remaining supported pictures and adds a
+  placeholder for each replacement (#379). A picture already described as
+  unsupported can get both notices. This also fixes the strategies with a
+  live-image window, whose XML replay sent none of the remaining pictures.
+  Compression requests are unchanged.

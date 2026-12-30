@@ -122,10 +122,7 @@ export function withoutRawForms(block: ContentBlock, keys?: ReadonlySet<string>)
   const dropItem = item !== undefined && (!keys || keys.has(item));
   if (!dropXml && !dropItem) return block;
   const copy = { ...block } as ContentBlock & RawFormCarrier;
-  if (dropXml) {
-    delete copy.rawXml;
-    delete copy.rawXmlImagesAt; // an offset in the text just dropped
-  }
+  if (dropXml) delete copy.rawXml;
   if (dropItem) delete copy.rawItem;
   return copy as ContentBlock;
 }
@@ -163,7 +160,8 @@ export function releaseEditedRawForms(
 }
 
 /**
- * Keep the replay of a split result true after images in it were replaced.
+ * Keep the replay of a split result true after images in it were replaced in
+ * the live request (replaceLiveImages).
  *
  * Membrane's XML tool loop sends a result's images between the two parts of
  * its `<function_results>` text, so the text holds none of them: the

@@ -660,10 +660,11 @@ export interface ContextStrategy {
 }
 
 /**
- * A strategy's image ceilings (see ContextStrategy.imageCeilings): the most
- * images, and the most inline base64 image bytes, that its live window, or
- * the images it sends where it has no such window, and a compression prompt
- * are kept within. 0 is no ceiling.
+ * A strategy's ceilings on image count and inline payload in compiled history
+ * and compression prompts (see ContextStrategy.imageCeilings). Payload is
+ * measured in base64 characters or the payload characters of a data URL;
+ * remote URLs count as zero bytes. These are not whole-request limits. Zero
+ * means no ceiling.
  */
 export interface ImageCeilings {
   imageCeiling: number;
