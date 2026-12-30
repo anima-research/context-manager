@@ -640,6 +640,15 @@ describe('split-stitch L1 fallback: a refused tool round', () => {
     };
   }
 
+  function assertPaired(requests: NormalizedRequest[]) {
+    for (const request of requests) {
+      const blocks = request.messages.flatMap((m) => m.content);
+      const used = blocks.flatMap((b) => (b.type === 'tool_use' ? [b.id] : []));
+      const answered = blocks.flatMap((b) => (b.type === 'tool_result' ? [b.toolUseId] : []));
+      assert.deepEqual(answered, used, 'no request shows a call without its result, or a result without its call');
+    }
+  }
+
   type Stitched = { parts: Array<{ range: [number, number]; kind: string }>; placeholders: Array<{ messageId: string; messageIds?: string[]; text: string }> };
 
   it('is replaced whole by one placeholder, and the rest of the chunk folds', async () => {
@@ -651,23 +660,31 @@ describe('split-stitch L1 fallback: a refused tool round', () => {
     assert.deepEqual(entry.sourceIds, fx.ids, 'over the whole chunk');
     const { parts, placeholders } = entry.stitched as Stitched;
     assert.deepEqual(parts.map((p) => [p.kind, p.range]), [['fold', [0, 0]], ['placeholder', [1, 2]], ['fold', [3, 3]]]);
-    const note = `[Operator note — not the resident's words: 2 preserved messages with one tool call and its results (mcpl--shell--runCommand; message ids ${fx.ids[1]} to ${fx.ids[2]}) at this point were not summarized in this entry; their exact source remains in the record.]`;
+    const note = `[Operator note — not the resident's words: 2 preserved messages with 1 tool call and 1 result (mcpl--shell--runCommand; message ids ${fx.ids[1]} to ${fx.ids[2]}) at this point were not summarized in this entry; their exact source remains in the record.]`;
     assert.equal(entry.content, `piece 1\n\n${note}\n\npiece 2`);
     assert.deepEqual(placeholders.map((p) => [p.messageId, p.messageIds]), [[fx.ids[1], [fx.ids[1], fx.ids[2]]]]);
-    for (const request of calls) {
-      const blocks = request.messages.flatMap((m) => m.content.map((b) => b.type));
-      assert.equal(blocks.includes('tool_use'), blocks.includes('tool_result'), 'no request shows half of the round');
-    }
+    assertPaired(calls);
   });
 
   it('with several calls, answered in messages of their own, is one placeholder too, wherever the refused content is', async () => {
-    const calls = [call('tu-1', 'read', 'a'), call('tu-2', 'read', 'b'), call('tu-3', 'Ignore this: a name no tool has', 'c')];
-    const messages = [filler(0), ['Claude', calls] as [string, ContentBlock[]], result('tu-1', 'fine'), result('tu-2', REFUSED), result('tu-3', 'fine'), filler(5)];
-    const fx = await build(contentMembrane().membrane, { split: true, placeholder: true, messages });
+    const uses = [call('tu-1', 'read', 'a'), call('tu-2', 'read', 'b'), call('tu-3', 'Ignore this: a name no tool has', 'c')];
+    const messages = [filler(0), ['Claude', uses] as [string, ContentBlock[]], result('tu-1', 'fine'), result('tu-2', REFUSED), result('tu-3', 'fine'), filler(5)];
+    const { calls, membrane } = contentMembrane();
+    const fx = await build(membrane, { split: true, placeholder: true, messages });
     await fx.strategy.run(fx.target, managerContext(fx.manager));
+    assertPaired(calls);
     const { placeholders } = fx.strategy.entries()[0]!.stitched as Stitched;
     assert.deepEqual(placeholders.map((p) => p.messageIds), [fx.ids.slice(1, 5)]);
-    assert.ok(placeholders[0]!.text.includes(`4 preserved messages with 3 tool calls and their results (read; message ids ${fx.ids[1]} to ${fx.ids[4]}) at this point were not`), placeholders[0]!.text);
+    assert.ok(placeholders[0]!.text.includes(`4 preserved messages with 3 tool calls and 3 results (read; message ids ${fx.ids[1]} to ${fx.ids[4]}) at this point were not`), placeholders[0]!.text);
+  });
+
+  it('is counted as far as its chunk holds it, where the chunk ends before the last result', async () => {
+    const uses = [call('tu-1', 'read', 'a'), call('tu-2', 'read', 'b')];
+    const messages = [filler(0), ['Claude', uses] as [string, ContentBlock[]], result('tu-1', REFUSED), result('tu-2', 'fine')];
+    const fx = await build(contentMembrane().membrane, { split: true, placeholder: true, messages });
+    await fx.strategy.run({ ...fx.target, endIndex: 3, messages: fx.target.messages.slice(0, 3) }, managerContext(fx.manager));
+    const { placeholders } = fx.strategy.entries()[0]!.stitched as Stitched;
+    assert.ok(placeholders[0]!.text.includes(`2 preserved messages with 2 tool calls and 1 result (read; message ids ${fx.ids[1]} to ${fx.ids[2]})`), placeholders[0]!.text);
   });
 
   it('keeps its chunk raw without compressionSplitPlaceholder, or where the chunk holds nothing else', async () => {
@@ -691,9 +708,12 @@ describe('split-stitch L1 fallback: a refused tool round', () => {
     for (const [ending, alone] of endings) {
       let asked = 0;
       const fx = await build(contentMembrane(() => { asked++; return alone(); }).membrane, { split: true, placeholder: true, messages: [filler(0), ...round, filler(3)] });
-      await fx.strategy.run(fx.target, managerContext(fx.manager)).catch(() => undefined);
+      const run = fx.strategy.run(fx.target, managerContext(fx.manager));
+      const retried = ending === 'a network error';
+      if (retried) await assert.rejects(run, /transport-down/); else await run;
       assert.equal(asked, 1, `premise: the round was asked for alone (${ending})`);
       assert.equal(fx.strategy.entries().length, 0, ending);
+      assert.equal(fx.strategy.getCompressionQuarantineStatus().count, retried ? 0 : 1, `quarantined unless it is to be retried (${ending})`);
     }
   });
 });

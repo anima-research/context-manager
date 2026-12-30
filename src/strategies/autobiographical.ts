@@ -14954,9 +14954,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
                 // left without the other.
                 if (!refused || this.config.compressionSplitPlaceholder !== true) return false;
                 const uses = subset.flatMap((m) => m.content.filter((blk) => blk.type === 'tool_use')) as Array<{ name: string }>;
+                // Counted, since a chunk can end before the round's last result.
+                const results = subset.reduce((n, m) => n + m.content.filter((blk) => blk.type === 'tool_result').length, 0);
                 // Only a name shaped like a tool's: the model wrote it, and it could hold any text.
                 const names = [...new Set(uses.map((use) => use.name))].filter((name) => /^[\w.:-]{1,128}$/.test(name));
-                const ph = `[Operator note — not the resident's words: ${subset.length} preserved messages with ${uses.length === 1 ? 'one tool call and its results' : `${uses.length} tool calls and their results`} (${names.length > 0 ? `${names.join(', ')}; ` : ''}message ids ${subset[0].id} to ${subset[subset.length - 1].id}) at this point were not summarized in this entry; their exact source remains in the record.]`;
+                const ph = `[Operator note — not the resident's words: ${subset.length} preserved messages with ${uses.length} tool call${uses.length === 1 ? '' : 's'} and ${results} result${results === 1 ? '' : 's'} (${names.length > 0 ? `${names.join(', ')}; ` : ''}message ids ${subset[0].id} to ${subset[subset.length - 1].id}) at this point were not summarized in this entry; their exact source remains in the record.]`;
                 parts.push({ range: [a, b], kind: 'placeholder', tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
                 return true;
               }
