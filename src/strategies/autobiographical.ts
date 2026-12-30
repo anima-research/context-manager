@@ -9754,6 +9754,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private writeHeldState(stateId: string, write: () => void): void {
     const held = this.stillHeldAsStored(stateId);
     this.heldAsStoredAt.delete(stateId);
+    // The write makes the shared copy an old one: kept, it is one more whole list in memory while a removal
+    // writes the list, at each row of a loop that takes many out.
+    if (stateId === this.summariesStateId) this._persistedSummariesMemo = null;
     write();
     if (held) this.heldAsStored(stateId);
   }

@@ -334,6 +334,16 @@ describe("the strategy never takes its list for the store's where the two differ
     assert.equal(trusts(store, strategy, 'loaded again'), true);
     assert.deepEqual(stored(store), before);
   });
+
+  it('a write of the list lets the shared copy go', async (t) => {
+    const { manager, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const shared = strategy as unknown as { readPersistedSummariesShared(): unknown; _persistedSummariesMemo: unknown };
+    shared.readPersistedSummariesShared();
+    assert.ok(shared._persistedSummariesMemo, 'premise: a copy is shared');
+    inside(strategy).setMergedInto(strategy.held()[0]!, 'L2-900');
+    assert.equal(shared._persistedSummariesMemo, null);
+  });
 });
 
 describe('summaries held as the store holds them, on a store that says where it keeps each item', () => {
