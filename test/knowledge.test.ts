@@ -1041,7 +1041,7 @@ describe('KnowledgeStrategy defaults and options', () => {
     });
   }
 
-  it('keeps each L1\'s chunk whole under a new size limit, and merges adjacent L1s after a pin removes one chunk link', async () => {
+  it('merges adjacent L1s after a size recut removes one chunk link', async () => {
     cleanup();
     const config = {
       headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
@@ -1054,10 +1054,9 @@ describe('KnowledgeStrategy defaults and options', () => {
       strategy: new KnowledgeStrategy({ ...config, maxSynthesisChunkTokens: 5000, mergeThreshold: 99 }),
     });
     let l1Ids: string[];
-    let dialogue: string[];
     try {
       first.setToolDefinitions(tools);
-      dialogue = Array.from({ length: 4 }, (_, i) =>
+      const dialogue = Array.from({ length: 4 }, (_, i) =>
         first.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: 'Dialogue ' + 'word '.repeat(60) }]));
       const call = first.addMessage('Claude', [{ type: 'tool_use', id: 'search', name: 'mcpl:search', input: {} }]);
       const result = first.addMessage('User', [{ type: 'tool_result', toolUseId: 'search', content: 'Result ' + 'word '.repeat(60) }]);
@@ -1076,11 +1075,7 @@ describe('KnowledgeStrategy defaults and options', () => {
       reopened.setToolDefinitions(tools);
       await reopened.compile();
       assert.deepStrictEqual(getStrategyState(strategy).chunks.map((c) => [c.messages.length, c.summaryId]),
-        [[4, l1Ids[0]], [2, l1Ids[1]]], 'the new limit cuts no chunk inside a summary');
-      reopened.pinRange(dialogue[1]!, dialogue[1]!);
-      await reopened.compile();
-      assert.deepStrictEqual(getStrategyState(strategy).chunks.map((c) => [c.messages.length, c.summaryId]),
-        [[3, undefined], [2, l1Ids[1]]], 'premise: only the research L1 still matches a chunk');
+        [[2, undefined], [2, undefined], [2, l1Ids[1]]], 'premise: only the research L1 still matches a chunk');
       await settle(reopened);
       assert.deepStrictEqual(reopened.getSummariesInRange({ level: 2 }).map((s) => s.sourceIds), [l1Ids]);
     } finally {
@@ -1199,22 +1194,15 @@ describe('KnowledgeStrategy defaults and options', () => {
     cleanup();
     const membrane = recordingMembrane();
     const strategy = new KnowledgeStrategy({
-      targetChunkTokens: 100, recentWindowTokens: 50, compressionModel: 'test-model', l1HoldbackChunks: 0, mergeThreshold: 99,
+      targetChunkTokens: 100, recentWindowTokens: 0, compressionModel: 'test-model', l1HoldbackChunks: 0, mergeThreshold: 99,
     });
     const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane: membrane as any });
     manager.setToolDefinitions([{ name: 'mcpl:search', description: 'search', inputSchema: { type: 'object' } }] as never);
     try {
-      const call = (id: string) => {
-        manager.addMessage('Claude', [{ type: 'tool_use', id, name: 'mcpl:search', input: { q: id } }]);
-        manager.addMessage('User', [{ type: 'tool_result', toolUseId: id, content: `Result ${id} ` + 'x'.repeat(200) }]);
-      };
-      call('tu1');
+      manager.addMessage('Claude', [{ type: 'tool_use', id: 'tu1', name: 'mcpl:search', input: { q: 'tu1' } }]);
+      manager.addMessage('User', [{ type: 'tool_result', toolUseId: 'tu1', content: 'Result tu1 ' + 'x'.repeat(200) }]);
       manager.addMessage('Claude', [{ type: 'text', text: 'ok' }]);
       manager.addMessage('User', [{ type: 'text', text: '.' }]);
-      call('tu2');
-      for (let i = 0; i < 8; i++) {
-        manager.addMessage(i % 2 ? 'User' : 'Claude', [{ type: 'text', text: `Talk ${i} ${'y'.repeat(60)}` }]);
-      }
       await manager.compile();
       await settle(manager);
       const stubs = manager.getSummariesInRange({ level: 1 }).filter((s) => s.content.startsWith('(A quiet stretch'));

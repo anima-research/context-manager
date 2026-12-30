@@ -108,9 +108,72 @@ describe('KnowledgeStrategy default tool names', () => {
     try {
       for (let i = 0; i < 12; i++) call(manager, `c${i}`, 'mcpl--gitlab--search', 100);
       await manager.compile();
-      const { chunks } = manager.getStrategy() as unknown as { chunks: Array<{ tokens: number }> };
+      const { chunks } = manager.getStrategy() as unknown as { chunks: Array<{ tokens: number; messages: unknown[] }> };
       assert.ok(chunks.length > 1, 'premise: the calls fill more than one chunk');
-      assert.ok(chunks[0]!.tokens >= 800, `the first chunk closes at 800 tokens, not at dialogue's 600: ${chunks[0]!.tokens}`);
+      const { tokens, messages } = chunks[0]!;
+      const pair = tokens / (messages.length / 2); // every call and result is about as long
+      assert.ok(tokens >= 800 && tokens - pair < 800, `the first chunk closes at the first pair past 800 tokens: ${tokens}, ${pair} a pair`);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it('takes each list a host sets in place of its default, an empty one too', async () => {
+    const TOOLS = ['mcpl--gitlab--search', 'find--papers', 'subagent--spawn', 'lessons--create'];
+    const cases: Array<[KnowledgeOptions, string[]]> = [
+      [{ researchToolPrefixes: ['find--'] }, ['synthesis', 'research', 'subagent', 'lesson']],
+      [{ researchToolPrefixes: [] }, ['synthesis', 'synthesis', 'subagent', 'lesson']],
+      [{ subagentToolPrefixes: [] }, ['research', 'synthesis', 'synthesis', 'lesson']],
+      [{ lessonToolNames: [] }, ['research', 'synthesis', 'subagent', 'synthesis']],
+    ];
+    for (const [options, phases] of cases) {
+      const seen: string[] = [];
+      for (const name of TOOLS) {
+        const manager = await ContextManager.open({ path: join(dir, `store-${opened++}`), strategy: new KnowledgeStrategy({ ...CONFIG, ...options }) });
+        try {
+          call(manager, 'c0', name, 60);
+          await manager.compile();
+          seen.push((manager.getStrategy() as unknown as { chunks: Array<{ phaseType: string }> }).chunks[0]!.phaseType);
+        } finally {
+          await manager.close();
+        }
+      }
+      assert.deepEqual(seen, phases, JSON.stringify(options));
+    }
+  });
+
+  it('sends a short exchange between two research calls to the summarizer, with the work after it', async () => {
+    const { minChunkCharsForLLM: _, ...config } = CONFIG;
+    const { manager, requests } = await open(join(dir, `store-${opened++}`), config, ['mcpl--gitlab--search']);
+    try {
+      call(manager, 'c0', 'mcpl--gitlab--search', 60);
+      manager.addMessage('User', [{ type: 'text', text: 'Should I publish these figures?' }]);
+      manager.addMessage('Claude', [{ type: 'text', text: 'No. Keep the forecast confidential until Friday.' }]);
+      call(manager, 'c1', 'mcpl--gitlab--search', 60);
+      await manager.compile();
+      await settle(manager);
+      assert.equal(requests.length, 2);
+      assert.ok(requests[1]!.includes('confidential until Friday') && requests[1]!.includes('Result c1') && !requests[1]!.includes('Result c0'));
+      assert.ok(!JSON.stringify((await manager.compile()).messages).includes('Nothing happened worth remembering'));
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it('keeps a call and its result in one request when its reply was sharded', async () => {
+    const { manager, requests } = await open(join(dir, `store-${opened++}`),
+      { ...CONFIG, adaptiveResolution: true, maxSynthesisChunkTokens: 1600, maxResearchChunkTokens: 1600 }, ['mcpl--gitlab--search']);
+    try {
+      manager.addMessage('Claude', [
+        { type: 'text', text: 'This is the report. '.repeat(180) },
+        { type: 'tool_use', id: 'c0', name: 'mcpl--gitlab--search', input: { q: 'UNIQUE-INPUT' } } as ContentBlock,
+      ]);
+      manager.addMessage('User', [{ type: 'tool_result', toolUseId: 'c0', content: 'UNIQUE-PAYLOAD' } as ContentBlock]);
+      assert.ok(manager.getAllMessages().length > 2, 'premise: the reply was sharded, its call on the first shard');
+      await manager.compile();
+      await settle(manager);
+      assert.equal(requests.length, 1);
+      assert.ok(requests[0]!.includes('UNIQUE-INPUT') && requests[0]!.includes('UNIQUE-PAYLOAD'));
     } finally {
       await manager.close();
     }
@@ -145,6 +208,10 @@ describe('KnowledgeStrategy reopens a store whose summaries were cut under other
         }
         const sent = await sentBy(first.manager, BUDGET);
         const written = first.manager.getSummariesInRange({}).map((s) => s.id);
+        const used = new Map(first.manager.getAllMessages().map((m) => [m.id, m.content.flatMap((b) => b.type === 'tool_use' ? [b.name] : [])]));
+        const l1s = first.manager.getSummariesInRange({ level: 1 }).map((s) => first.manager.getSummary(s.id)!);
+        assert.ok(l1s.every((s) => s.phaseType === 'synthesis'), 'premise: every summary was written as dialogue');
+        assert.ok(l1s.some((s) => new Set(s.sourceIds.flatMap((id) => used.get(id)!)).size > 1), 'premise: one spans calls that are different phases now');
         assert.ok(first.manager.getSummariesInRange({ level: 2 }).length > 0, 'premise: the store holds merged summaries');
         await first.manager.close();
 
