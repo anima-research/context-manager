@@ -3700,9 +3700,10 @@ export class ContextManager {
    * a layout of any other version without it is refused, writing nothing.
    *
    * Throws DurabilityLostError when the store can't make the record durable,
-   * and logs that once until one is durable again: once for managers that
-   * share a store object or were derived from one another, and separately
-   * for one on another handle. A round that needs no sync isn't refused.
+   * and logs that once, and again only for a loss after a record was made
+   * durable: once for managers that share a store object or were derived from
+   * one another, and separately for one on another handle. An acceptance that
+   * needs no sync isn't refused.
    */
   acceptRound(args: {
     provenance: CompileProvenance;

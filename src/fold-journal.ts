@@ -354,11 +354,11 @@ interface LatestLayout extends StoredLayout {
  * again, and durable writes resume when one succeeds; on 0.6 and 0.7 only
  * reopening the store resumes them. Reopening is the host's to do.
  *
- * The round's record may be in the log already, but listeners haven't been
- * told of its receipt. On the same open store, accept it again with the same
- * provenance once durable writes resume. After a reopen, check first that the
- * branch and the messages it names are still there: what a failed fsync
- * covered can be lost, and an acceptance doesn't check.
+ * The round's record may be in the log already, its receipt not announced. On
+ * the same open store, accept it again with the same provenance once durable
+ * writes resume. After a reopen, check first that the messages it names are
+ * still there: what a failed fsync covered can be lost, and an acceptance
+ * doesn't check them.
  */
 export class DurabilityLostError extends Error {
   readonly code = 'DurabilityLost';
@@ -379,7 +379,7 @@ function isDurabilityLost(err: unknown): boolean {
   }
 }
 
-/** Whether a store's lost durability has been logged, and no record has been made durable since. */
+/** Whether a store's lost durability has been logged; cleared once an acceptance or a query has made its record durable. */
 const lossReports = new WeakMap<JsStore, { logged: boolean }>();
 
 function lossReport(store: JsStore): { logged: boolean } {
