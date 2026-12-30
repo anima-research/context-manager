@@ -18239,6 +18239,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const levelAt: PickerResult['levelAt'] = typeof result.levelAt === 'function'
       ? result.levelAt
       : (_sequence, id) => result.finalResolutions.get(id) ?? 0;
+    // The presentation a submission binds to (beginKvUnifiedSubmission) stays
+    // the last compile's that returned until this one can't refuse any more.
+    let draft: NonNullable<AutobiographicalStrategy['kvUnifiedDraft']> | undefined;
     if (this.config.foldingStrategy === 'kv-unified') {
       // The plan's check runs dry or not, so a dry select refuses what a real
       // compile would; only the draft it builds is a real compile's alone.
@@ -18295,7 +18298,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const last = this._lastKvUnified?.lastResult;
         const solvedLayout = last?.feasible && last.cacheRelevant && result.levelsBySequence !== undefined &&
           last.selected.levels === result.levelsBySequence ? last.selected.layout : null;
-        this.kvUnifiedDraft = {
+        draft = {
           leaves,
           layout: solvedLayout ?? renderLayout(pickerInputs, summaryTree(), result.finalResolutions),
           immutablePrefixHash: opts?.kvUnifiedImmutablePrefixHash,
@@ -18856,17 +18859,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
     if (commits) this.onCommit(placeMarkers);
     else placeMarkers();
-    // A dry run made no draft of its own (see the draft's creation), so the
-    // draft here is the last real compile's, which a dry layout must not
-    // re-mark.
     if (commits) this.onCommit(() => {
-      if (this.config.foldingStrategy !== 'kv-unified' || !this.kvUnifiedDraft) return;
-      this.kvUnifiedDraft.markerUnitIndices = this.reconcileKvUnifiedMarkerIndices(
-        merged, this.kvUnifiedDraft.layout, headMessageIds, tailMessageIds,
-      );
+      if (!draft) return;
+      draft.markerUnitIndices = this.reconcileKvUnifiedMarkerIndices(merged, draft.layout, headMessageIds, tailMessageIds);
       // Acceptance keeps no reference without the immutable prefix hash.
-      if (this.kvUnifiedDraft.immutablePrefixHash !== undefined) {
-        this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(merged, this.kvUnifiedDraft.layout, kvUnifiedCheck?.rebuilt ?? null);
+      if (draft.immutablePrefixHash !== undefined) {
+        draft.render = this.kvUnifiedRenderRecord(merged, draft.layout, kvUnifiedCheck?.rebuilt ?? null);
       }
     });
     this.assertMiddleCoverage();
@@ -18880,6 +18878,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // summaries above, but it cannot become the next compile's presentation
     // state.
     const settle = (): void => {
+      if (draft) this.kvUnifiedDraft = draft;
       if (pendingResolutionChanges.length > 0 && commits) {
         for (const [id, level] of pendingResolutionChanges) this.resolutions.set(id, level);
         this.persistResolutions();
