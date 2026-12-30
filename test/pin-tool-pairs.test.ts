@@ -333,6 +333,56 @@ describe('a pin on one half of a tool call and its result covers both', () => {
     });
   });
 
+  it('a pin whose log line makes the host switch the branch is stored on the branch it was made on', async (t) => {
+    for (const make of [(f: Fixture) => f.pin(1), (f: Fixture) => f.cm.markDocument(f.ids[1]!)]) {
+      await using(ADAPTIVE, async (f) => {
+        const pins = (): string[] => f.cm.listPins().map((p) => p.id);
+        f.add(text('start'), call('a'));
+        const main = f.cm.currentBranch().name;
+        f.cm.branchAt(f.ids[1]!, 'side');
+        const other = f.pin(0);
+        let switched: Promise<void> | undefined;
+        const warn = t.mock.method(console, 'warn', () => { switched ??= f.cm.switchBranch('side'); });
+        const made = make(f);
+        warn.mock.restore();
+        assert.ok(switched, 'premise: the pin logs a line');
+        await switched;
+        assert.equal(f.cm.currentBranch().name, 'side');
+        assert.deepEqual(pins(), [], 'the other branch has no pin');
+        await f.reopen();
+        await f.cm.switchBranch('side');
+        assert.deepEqual(pins(), [], 'the other branch has no pin, reopened');
+        await f.cm.switchBranch(main);
+        assert.deepEqual(pins(), [other, made]);
+      });
+    }
+  });
+
+  it('a pin whose options remove another pin when they are read is still stored', async () => {
+    await using(ADAPTIVE, async (f) => {
+      f.add(text('start'), text('end'));
+      for (const make of [(o: PinLevelOptions) => f.pin(1, 1, o), (o: PinLevelOptions) => f.cm.markDocument(f.ids[1]!, o)]) {
+        const other = f.pin(0);
+        const made = make({ get name() { f.cm.unpin(other); return 'named'; } });
+        assert.deepEqual(f.cm.listPins().map((p) => [p.id, p.name]), [[made, 'named']]);
+        await f.reopen();
+        assert.deepEqual(f.cm.listPins().map((p) => [p.id, p.name]), [[made, 'named']], 'reopened');
+        f.cm.unpin(made);
+      }
+    });
+  });
+
+  it('a logger that throws keeps neither the pin nor its id from the host', async (t) => {
+    await using(ADAPTIVE, async (f) => {
+      f.add(text('start'), call('a'));
+      const warn = t.mock.method(console, 'warn', () => { throw new Error('logger down (test)'); });
+      const made = [f.pin(1), f.cm.markDocument(f.ids[1]!)];
+      assert.equal(warn.mock.callCount(), 2, 'premise: each pin logs a line');
+      warn.mock.restore();
+      assert.deepEqual(f.cm.listPins().map((p) => p.id), made);
+    });
+  });
+
   it('a call in a message stored in parts: any part and the result each cover all of it', async () => {
     await using(ADAPTIVE, async (f) => {
       f.add(text('start'), [...text('long', 6000), ...call('a')], result('a'), text('end'));

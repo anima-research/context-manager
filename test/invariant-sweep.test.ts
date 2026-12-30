@@ -65,10 +65,11 @@ describe('invariant sweep over generated stores', () => {
         assert.deepEqual(store.ops.flatMap((op) => (op.op === 'pin' ? [op.alone] : [])), [true], 'premise: the store makes one pin, on one message');
         const { found, turns } = await runStore(store);
         assert.ok(!found.some(({ kind }) => kind === known.kind || kind.startsWith('a crash')), JSON.stringify(found));
-        const { pins, stored } = turns.at(-1)!;
-        const units = unitsOf(stored).filter(({ rows }) => rows.length > 1).map(({ rows }) => [rows[0]!.id, rows.at(-1)!.id]);
-        assert.equal(pins.length, 1, 'the pin is stored');
-        assert.ok(units.some((ends) => ends.join() === pins[0]!.join()), `the pin is stored over a call and all its results: ${pins[0]}`);
+        const { back } = store.ops.find((op) => op.op === 'pin')!;
+        const { stored } = turns.find(({ pins }) => pins.length > 0)!;
+        const { rows } = unitsOf(stored).find((unit) => unit.rows.includes(stored.at(-1 - back)!))!;
+        assert.ok(rows.length > 1, 'premise: the pinned message is one of a call and its results');
+        assert.deepEqual(turns.at(-1)!.pins, [[rows[0]!.id, rows.at(-1)!.id]], 'the pin is stored over that call and all its results');
       }
     });
   }

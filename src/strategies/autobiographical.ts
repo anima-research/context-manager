@@ -4362,21 +4362,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * `listPins` shows the stored span.
    */
   pinRange(firstMessageId: string, lastMessageId: string, opts?: PinLevelOptions): string {
-    this.requireLoadedBranch('pinRange');
-    const id = `pin-${this.pinIdCounter++}`;
-    const bounds = normalizePinLevels(opts);
-    // Before `this.pins` is read: its warning can run host code that replaces that array (`unpin`).
-    const span = this.toolPairSpan(id, firstMessageId, lastMessageId, bounds);
-    this.pins.push({
-      id,
-      ...span,
-      kind: 'pin',
-      name: opts?.name,
-      created: Date.now(),
-      ...bounds,
-    });
-    this.persistPins();
-    return id;
+    return this.storePin('pinRange', 'pin', firstMessageId, lastMessageId, opts);
   }
 
   /**
@@ -4394,21 +4380,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * over both, as `pinRange` does.
    */
   markDocument(messageId: string, opts?: PinLevelOptions): string {
-    this.requireLoadedBranch('markDocument');
-    const id = `pin-${this.pinIdCounter++}`;
-    const bounds = normalizePinLevels(opts);
-    // Before `this.pins` is read: its warning can run host code that replaces that array (`unpin`).
-    const span = this.toolPairSpan(id, messageId, messageId, bounds);
-    this.pins.push({
-      id,
-      ...span,
-      kind: 'document',
-      name: opts?.name,
-      created: Date.now(),
-      ...bounds,
-    });
-    this.persistPins();
-    return id;
+    return this.storePin('markDocument', 'document', messageId, messageId, opts);
   }
 
   /**
@@ -4427,6 +4399,36 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   pinAtLevel(firstMessageId: string, lastMessageId: string, level: number, opts?: { name?: string }): string {
     return this.pinRange(firstMessageId, lastMessageId, { name: opts?.name, level });
+  }
+
+  /**
+   * Store a new pin, for `pinRange` and `markDocument`. The options (which can
+   * have getters) are read before anything of the branch is, and the warning is
+   * logged once the pin is stored: either can run host code that unpins or
+   * switches the branch.
+   */
+  private storePin(
+    entrypoint: string,
+    kind: ProtectedRange['kind'],
+    firstMessageId: MessageId,
+    lastMessageId: MessageId,
+    opts?: PinLevelOptions,
+  ): string {
+    const name = opts?.name;
+    const bounds = normalizePinLevels(opts);
+    this.requireLoadedBranch(entrypoint);
+    const { span, warning } = this.toolPairSpan(firstMessageId, lastMessageId, bounds);
+    const id = `pin-${this.pinIdCounter++}`;
+    this.pins.push({ id, ...span, kind, name, created: Date.now(), ...bounds });
+    this.persistPins();
+    if (warning !== undefined) {
+      try {
+        this.diag.warn(`[autobiographical] ${id} ${warning}`);
+      } catch {
+        // The pin is stored: a logger that throws mustn't keep its id from the caller.
+      }
+    }
+    return id;
   }
 
   /** Whether a new pin over one half of a tool call and its result is stored
@@ -4454,9 +4456,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * A message stored in parts counts as one under adaptive resolution, and
    * what a span covers of it is what `pinPositions` says (`spanPositions`).
    * Where a named message isn't in the strategy's view, the ids stay as named
-   * and that is logged. Otherwise the span grows for the pairs in view, and a
-   * covered half whose other half isn't covered is still logged. That checks
-   * for a covered partner, not that a compile sends every result.
+   * and `warning` says so. Otherwise the span grows for the pairs in view, and
+   * a covered half whose other half isn't covered still gives a warning. That
+   * checks for a covered partner, not that a compile sends every result. The
+   * caller logs the warning, after the pin's id.
    *
    * A positive effective bound (a valid `level`, otherwise a valid `maxLevel`)
    * keeps the named ids, whether or not the solver reads it now: where one
@@ -4464,23 +4467,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * one that another pin keeps raw.
    */
   private toolPairSpan(
-    pinId: string,
     firstMessageId: MessageId,
     lastMessageId: MessageId,
     bounds: { level?: number; maxLevel?: number },
-  ): { firstMessageId: MessageId; lastMessageId: MessageId } {
+  ): { span: { firstMessageId: MessageId; lastMessageId: MessageId }; warning?: string } {
     const named = { firstMessageId, lastMessageId };
     const store = this.hostContext?.messageStore;
-    if (!store || !this.pinsWholeToolPairs || (bounds.level ?? bounds.maxLevel ?? 0) > 0) return named;
+    if (!store || !this.pinsWholeToolPairs || (bounds.level ?? bounds.maxLevel ?? 0) > 0) return { span: named };
     const messages = store.getAll();
     const a = messages.findIndex((m) => m.id === firstMessageId);
     const b = lastMessageId === firstMessageId ? a : messages.findIndex((m) => m.id === lastMessageId);
     if (a < 0 || b < 0) {
-      this.diag.warn(
-        `[autobiographical] ${pinId} names a message that isn't in the strategy's view (removed, filtered out or not presented yet), so it ` +
+      return {
+        span: named,
+        warning: `names a message that isn't in the strategy's view (removed, filtered out or not presented yet), so it ` +
           `is stored as named and doesn't follow tool calls to their results: once the message is there, remove the pin and pin again`,
-      );
-      return named;
+      };
     }
     const whole = this.config.adaptiveResolution === true;
     const bodyOf = (i: number): { from: number; to: number } => (whole ? bodyBoundsIn(messages, i) : { from: i, to: i });
@@ -4526,14 +4528,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
 
     const together = new Set(pairs.filter((p) => isCovered(p.call) && isCovered(p.result)).flatMap((p) => [p.call, p.result]));
-    if (blocks.some((_, k) => isCovered(k) && !together.has(k))) {
-      this.diag.warn(
-        `[autobiographical] ${pinId} covers a tool call or a result without its other half, which is not in the strategy's view, outside ` +
+    const alone = blocks.some((_, k) => isCovered(k) && !together.has(k));
+    return {
+      span: first === lo && last === hi ? named : { firstMessageId: messages[first]!.id, lastMessageId: messages[last]!.id },
+      ...(alone && {
+        warning: `covers a tool call or a result without its other half, which is not in the strategy's view, outside ` +
           `the limit of ${PAIRING_REACH} messages for a pair and at each end of the pin, or behind a locked message: a compile can leave ` +
           `out the half that is pinned`,
-      );
-    }
-    return first === lo && last === hi ? named : { firstMessageId: messages[first]!.id, lastMessageId: messages[last]!.id };
+      }),
+    };
   }
 
   /** Remove a pin or document mark by id. Returns true if removed. */
