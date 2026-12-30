@@ -5,7 +5,7 @@
  * these, so they never disagree about what an image is or how large it is.
  */
 import type { ContentBlock } from '@animalabs/membrane';
-import { releaseEditedRawForms } from './raw-forms.js';
+import { noteReplacedSplitImages, releaseEditedRawForms } from './raw-forms.js';
 
 /**
  * True for a block a provider receives as an image: an `image` block, or a
@@ -96,8 +96,10 @@ export function strippedImageSaving(image: ContentBlock, placeholderPrice: numbe
  * true for is replaced. Every raw form an edited block carried is
  * released, from the blocks that share it too (see raw-forms.ts), so a
  * replayed `rawXml` or `rawItem` can't carry an image the placeholder
- * replaced. A block is copied only when an image in it is replaced or it
- * gives up a raw form it shared with one; every other block keeps its
+ * replaced. A result membrane's XML loop split around its images keeps its
+ * `rawXml`, with the placeholder written into it, so the images it has left
+ * are still sent. A block is copied only when an image in it is replaced or
+ * a raw form it shared with one changes; every other block keeps its
  * identity. Returns `content` itself when nothing was replaced.
  */
 export function replaceImages(
@@ -119,5 +121,7 @@ export function replaceImages(
     changed = true;
     return { ...block, content: inner } as ContentBlock;
   });
-  return changed ? releaseEditedRawForms(content, next) : content;
+  if (!changed) return content;
+  const { before, after } = noteReplacedSplitImages(content, next, placeholder);
+  return releaseEditedRawForms(before, after);
 }

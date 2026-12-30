@@ -1,15 +1,16 @@
 /**
  * PassthroughStrategy keeps the images it sends within the image ceilings
- * (#379): 500 images and 24 MiB of inline base64, newest kept, the rest sent
- * as the placeholder, and priced as it.
+ * (#379): 500 images and 24 MiB of inline payload, newest message first, the
+ * rest sent as the placeholder, and priced as it.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AnthropicXmlFormatter, NativeFormatter } from '@animalabs/membrane';
 import type { ContentBlock } from '@animalabs/membrane';
-import { ContextManager, PassthroughStrategy } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, type ContextStrategy } from '../src/index.js';
 import { defaultTokenEstimator } from '../src/message-store.js';
 import { imagesIn, inlineImageBytes } from '../src/inline-images.js';
 
@@ -27,9 +28,9 @@ const pattern = (messages: Sent): string => messages.map(({ content }) =>
   JSON.stringify(content).includes(PLACEHOLDER) ? '.' : imagesIn(content).next().done ? '-' : 'I').join('');
 const imagesOf = (messages: Sent): ContentBlock[] => messages.flatMap((m) => [...imagesIn(m.content)]);
 
-async function withManager(run: (cm: ContextManager) => Promise<void>): Promise<void> {
+async function withManager(run: (cm: ContextManager) => Promise<void>, strategy: ContextStrategy = new PassthroughStrategy()): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'cm-passthrough-images-'));
-  const cm = await ContextManager.open({ path: join(dir, 'store'), strategy: new PassthroughStrategy() });
+  const cm = await ContextManager.open({ path: join(dir, 'store'), strategy });
   try {
     await run(cm);
   } finally {
@@ -82,7 +83,7 @@ describe('PassthroughStrategy keeps its images within the image ceilings', () =>
       assert.equal(pattern(messages), '-.-I');
       const old = messages[1]!.content[0] as unknown as { content: ContentBlock[]; rawItem?: unknown };
       assert.deepEqual(old.content, [text(PLACEHOLDER), text('old shot')]);
-      assert.equal(old.rawItem, undefined, 'a formatter would replay the image from it');
+      assert.equal(old.rawItem, undefined, 'a formatter would replay the stale output instead of the edited result');
     });
   });
 
@@ -112,5 +113,80 @@ describe('PassthroughStrategy keeps its images within the image ceilings', () =>
       assert.equal(await compiled(all - 1), '.'.repeat(99) + 'I'.repeat(500), 'selectFromEnd: one token less leaves out one message');
       assert.equal(await compiled(live + 3 * placeholder), '...' + 'I'.repeat(500));
     });
+  });
+});
+
+/**
+ * A round as membrane's XML tool loop stores it when a result returned
+ * images: the results share the <function_results> text, which holds no
+ * image, and the one with images says where in the text they were sent.
+ */
+describe('a tool result membrane split around its images still sends the images it has left', () => {
+  const png = (id: string): ContentBlock =>
+    ({ type: 'image', source: { type: 'base64', data: `iVBORw0KGgo${id}`.padEnd(32, 'A'), mediaType: 'image/png' } }) as ContentBlock;
+  const open = '<result>\n<tool_name>shot</tool_name>\n<stdout>\n';
+  const close = '\n</stdout>\n</result>\n';
+  /** Two calls and their results: one of text, and one of `said` and the images. */
+  const round = (key: string, said: string, images: ContentBlock[]): ContentBlock[] => {
+    const head = `<function_results>\n${open}plain${close}${open}${said}`;
+    const rawXml = `${head}${close}</function_results>`;
+    const result = (id: string, content: ContentBlock[], at?: number) =>
+      ({ type: 'tool_result', toolUseId: key + id, toolName: 'shot', content, rawXml, ...(at && { rawXmlImagesAt: at }) }) as ContentBlock;
+    return [
+      ...['a', 'b'].map((id) => ({ type: 'tool_use', id: key + id, name: 'shot', input: {} }) as ContentBlock),
+      result('a', [text('plain')]),
+      result('b', [...(said ? [text(said)] : []), ...images], head.length),
+    ];
+  };
+  /** The compiled request in each format: the ids of the images sent, and the XML text with <image> where one goes. */
+  const sent = async (cm: ContextManager) => {
+    const { messages } = await cm.compile(OPEN);
+    const options = { participantMode: 'multiuser' as const, assistantParticipant: 'Claude' };
+    const ids = (request: unknown) => [...JSON.stringify(request).matchAll(/iVBORw0KGgo([ab]\d)/g)].map((m) => m[1]);
+    const xml = new AnthropicXmlFormatter().buildMessages(messages, options).messages as Array<{ content: unknown }>;
+    const xmlText = xml.flatMap(({ content }) => typeof content === 'string' ? [content]
+      : (content as Array<{ type: string; text?: string }>).map((b) => b.type === 'image' ? '<image>' : b.text ?? '')).join('');
+    return { messages, xml: ids(xml), native: ids(new NativeFormatter().buildMessages(messages, options).messages), xmlText };
+  };
+  const occurrences = (whole: string, part: string) => whole.split(part).length - 1;
+
+  it('past the ceiling: some of its images, all of them, or none, in both formats', async () => {
+    for (const [newer, kept] of [[497, ['a1', 'a2', 'a3']], [498, ['a1', 'a2']], [499, ['a1']], [500, []]] as const) {
+      for (const said of ['', 'three shots']) {
+        await withManager(async (cm) => {
+          cm.addMessage('User', [text('go')]);
+          const stored = round('r', said, [png('a1'), png('a2'), png('a3')]);
+          cm.addMessage('Claude', stored);
+          cm.addMessage('User', Array.from({ length: newer }, () => png('z0')));
+          const { messages, xml, native, xmlText } = await sent(cm);
+          assert.equal(imagesOf(messages).length, Math.min(newer + 3, 500));
+          assert.deepEqual(xml, kept);
+          assert.deepEqual(native, kept);
+          const lines = [...(said ? [said] : []), ...Array(3 - kept.length).fill(PLACEHOLDER)].join('\n');
+          const expected = `<function_results>\n${open}plain${close}${open}${lines}${'<image>'.repeat(kept.length)}${close}</function_results>`;
+          // The formatter trims the newline a turn would end with, before the images.
+          assert.ok(xmlText.includes(expected.replace('\n<image>', '<image>')), xmlText.slice(0, 1000));
+          assert.equal(occurrences(xmlText, '<function_results>'), 1, 'the results replay once');
+          if (kept.length === 3) assert.deepEqual(messages.slice(1, -1).flatMap((m) => m.content), stored, 'and one that loses no image replays as stored');
+        });
+      }
+    }
+  });
+
+  it('a round that reads the same keeps its own text and images, under each strategy', async () => {
+    const limits = { maxLiveImages: 1 };
+    for (const strategy of [new PassthroughStrategy(), new WindowedPassthroughStrategy(limits), new AutobiographicalStrategy(limits)]) {
+      await withManager(async (cm) => {
+        const passthrough = strategy instanceof PassthroughStrategy;
+        cm.addMessage('User', [text('go')]);
+        cm.addMessage('Claude', [...round('r', '', [png('a1'), png('a2')]), ...round('s', '', [png('b1'), png('b2')])]);
+        if (passthrough) cm.addMessage('User', Array.from({ length: 499 }, () => png('z0')));
+        const { xml, native, xmlText } = await sent(cm);
+        assert.deepEqual(native, ['a1'], strategy.name);
+        assert.deepEqual(xml, ['a1'], strategy.name);
+        assert.equal(occurrences(xmlText, PLACEHOLDER), 3, strategy.name);
+        assert.equal(occurrences(xmlText, '<function_results>'), 2, strategy.name);
+      }, strategy);
+    }
   });
 });

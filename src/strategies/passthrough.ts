@@ -54,11 +54,12 @@ function withinImageCeilings(messages: readonly StoredMessage[]): readonly Store
  * Simple passthrough strategy that copies all messages to context, but for
  * a tool_result that answers no tool_use before it in the view, which it
  * leaves out (a message that held nothing else sends `[tool call omitted]`),
- * and for the images past the image ceilings (500 images and 24 MiB of their
- * inline base64, see live-image-limits.ts), counted newest message first,
- * which it sends as the other strategies' text placeholder. It has no
- * smaller live-image window of its own, and the ceilings aren't settings
- * here. Messages are priced as they're sent, placeholders included.
+ * and for the images past the image ceilings (500 images and 24 MiB of
+ * inline payload: base64 characters, or the payload characters of a data
+ * URL, not final request bytes; see live-image-limits.ts), counted newest
+ * message first, which it sends as the other strategies' text placeholder.
+ * It has no smaller live-image window of its own, and the ceilings aren't
+ * settings here. Messages are priced as they're sent, placeholders included.
  * When they don't all fit, the most recent that do, from a message where no
  * tool_result it sends has its tool_use left out (cleanStarts).
  * No compression, no background work. Always ready.
