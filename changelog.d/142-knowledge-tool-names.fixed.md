@@ -8,8 +8,9 @@
   - Existing summaries keep their text, their phase and the chunks they were
     cut to. Messages not yet summarized are chunked by the new names, which can
     take several times as many compression requests where phases alternate.
-  - An older version can refuse a store that holds the new, longer research and
-    subagent chunks, so back it up before upgrading.
+  - Back up a store before upgrading: once chunks cut by the new names are
+    merged, an older version will usually refuse to open it
+    (`StoreTopologyError`).
 - `KnowledgeStrategy` no longer ends a phase between a call and its result, or
   after a run of text shorter than `minChunkCharsForLLM`. The summarizer lost
   the call and result there, and the text was written off as a quiet stretch.
