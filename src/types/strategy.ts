@@ -661,8 +661,9 @@ export interface ContextStrategy {
 
 /**
  * A strategy's image ceilings (see ContextStrategy.imageCeilings): the most
- * images, and the most inline base64 image bytes, its live window keeps and
- * a compression prompt carries. 0 is no ceiling.
+ * images, and the most inline base64 image bytes, that its live window, or
+ * the images it sends where it has no such window, and a compression prompt
+ * are kept within. 0 is no ceiling.
  */
 export interface ImageCeilings {
   imageCeiling: number;

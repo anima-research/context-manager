@@ -86,6 +86,20 @@ describe('PassthroughStrategy keeps its images within the image ceilings', () =>
     });
   });
 
+  it('replaces only the images past the ceiling in a message that holds more, a generated image counted too', async () => {
+    await withManager(async (cm) => {
+      const generated = { type: 'generated_image', data: 'AAAA', mimeType: 'image/png' } as unknown as ContentBlock;
+      cm.addMessage('Claude', [generated, text('older')]);
+      cm.addMessage('User', [generated, image(), text('split')]);
+      cm.addMessage('User', Array.from({ length: 499 }, () => image()));
+      const { messages } = await cm.compile(OPEN);
+      assert.deepEqual(messages[0]!.content, [text(PLACEHOLDER), text('older')]);
+      assert.deepEqual(messages[1]!.content.map((b) => b.type), ['generated_image', 'text', 'text']);
+      assert.deepEqual(messages[1]!.content.slice(1), [text(PLACEHOLDER), text('split')]);
+      assert.equal(imagesOf(messages).length, 500);
+    });
+  });
+
   it('prices the placeholder, not the image, whether every message fits or only the newest do', async () => {
     await withManager(async (cm) => {
       for (let i = 0; i < 600; i++) cm.addMessage('User', [image()]);
