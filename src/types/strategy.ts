@@ -3543,9 +3543,12 @@ export type PhaseType = 'research' | 'synthesis' | 'lesson' | 'subagent';
  * The tool lists decide where a chunk ends and how it is summarized. While a
  * list is unset, the names agent-framework gives those tools today (`mcpl--`,
  * `zulip--`, `subagent--`, `lessons--create`, `lessons--update`) count too, but
- * only for the prompt and `phaseType` of a new summary, where all its tool work
- * is of one kind and it holds no text but what comes ahead of a call in the
- * call's own message.
+ * only for the prompt and `phaseType` of a new summary that would otherwise be
+ * `synthesis`, and only where all its calls are of one kind, each result
+ * follows its call, and no discussion is among them. For research, separate
+ * discussion or nonblank text beside a call or result keeps `synthesis`; for
+ * the other kinds, text ahead of a call in its message goes with the call.
+ * What a tool result holds is not discussion.
  */
 export interface KnowledgeConfig extends AutobiographicalConfig {
   /** Tool name prefixes that indicate research/retrieval activity.

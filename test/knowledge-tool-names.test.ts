@@ -1,11 +1,12 @@
 /**
  * #142: KnowledgeStrategy reads the names agent-framework gives a tool
  * (`<module>--<tool>`, `mcpl--<server>--<tool>`) when it summarizes a chunk,
- * beside the older colon ones. They don't move a chunk's ends (#566).
+ * beside the older colon ones. They don't move a chunk's ends (#566), or bring
+ * back a chunk held for its refusals.
  */
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ContentBlock } from '@animalabs/membrane';
@@ -35,12 +36,13 @@ const INSTRUCTION = {
 const SEARCH = 'mcpl--gitlab--search';
 const TOOLS = [SEARCH, 'subagent--spawn', 'lessons--create', 'workspace--read'];
 
-async function open(path: string, options: KnowledgeOptions, refuse = false) {
+/** `refuse` says which requests, as JSON, the model refuses. */
+async function open(path: string, options: KnowledgeOptions, refuse: (request: string) => boolean = () => false) {
   const requests: string[] = [];
   const membrane = {
     complete: async (request: unknown) => {
       requests.push(JSON.stringify(request));
-      if (refuse) return { stopReason: 'refusal', content: [], usage: { inputTokens: 1, outputTokens: 0 } };
+      if (refuse(requests.at(-1)!)) return { stopReason: 'refusal', content: [], usage: { inputTokens: 1, outputTokens: 0 } };
       return { stopReason: 'end_turn', content: [{ type: 'text', text: `Summary ${requests.length} ${'word '.repeat(40)}` }], usage: { inputTokens: 1, outputTokens: 1 } };
     },
   };
@@ -63,6 +65,21 @@ function call(manager: ContextManager, id: string, name: string, words?: number)
   manager.addMessage('Claude', [use(id, name)]);
   manager.addMessage('User', [result(id, words)]);
 }
+
+/** Each chunk's messages and tokens, and the L1 it is linked to. */
+const chunksOf = (strategy: KnowledgeStrategy): Array<[string, number, string | undefined]> =>
+  (strategy as unknown as { chunks: Array<{ messages: Array<{ id: string }>; tokens: number; summaryId?: string }> }).chunks
+    .map((c) => [c.messages.map((m) => m.id).join(), c.tokens, c.summaryId]);
+/** Each summary's sources and parent, by its id. */
+const linksOf = (manager: ContextManager) => Object.fromEntries(manager.getSummariesInRange({}).map(({ id }) => {
+  const { sourceIds, mergedInto } = manager.getSummary(id)!;
+  return [id, [sourceIds, mergedInto]];
+}));
+const copyOf = (path: string): string => {
+  const copy = newPath();
+  cpSync(path, copy, { recursive: true });
+  return copy;
+};
 
 /** The phase each new L1 was written with, by its tag, once its request is seen to hold that phase's prompt. */
 async function phasesOf(options: KnowledgeOptions, write: (manager: ContextManager) => void): Promise<Array<string | undefined>> {
@@ -103,12 +120,12 @@ describe('KnowledgeStrategy reads today\'s tool names', () => {
 
   const DECISION = 'No. Keep the forecast confidential until Friday.';
   for (const [what, phase, write] of [
-    ['text ahead of each call', 'research', (m) => {
-      for (const id of ['c0', 'c1']) {
-        m.addMessage('Claude', [text('Let me look that up.'), use(id, SEARCH)]);
-        m.addMessage('User', [result(id)]);
-      }
-    }],
+    ['a decision ahead of a search', 'synthesis', (m) => { call(m, 'c0', SEARCH); m.addMessage('Claude', [text(DECISION), use('c1', SEARCH)]); m.addMessage('User', [result('c1')]); }],
+    ['a decision between two searches in one message', 'synthesis', (m) => { m.addMessage('Claude', [use('c0', SEARCH), text(DECISION), use('c1', SEARCH)]); m.addMessage('User', [result('c0'), result('c1')]); }],
+    ['blank text ahead of a search', 'research', (m) => { m.addMessage('Claude', [text(' \n'), use('c0', SEARCH)]); m.addMessage('User', [result('c0')]); }],
+    ['text ahead of a subagent call', 'subagent', (m) => { m.addMessage('Claude', [text('I will split this up.'), use('c0', 'subagent--spawn')]); m.addMessage('User', [result('c0')]); }],
+    ['text ahead of a lesson call', 'lesson', (m) => { m.addMessage('Claude', [text('Worth keeping.'), use('c0', 'lessons--create')]); m.addMessage('User', [result('c0')]); }],
+    ['a decision beside a subagent\'s result', 'synthesis', (m) => { m.addMessage('Claude', [use('c0', 'subagent--spawn')]); m.addMessage('User', [result('c0'), text(DECISION)]); }],
     ['calls by both their old and new names', 'research', (m) => { m.addMessage('Claude', [use('c0', 'mcpl:search')]); m.addMessage('Claude', [use('c1', SEARCH)]); m.addMessage('User', [result('c0'), result('c1')]); }],
     ['calls of two kinds', 'synthesis', (m) => { call(m, 'c0', SEARCH); call(m, 'c1', 'subagent--spawn'); }],
     ['calls of two kinds in one message', 'synthesis', (m) => { m.addMessage('Claude', [use('c0', SEARCH), use('c1', 'lessons--create')]); m.addMessage('User', [result('c0'), result('c1')]); }],
@@ -140,10 +157,6 @@ describe('KnowledgeStrategy reads today\'s tool names', () => {
 });
 
 describe('KnowledgeStrategy cuts its chunks as before #142', () => {
-  /** Each chunk's messages and the L1 it is linked to. */
-  const chunksOf = (strategy: KnowledgeStrategy): Array<[string, string | undefined]> =>
-    (strategy as unknown as { chunks: Array<{ messages: Array<{ id: string }>; summaryId?: string }> }).chunks
-      .map((c) => [c.messages.map((m) => m.id).join(), c.summaryId]);
   const BUDGET: TokenBudget = { maxTokens: 14_000, reserveForResponse: 500 };
   /** What a compile sends, but for its cache markers, which a reopen places anew. */
   const sentBy = async (manager: ContextManager) =>
@@ -182,52 +195,147 @@ describe('KnowledgeStrategy cuts its chunks as before #142', () => {
         assert.ok(first.manager.getSummariesInRange({ level: 2 }).length > 0, 'premise: the store holds merged summaries');
         await first.manager.close();
 
+        // The same later work, on a copy by each set of names: neither sees the other's cuts.
         const next = work(8);
-        const after: Array<ReturnType<typeof chunksOf>> = [];
-        // The names as today, and then, in the same store, as before.
+        const folded = [];
         for (const lists of [{}, COLON_NAMES]) {
-          const { manager, strategy, requests } = await open(path, { ...options, ...lists });
-          try {
-            if (after.length === 0) {
-              assert.deepEqual(await sentBy(manager), sent, `seed ${seed}: the first compile sends what the last one sent`);
-              assert.deepEqual(chunksOf(strategy), chunks);
-              await settle(manager);
-              add(manager, next);
-            }
-            await manager.compile(BUDGET);
-            await settle(manager);
-            await manager.compile(BUDGET);
-            after.push(chunksOf(strategy));
-            if (after.length === 2) assert.equal(requests.length, 0, 'nothing is summarized again');
-            for (const s of manager.getSummariesInRange({ level: 1 })) if (!written.includes(s.id)) phases.add(manager.getSummary(s.id)?.phaseType);
-          } finally {
-            await manager.close();
-          }
+          const copy = copyOf(path);
+          let { manager, strategy, requests } = await open(copy, { ...options, ...lists });
+          assert.deepEqual(await sentBy(manager), sent, `seed ${seed}: the first compile sends what the last one sent`);
+          assert.deepEqual(chunksOf(strategy), chunks);
+          await settle(manager);
+          add(manager, next);
+          await manager.compile(BUDGET);
+          await settle(manager);
+          await manager.compile(BUDGET);
+          const later = { chunks: chunksOf(strategy), links: linksOf(manager) };
+          for (const s of manager.getSummariesInRange({ level: 1 })) if (!lists.researchToolPrefixes && !written.includes(s.id)) phases.add(manager.getSummary(s.id)?.phaseType);
+          await manager.close();
+          folded.push(later);
+
+          ({ manager, strategy, requests } = await open(copy, { ...options, ...(lists === COLON_NAMES ? {} : COLON_NAMES) }));
+          await manager.compile(BUDGET);
+          await settle(manager);
+          assert.deepEqual([chunksOf(strategy), linksOf(manager), requests.length], [later.chunks, later.links, 0], 'the other names read the store the same');
+          await manager.close();
         }
-        assert.ok(after[0]!.length > chunks.length, 'premise: the work after the reopen made new chunks');
-        assert.deepEqual(after[1], after[0], `seed ${seed}: the old names cut and link the same chunks`);
+        assert.ok(folded[0]!.chunks.length > chunks.length, 'premise: the work after the reopen made new chunks');
+        assert.deepEqual(folded[0], folded[1], `seed ${seed}: both cut, link and merge the same`);
       }
       for (const phase of ['research', 'subagent', 'synthesis']) assert.ok(phases.has(phase), `a new summary is tagged ${phase}: ${[...phases]}`);
     });
   }
 
-  it('sends a chunk refused under the old prompt again, and its success clears the refusal record', async () => {
-    const path = newPath();
-    const first = await open(path, { ...CONFIG, ...COLON_NAMES }, true);
-    call(first.manager, 'c0', SEARCH);
-    await first.manager.compile();
-    for (let i = 0; i < 20; i++) await first.manager.tick();
-    assert.equal(first.strategy.getCompressionQuarantineStatus().count, 1, 'premise: the chunk was refused');
-    await first.manager.close();
-    for (const [lists, sends, left] of [[COLON_NAMES, 0, 1], [{}, 1, 0]] as const) {
-      const { manager, strategy, requests } = await open(path, { ...CONFIG, ...lists });
-      try {
-        await manager.compile();
-        for (let i = 0; i < 20; i++) await manager.tick();
-        assert.deepEqual([requests.length, strategy.getCompressionQuarantineStatus().count], [sends, left]);
-      } finally {
-        await manager.close();
-      }
+  it('sizes a run of lesson calls as before', async () => {
+    for (const lists of [{}, COLON_NAMES]) {
+      const { manager, strategy } = await open(newPath(), { ...CONFIG, ...lists });
+      for (const id of ['c0', 'c1', 'c2']) call(manager, id, 'lessons--create', 180);
+      await manager.compile();
+      // By the lesson limit it would close after the second pair.
+      assert.equal(chunksOf(strategy).length, 1);
+      await manager.close();
     }
+  });
+});
+
+describe('KnowledgeStrategy leaves a chunk held that was refused before #142', () => {
+  const run = async (manager: ContextManager): Promise<void> => {
+    await manager.compile();
+    for (let i = 0; i < 40; i++) await manager.tick();
+    await manager.compile();
+  };
+  /** Opens the store, folds what it can, and says how many requests that took and how many refusal records are left. */
+  const visit = async (path: string, options: KnowledgeOptions, refuse?: (request: string) => boolean) => {
+    const { manager, strategy, requests } = await open(path, { ...CONFIG, ...options }, refuse);
+    try {
+      await run(manager);
+      return { sent: requests.length, records: strategy.getCompressionQuarantineStatus().count, requests, chunks: chunksOf(strategy), links: linksOf(manager) };
+    } finally {
+      await manager.close();
+    }
+  };
+  const counts = ({ sent, records }: { sent: number; records: number }) => [sent, records];
+  const all = (): boolean => true;
+  const refused = async (options: KnowledgeOptions): Promise<string> => {
+    const path = newPath();
+    const { manager } = await open(path, CONFIG);
+    call(manager, 'c0', SEARCH);
+    await manager.close();
+    assert.deepEqual(counts(await visit(path, options, all)), [1, 1], 'premise: the chunk was refused');
+    return path;
+  };
+
+  it('until its record is cleared, and then asks with the new prompt', async () => {
+    const path = await refused(COLON_NAMES);
+    for (let i = 0; i < 2; i++) assert.deepEqual(counts(await visit(path, {})), [0, 1]);
+    const { manager, strategy, requests } = await open(path, CONFIG);
+    await strategy.clearCompressionRefusalQuarantine();
+    await run(manager);
+    await manager.close();
+    assert.equal(requests.length, 1);
+    assert.ok(requests[0]!.includes(INSTRUCTION.research));
+    assert.deepEqual(counts(await visit(path, {})), [0, 0]);
+  });
+
+  it('and one refused under the new prompt too', async () => {
+    const path = await refused({});
+    for (let i = 0; i < 2; i++) assert.deepEqual(counts(await visit(path, {})), [0, 1]);
+  });
+
+  it('until its request changes otherwise, as before', async () => {
+    const path = await refused(COLON_NAMES);
+    const changed = { compressionContextBudgetTokens: 150_000 };
+    for (const lists of [COLON_NAMES, {}]) assert.deepEqual(counts(await visit(copyOf(path), { ...lists, ...changed }, all)), [1, 2]);
+    assert.deepEqual(counts(await visit(path, { ...changed }, all)), [1, 2]);
+    // Both requests have a record now, one under each prompt.
+    for (const options of [{}, changed]) assert.deepEqual(counts(await visit(path, options)), [0, 2]);
+  });
+
+  it('at three records, with a source-only fallback, whose request holds the prompt too', async () => {
+    const path = newPath();
+    const { manager } = await open(path, CONFIG);
+    call(manager, 'c0', SEARCH);
+    await manager.close();
+    const fallback = { compressionSourceOnlyFallback: true };
+    for (const budget of [100_000, 101_000, 102_000]) await visit(path, { ...COLON_NAMES, ...fallback, compressionContextBudgetTokens: budget }, all);
+    for (const lists of [COLON_NAMES, {}]) assert.deepEqual(counts(await visit(path, { ...lists, ...fallback, compressionContextBudgetTokens: 103_000 })), [0, 3]);
+  });
+
+  /** Refuses the chunk holding the result `id` while asked for as discussion. */
+  const refusesAsDiscussion = (id: string) => (request: string): boolean => request.includes(`Result ${id} `) && request.includes(INSTRUCTION.synthesis);
+
+  it('so no merge spans it, and the store opens after a pin inside it', async () => {
+    const path = newPath();
+    const options = { mergeThreshold: 3 };
+    const { manager } = await open(path, { ...CONFIG, ...options });
+    for (const [id, name, words] of [['a', 'lessons--create', 540], ['b', SEARCH, 280], ['c', SEARCH, 280], ['d', 'lessons--create', 540]] as const) call(manager, id, name, words);
+    await manager.close();
+    const first = await visit(path, { ...options, ...COLON_NAMES }, refusesAsDiscussion('b'));
+    assert.deepEqual([first.chunks.map(([, , l1]) => l1 !== undefined), first.records], [[true, false, true], 1], 'premise: only the middle chunk was refused');
+    for (const lists of [COLON_NAMES, {}]) {
+      const copy = copyOf(path);
+      const second = await visit(copy, { ...options, ...lists }, refusesAsDiscussion('b'));
+      assert.deepEqual([second.sent, second.records, second.links], [0, 1, first.links]);
+      const pinning = await open(copy, { ...CONFIG, ...options, ...lists });
+      const b = second.chunks[1]![0].split(',');
+      pinning.manager.pinRange(b[0]!, b[1]!);
+      await pinning.manager.close();
+      assert.deepEqual((await visit(copy, { ...options, ...lists }, all)).links, first.links);
+    }
+  });
+
+  it('so no L1 spans a pin in strict kv-unified', async () => {
+    const [, strict] = FOLDING_MODES.find(([mode]) => mode === 'kv-unified')!;
+    const path = newPath();
+    const options = { ...strict, targetChunkTokens: 3000 } as KnowledgeOptions;
+    const { manager } = await open(path, { ...CONFIG, ...options });
+    call(manager, 'b', SEARCH, 1500);
+    const pinned = manager.addMessage('User', [text('Pinned')]);
+    call(manager, 'c', SEARCH, 1500);
+    manager.pinRange(pinned, pinned);
+    await manager.close();
+    const first = await visit(path, { ...options, ...COLON_NAMES }, refusesAsDiscussion('b'));
+    assert.deepEqual([first.chunks.length, first.records], [1, 1], 'premise: one chunk across the pin was refused');
+    for (let i = 0; i < 2; i++) assert.deepEqual(counts(await visit(path, options, refusesAsDiscussion('b'))), [0, 1]);
   });
 });

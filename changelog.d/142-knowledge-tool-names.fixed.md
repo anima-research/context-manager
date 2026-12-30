@@ -1,13 +1,14 @@
 - `KnowledgeStrategy` knows the names agent-framework gives tools today
   (`mcpl--`, `zulip--`, `subagent--`, `lessons--create`, `lessons--update`)
-  when it summarizes a chunk (#142). A new chunk whose tool work is all
-  research, all subagent or all lesson calls gets that kind's prompt and
-  `phaseType`. Before, it was summarized as discussion, and still is if it
-  holds messages without tool calls or results, or text beside a result. Text
-  ahead of a call in the same message goes with the call.
+  when it summarizes a chunk (#142). A new chunk it would have summarized as
+  discussion gets the research, subagent or lesson prompt and `phaseType` if
+  all its calls are of that kind.
+  - It is still summarized as discussion if it holds a message without tool
+    calls or results, text after the last call in a message, or a result whose
+    call is in another chunk. For research, any text beside a call or result
+    keeps it so too.
   - Chunk boundaries and sizes don't change, and neither do existing summaries.
-    A tool list the host sets works as before.
+    A tool list the host sets works as before. A chunk held because the
+    compression model refused it stays held.
   - The new `phaseType` also counts in the merge prompt and in the L1 budget
     split, which with `positionedRecallPairs: false` also orders the memories.
-    A chunk the compression model had refused can be tried again, since its
-    prompt changed.

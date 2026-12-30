@@ -12541,6 +12541,36 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return blocked;
   }
 
+  /**
+   * The chunk as an earlier version asked for it, where a subclass now asks
+   * for it with another prompt, or undefined. Refusal records that hold the
+   * earlier request hold the chunk still (holdOnFormerRequest).
+   */
+  protected formerRequestChunk(_chunk: Chunk): Chunk | undefined {
+    return undefined;
+  }
+
+  /**
+   * The durable quarantine that stops the chunk's former request, if any
+   * (formerRequestChunk), so a prompt changed by an upgrade alone doesn't ask
+   * again for refused work. That request is built as any other, up to the
+   * gate, which it reaches without waiting. Only a chunk with a record needs
+   * the answer, and stays held should the gate not give one.
+   */
+  private holdOnFormerRequest(
+    chunk: Chunk,
+    ctx: StrategyContext,
+    projection: Map<string, ActiveCompressionQuarantine>,
+    chunkSourceHash: string,
+  ): ActiveCompressionQuarantine | undefined {
+    let held = [...projection.values()].find((active) => active.record.chunkSourceHash === chunkSourceHash);
+    const former = held && this.formerRequestChunk(chunk);
+    if (!former) return undefined;
+    this.compressChunkOnce(former, ctx, undefined, undefined, undefined, undefined, (answer) => { held = answer; })
+      .catch((error) => this.diag.warn(`[autobiographical] chunk stays held: its former request couldn't be built (${causeText(error)})`));
+    return held;
+  }
+
   private async compressChunkOnce(
     chunk: Chunk,
     ctx: StrategyContext,
@@ -12548,6 +12578,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     onRequestStopped?: () => void,
     onJoinedWorkDiscarded?: () => void,
     onToolsDeferred?: () => void,
+    // Asks only what the quarantine gate says of the request, and ends there.
+    onGateAnswer?: (held: ActiveCompressionQuarantine | undefined) => void,
   ): Promise<void> {
     const sourceBranch = this.requireLoadedBranch('compressChunkHierarchical');
     phaseChannel.report('compress-chunk'); // liveness-watchdog phase
@@ -13344,7 +13376,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     }
     // Work an operator runs by hand (externalWork) passes a quarantine of its
     // own family: the text comes from outside, or the request isn't sent.
-    const durableActive = this.externalWork ? undefined : this.durableQuarantineFor(durableQuarantine, quarantineRecord);
+    const durableActive = this.externalWork ? undefined
+      : this.durableQuarantineFor(durableQuarantine, quarantineRecord)
+        ?? this.holdOnFormerRequest(chunk, ctx, durableQuarantine, quarantineRecord.chunkSourceHash);
+    if (onGateAnswer) {
+      onGateAnswer(durableActive);
+      return;
+    }
     if (durableActive) {
       this.compressionRefusalQuarantine = durableQuarantine;
       if (!this.warnedQuarantineSkips.has(quarantineRecord.chunkSourceHash)) {

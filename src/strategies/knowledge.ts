@@ -41,6 +41,8 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   override get plansFromFacts(): boolean { return false; }
 
   private knowledgeConfig: KnowledgeConfig;
+  /** Chunks summaryPhase gave another phase than the one they were cut as. */
+  private readonly rephased = new WeakSet<Chunk>();
 
   constructor(config: KnowledgeOptions = {}) {
     super(config);
@@ -140,7 +142,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         currentTokens,
         existingCompressed
       );
-      chunk.phaseType = this.summaryPhase(chunk, currentPhase!);
+      this.setPhase(chunk, currentPhase!);
       this.chunks.push(chunk);
       if (!chunk.compressed) this.compressionQueue.push(chunk.index);
 
@@ -227,7 +229,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         currentTokens,
         existingCompressed
       );
-      chunk.phaseType = this.summaryPhase(chunk, currentPhase);
+      this.setPhase(chunk, currentPhase);
       this.chunks.push(chunk);
       if (!chunk.compressed) this.compressionQueue.push(chunk.index);
     }
@@ -412,18 +414,30 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     return 'synthesis';
   }
 
+  private setPhase(chunk: Chunk, cutAs: PhaseType): void {
+    chunk.phaseType = this.summaryPhase(chunk, cutAs);
+    if (chunk.phaseType !== cutAs) this.rephased.add(chunk);
+  }
+
+  /** Before today's names were read, a chunk was asked for by the phase it was cut as (summaryPhase). */
+  protected override formerRequestChunk(chunk: Chunk): Chunk | undefined {
+    return this.rephased.has(chunk) ? { ...chunk, phaseType: 'synthesis' } : undefined;
+  }
+
   /**
    * The phase a chunk is summarized as, given the one it was cut as. One cut
    * as synthesis and not yet summarized gets another phase if all its tool
    * work is of that one kind, by today's names too, and it holds no
    * discussion, which the other phases' prompts could drop: a message without
-   * tool blocks, or text no call in its message follows. Text ahead of a call
-   * goes with the call, as it does in a chunk cut at the call's phase. A
-   * result whose call is in another chunk is work of unknown kind.
+   * tool blocks, or text no call in its message follows. The research prompt
+   * asks only for what was learned, so there any text beside a call or result
+   * counts; elsewhere text ahead of a call goes with the call. A result whose
+   * call is in another chunk is work of unknown kind.
    */
   private summaryPhase({ messages, compressed }: Chunk, cutAs: PhaseType): PhaseType {
     if (compressed || cutAs !== 'synthesis') return cutAs;
     let kind: PhaseType | undefined;
+    let textAheadOfCall = false;
     const calls = new Set<string>();
     for (const { content } of messages) {
       const lastCall = content.map((b) => b.type).lastIndexOf('tool_use');
@@ -436,12 +450,13 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
           calls.add(block.id);
         } else if (block.type === 'tool_result') {
           if (!calls.has(block.toolUseId)) return cutAs;
-        } else if (block.type === 'text' && i > lastCall && block.text.trim()) {
-          return cutAs;
+        } else if (block.type === 'text' && block.text.trim()) {
+          if (i > lastCall) return cutAs;
+          textAheadOfCall = true;
         }
       }
     }
-    return kind ?? cutAs;
+    return kind === undefined || (kind === 'research' && textAheadOfCall) ? cutAs : kind;
   }
 
   /** A tool's phase by the lists chunks are cut by, then by today's names for each list the host left unset. */
