@@ -209,7 +209,7 @@ describe('windowed passthrough: a sequence anchor once rows are presented', () =
     strategy.setAnchor(start);
     assert.deepEqual(slot(cm), { anchor: start });
     cm.presentRows([]);
-    assert.deepEqual(texts(await cm.compile(BIG)), [], 'the first compile converts it: no row is stored at the start or after');
+    assert.deepEqual(texts(await cm.compile(BIG)), ['b'], 'the first compile converts it: no row is stored at the start or after, so it holds the newest');
     const ordinal = strategy.getAnchorOrdinal();
     assert.equal(ordinal, cm.indexLength());
     assert.deepEqual(slot(cm), { anchor: start, ordinal, v: 2 });
@@ -284,7 +284,7 @@ describe('windowed passthrough: a failed write of the anchor', () => {
     try {
       // The compile converts the anchor; its write fails, and so does the
       // first try again.
-      assert.deepEqual(texts(await cm.compile(BIG)), []);
+      assert.deepEqual(texts(await cm.compile(BIG)), ['b'], 'no row is past the anchor, so it holds the newest');
       const ordinal = strategy.getAnchorOrdinal();
       assert.equal(ordinal, cm.indexLength());
       assert.deepEqual(slot(cm), { anchor: start }, 'setup: the conversion is unwritten');
@@ -462,7 +462,8 @@ describe('windowed passthrough: the anchor as an ordinal', () => {
     strategy.setAnchor(start);
     assert.equal(strategy.getAnchorOrdinal(), cm.indexLength(), 'no row in the window is stored at the head or after');
     assert.deepEqual(slot(cm), { anchor: start, ordinal: cm.indexLength(), v: 2 });
-    assert.deepEqual(texts(await cm.compile(BIG)), []);
+    assert.deepEqual(texts(await cm.compile(BIG)), ['b'], 'the newest row presented, until one is past the anchor');
+    assert.equal(strategy.getAnchorOrdinal(), cm.indexLength(), 'the compile leaves the anchor where it was set');
 
     // Presented after the tune-out started, they are in its window, though
     // the record has c, at least, before it.

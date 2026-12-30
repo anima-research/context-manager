@@ -71,6 +71,121 @@ function store370(cm: ContextManager): string[] {
   ];
 }
 
+describe('a windowed request always holds the newest conversation message (#427)', () => {
+  const note = (t: string): ContentBlock => ({ type: 'system_change', addSystem: [t] } as unknown as ContentBlock);
+  const HI = 'User: hi', OK = 'Claude: ok', NEW = 'User: new';
+
+  it('an anchor past the newest message: the window holds that message, and starts at the anchor again once one is stored there', async () => {
+    const path = freshPath();
+    let strategy = new WindowedPassthroughStrategy();
+    let cm = await open(strategy, path);
+    try {
+      const hi = cm.addMessage('User', [text('hi')]);
+      const ok = cm.addMessage('Claude', [text('ok')]);
+      const anchor = cm.getMessage(ok)!.sequence + 1;
+      strategy.setAnchor(anchor);
+      assert.deepEqual(shape((await cm.compile(OPEN, undefined, { dryRun: true })).messages), [OK]);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [OK]);
+      assert.deepEqual(cm.renderAsNewest([hi, ok]), [null, [text('ok')]], 'renderAsNewest renders what the compile sends');
+      assert.equal(strategy.getAnchor(), anchor, 'the compile leaves the anchor where it was set');
+      cm.addMessage('User', [text('new')]);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [NEW]);
+      cm.close();
+      strategy = new WindowedPassthroughStrategy();
+      cm = await open(strategy, path);
+      assert.equal(strategy.getAnchor(), anchor, 'and in the store');
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [NEW]);
+    } finally {
+      cm.close();
+    }
+  });
+
+  it('the message the anchor was on is removed: the window holds the newest one left', async () => {
+    const strategy = new WindowedPassthroughStrategy();
+    const cm = await open(strategy);
+    try {
+      cm.addMessage('User', [text('hi')]);
+      cm.addMessage('Claude', [text('ok')]);
+      const last = cm.addMessage('User', [text('new')]);
+      const anchor = cm.getMessage(last)!.sequence;
+      strategy.setAnchor(anchor);
+      cm.removeMessage(last);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [OK]);
+      assert.equal(strategy.getAnchor(), anchor);
+    } finally {
+      cm.close();
+    }
+  });
+
+  it('an anchor by ordinal at the index\'s end: the newest message presented, until another is', async () => {
+    const strategy = new WindowedPassthroughStrategy();
+    const cm = await open(strategy);
+    try {
+      cm.presentRows([cm.addMessage('User', [text('hi')]), cm.addMessage('Claude', [text('ok')])]);
+      const end = cm.indexLength()!;
+      strategy.setAnchorOrdinal(end);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [OK]);
+      assert.equal(strategy.getAnchorOrdinal(), end);
+      cm.presentRows([cm.addMessage('User', [text('new')])]);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [NEW]);
+    } finally {
+      cm.close();
+    }
+  });
+
+  it('a newest message that answers an earlier call goes with every message back to the call', async () => {
+    const strategy = new WindowedPassthroughStrategy();
+    const cm = await open(strategy);
+    try {
+      cm.addMessage('User', [text('hi')]);
+      cm.addMessage('Claude', [text('CALLING'), call('t1')]);
+      cm.addMessage('User', [text('meanwhile')]);
+      const last = cm.addMessage('User', [result('t1', 'FILE')]);
+      strategy.setAnchor(cm.getMessage(last)!.sequence + 1);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), ['Claude: CALLING, tool_use', 'User: meanwhile', 'User: tool_result']);
+    } finally {
+      cm.close();
+    }
+  });
+
+  it('a system change is no conversation message: one alone past the anchor goes after the newest message before it', async () => {
+    const strategy = new WindowedPassthroughStrategy();
+    const cm = await open(strategy);
+    try {
+      cm.addMessage('User', [text('hi')]);
+      const late = cm.addMessage('Harness', [note('Answer briefly.')]);
+      const anchor = cm.getMessage(late)!.sequence;
+      strategy.setAnchor(anchor);
+      assert.deepEqual(shape((await cm.compile(OPEN)).messages), [HI, 'Harness: system_change']);
+      assert.equal(strategy.getAnchor(), anchor);
+    } finally {
+      cm.close();
+    }
+  });
+
+  it('a newest message over the budget is refused, and the refusal leaves the anchor where it was', async () => {
+    const strategy = priced(new WindowedPassthroughStrategy());
+    const cm = await open(strategy);
+    try {
+      cm.addMessage('User', [text('hi')]);
+      const big = cm.addMessage('User', [text(`LONG ${'word '.repeat(2000)}`)]);
+      const anchor = cm.getMessage(big)!.sequence + 1;
+      strategy.setAnchor(anchor);
+      await assert.rejects(cm.compile(budget(1000)), (err: unknown) => {
+        assert.ok(err instanceof OverBudgetError, String(err));
+        assert.equal(err.actual, cost(strategy, big));
+        assert.deepEqual(err.clearedBy, ['newer-message']);
+        return true;
+      });
+      assert.equal(strategy.getAnchor(), anchor);
+      cm.addMessage('User', [text('new')]);
+      assert.deepEqual(shape((await cm.compile(budget(1000))).messages), [NEW], 'a newer message clears it');
+    } finally {
+      cm.close();
+    }
+  });
+});
+
 describe('passthrough strategies send no tool result without its call', () => {
   it('1. #370\'s store: at 1,200 the window starts after the result, and stays there at 1,000,000', async () => {
     const cm = await open(new WindowedPassthroughStrategy());

@@ -53,7 +53,9 @@ export interface WindowedPassthroughOptions {
    * (ContextManager.editMessage), which changes the bytes at its place,
    * a tool result stored for a call before the window's start, which moves
    * the start back to that call or earlier (see Tool pairs in the class
-   * doc), and an image the live-image
+   * doc), the newest message sent from before the anchor, which leaves once
+   * a newer one is in the window (see The newest message there), and an
+   * image the live-image
    * policy strips once it is past its limits (`maxLiveImages`,
    * `imageStripDepthTokens`, `maxLiveImageBytes`, below), which changes
    * the bytes at that image's place — and the strategy
@@ -143,7 +145,8 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * Built for side-process agents (issue #77's subconscious) whose view is a
  * merged multi-slot timeline and whose durable output is what they deliver
  * elsewhere: no memory pyramid, no compression, no coverage machinery —
- * just "everything since the anchor," with the anchor moved only in coarse
+ * just "everything since the anchor" (or from before it: see Tool pairs and
+ * The newest message, below), with the anchor moved only in coarse
  * jumps (see {@link WindowedPassthroughOptions.reAnchorFraction}) and moved
  * outward only explicitly ({@link setAnchor}, e.g. to the start of the
  * oldest active tune-out).
@@ -191,6 +194,18 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * only where every result's call is in the window, so a call and its result
  * across its cut go in or out together.
  *
+ * **The newest message.** The window always holds the newest conversation
+ * message (one that isn't a system change), with the rows back to the calls
+ * its tool results answer. Where no conversation message is at the anchor or
+ * after it (a host set it past the last row, or the rows after it were
+ * removed), the window starts at that message, before the anchor, rather
+ * than holding none, since a request needs one. The
+ * anchor isn't moved, so once a conversation message is at it or after, the
+ * window starts at the anchor again, which costs one prefix miss, and the
+ * thinking of a reply minted meanwhile, as a start moved back does. A
+ * sequence set further past the head than the next message costs that at
+ * each new message, until one is stored at it.
+ *
  * **Branch scoping.** The anchor persists in a chronicle snapshot slot, so
  * it survives restarts and follows branches like every other piece of
  * durable state. The in-memory copy is re-derived from the slot whenever
@@ -199,7 +214,7 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * switch the chronicle directly) — and a persisted value that cannot name
  * a position on the current branch (a sequence past its head, or an
  * ordinal past its window index's length) resets to 0 rather than
- * yielding an empty window.
+ * leaving the window only the newest message.
  *
  * The slot holds `{ anchor }`, the sequence, while the window is the
  * record, as it always has, and `{ anchor, ordinal, v: 2 }` once the anchor
@@ -253,7 +268,11 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
 export class WindowedPassthroughStrategy implements ContextStrategy {
   readonly name = 'windowed-passthrough';
   readonly maxMessageTokens?: number;
-  /** Renders the window raw; history before the anchor is not rendered, but for its system changes. */
+  /**
+   * Renders the window raw; history before the window's start (the anchor,
+   * or earlier: see Tool pairs and The newest message in the class doc) is
+   * not rendered, but for its system changes.
+   */
   readonly renderedForms = ['raw', 'omitted'] as const;
 
   private readonly reAnchorFraction: number;
@@ -388,7 +407,8 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * The current window start (inclusive), as a chronicle sequence. While
    * the window is the record, the window is every row stored at it or
    * after, and the rows back to the calls its tool results answer (see Tool
-   * pairs in the class doc). Once rows are presented the window starts at an ordinal
+   * pairs in the class doc), or the newest message where no
+   * conversation message is (see The newest message there). Once rows are presented the window starts at an ordinal
    * (getAnchorOrdinal), and this is the sequence it was set from: the one
    * setAnchor was given, or that of the row a re-anchor started the window
    * at.
@@ -402,7 +422,8 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * The current window start (inclusive), as an index ordinal, on a branch
    * where the manager presents rows: the window is the row at it and every
    * row presented after it, and the rows back to the calls its tool results
-   * answer (see Tool pairs in the class doc). Undefined in legacy mode, and under a context
+   * answer (see Tool pairs in the class doc), or the newest message where no
+   * conversation message is (see The newest message there). Undefined in legacy mode, and under a context
    * without a window index. A sequence anchor not converted yet is
    * converted here, as a compile converts it, and written to the slot (see
    * the class doc).
@@ -431,8 +452,10 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * The window can start before the anchor, at the call a tool result in it
    * answers (see Tool pairs in the class doc), so the anchor is no bound on
    * what is sent: a result stored after `sequence` brings in a call stored
-   * before it, and every row between. What follows is the window but for
-   * those rows.
+   * before it, and every row between. It also starts before an anchor past
+   * every conversation message, at the newest one (see The newest message
+   * there), until one is at the anchor or after it. What follows is the window
+   * but for those rows.
    *
    * While the window is the record, the window is every row stored at
    * `sequence` or after. Once the manager presents rows on the branch, the
@@ -476,7 +499,8 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * Move the window start to an index ordinal and persist it, on a branch
    * where the manager presents rows: the window is then the row at
    * `ordinal` and every row presented after it, and the rows back to the
-   * calls its tool results answer, as for setAnchor. For a host that keeps its
+   * calls its tool results answer, or the newest message where no
+   * conversation message is there, as for setAnchor. For a host that keeps its
    * places in the window by ordinal (`ContextManager.indexLength()` at a
    * tune-out's start, say). The ordinal is persisted with the sequence of
    * the first row in the window at it or after, or the store's current
@@ -574,7 +598,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   }
 
   /**
-   * Whether a row is at the window start or after: by its index ordinal on
+   * Whether a row is at the anchor or after: by its index ordinal on
    * a branch where the manager presents rows (`presented`, from
    * presentedAnchor), by its sequence while the window is the record. A row
    * the index doesn't hold, which the manager's view never lists in
@@ -594,8 +618,10 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   /**
    * Where the window starts in `messages`, the stripped view, for select
    * and renderAsNewest alike: at the first row at or after the anchor
-   * (atOrAfterAnchor), then back to the latest clean start (cleanStarts), so
-   * a tool_result it holds goes with its tool_use. The view lists rows in
+   * (atOrAfterAnchor), or at the newest conversation message where that is
+   * before it, so the window holds one, then back to the latest clean start
+   * (cleanStarts), so a tool_result it holds goes with its tool_use. The
+   * anchor itself isn't moved. The view lists rows in
    * record order while the window is the record, and in window order, the
    * order of their ordinals, once rows are presented, so the rows before the
    * anchor come first in both.
@@ -608,6 +634,9 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     const shown = this.atOrAfterAnchor(presented);
     let start = 0;
     while (start < messages.length && !shown(messages[start]!)) start++;
+    let newest = messages.length - 1;
+    while (newest >= 0 && holdsSystemChange(messages[newest]!.content)) newest--;
+    if (newest >= 0 && newest < start) start = newest;
     while (!clean[start]) start--;
     return start;
   }
@@ -664,8 +693,8 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
     const head = this.store.currentSequence();
     if (value > head) {
-      // Cannot name a position on this branch. A stale value here would make
-      // every select() return an empty window — and the next re-anchor would
+      // Cannot name a position on this branch. A stale value here would leave
+      // every select() only the newest message — and the next re-anchor would
       // persist the stale-derived value into this branch.
       this.diag.warn(
         `[windowed-passthrough] persisted anchor ${value} is past the branch head ${head} ` +
@@ -743,7 +772,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
 
     // Per-message shaping BEFORE pricing, so the window is sized on what
     // will actually be sent: the live-image policy's verdicts, decided once
-    // from the newest message down to the anchor (liveImagePolicy), so the
+    // from the newest message down to the window's start (liveImagePolicy), so the
     // window is priced without the images the strip takes out, and
     // truncation. A message the cap cuts is priced as it renders, as the
     // autobiographical strategy prices one: its price after the policy,
@@ -806,13 +835,12 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
       // Always make progress: if even the newest message exceeds the
       // target, emit just that message rather than nothing — subject to the
       // hard-budget check below. A system change is no conversation message,
-      // so that's the newest message that isn't one, if the window holds one,
+      // so that's the newest message that isn't one, if the view holds one,
       // with every message back to the latest clean start before it, so
       // every tool result goes with its call.
       if (newStart === messages.length && messages.length > 0) {
         newStart = messages.length - 1;
-        const floor = start < messages.length ? start : 0;
-        while (newStart > floor && (holdsSystemChange(messages[newStart]!.content) || !clean[newStart])) newStart--;
+        while (newStart > start && (holdsSystemChange(messages[newStart]!.content) || !clean[newStart])) newStart--;
       }
       start = newStart;
       total = 0;
@@ -834,7 +862,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     // framework can run its over-budget breaker; a dry select skips this
     // strategy refusal but not the manager's request-limit check.
     // The anchor moves only for a compile that sends, below: a refused one
-    // leaves it where the last sent window started, so the turns that fit
+    // leaves it as it was for the last sent window, so the turns that fit
     // once the caller consolidates its changes are still in the window.
     if (total > maxTokens && !opts?.dryRun) {
       const unit = messages.slice(start).filter((m) => !holdsSystemChange(m.content)).length > 1 ? ', back to the latest start that keeps every tool result with its call' : '';
@@ -907,12 +935,13 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    * applied (liveImagePolicy, stripImages), each decided from its message
    * and newer ones, with depth from the view's newest message, so they're
    * select's. A message before the window's start (the anchor, by its
-   * ordinal once rows are presented, by its sequence before, or the latest
-   * clean start before it) comes back as null, since select leaves it out,
+   * ordinal once rows are presented, by its sequence before, or an earlier
+   * start: see windowStart) comes back as null, since select leaves it out,
    * but for a system change, which
    * comes back as select sends it ahead of the window, cut as any message
    * is: a compile moves the anchor only to a message it sent, but a
-   * caller's setAnchor can move it past one just stored. Like select, it
+   * caller's setAnchor can move it past one just stored. The newest
+   * conversation message comes back whatever the anchor. Like select, it
    * first reloads the branch the store has moved to. A re-anchor the next
    * compile's budget forces isn't foreseen: it moves the anchor only past a
    * window bigger than the budget allows. A body sharded under the
@@ -954,7 +983,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
     });
   }
 
-  /** 'window' when the last committed select moved the window's start. */
+  /** 'window' when the last committed select moved the anchor. */
   takeSelectionCause(): string | undefined {
     const cause = this.pendingCause;
     this.pendingCause = undefined;
@@ -979,7 +1008,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
    *
    * That holds wherever the window starts, and the re-anchor walk reads them
    * as they are, as `renderAsNewest` does from the batch's oldest message:
-   * the window is every message from the anchor on, and each
+   * the window is every message from its start on, and each
    * verdict is decided from that message and newer ones only, its depth from
    * the newest message over the whole view and its count and bytes
    * newest-first. So a message's verdicts, and its price after them, are the

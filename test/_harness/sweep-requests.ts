@@ -140,31 +140,11 @@ function foldingRequest(view: StoreView, request: Request): Violation[] {
   ];
 }
 
-// WindowedPassthroughStrategy.select re-anchors once the window is over the budget, and keeps that anchor.
-function anchoredStart(view: StoreView): number {
-  const { store, steps } = view;
-  const room = store.budget - RESERVE;
-  let anchor = 0;
-  let start = 0;
-  for (const { turn: { callOpen, stored, storedTokens } } of steps) {
-    if (callOpen) continue;
-    start = stored.filter((r) => r.sequence < anchor).length;
-    if (sum(storedTokens.slice(start)) <= room) continue;
-    start = Math.min(startWithin(storedTokens, room * view.reAnchor), stored.length - 1);
-    anchor = stored[start]!.sequence;
-  }
-  return start;
-}
-
 function windowRequest(view: StoreView, request: Request): Violation[] {
   const { turn: { stored, storedTokens }, unitOf } = view.now;
   if (stored.length === 0) return [];
   const start = stored.findIndex((r) => partsOf(r).some((p) => shownRaw(p, request) !== 'absent'));
-  if (start < 0) {
-    // #427: the anchor stays after every message behind it is removed.
-    const isGone = view.store.mode !== 'passthrough' && anchoredStart(view) === stored.length;
-    return [{ tracker: '#457', kind: isGone ? 'nothing is sent once every message of the window is removed' : 'nothing is sent', detail: `stored: ${idsOf(stored)}` }];
-  }
+  if (start < 0) return [{ tracker: '#457', kind: 'nothing is sent', detail: `stored: ${idsOf(stored)}` }];
   const firstOf = (at: number): number => stored.indexOf(unitOf.get(stored[at]!)?.rows[0] ?? stored[at]!);
   const lost = stored.slice(start).filter((r) => partsOf(r).some((p) => shownRaw(p, request) !== 'raw'));
   const fits = view.store.mode === 'passthrough' && start > 0 && sum(storedTokens.slice(firstOf(start - 1))) <= view.store.budget - RESERVE;

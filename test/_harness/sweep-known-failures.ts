@@ -83,10 +83,6 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/kv-stable', [say(25), apart(4, 93, 21), together(1, 45, 18), say(584), together(4, 99, 3)], { budget: 1_500 }),
   },
   {
-    issue: '#427', kind: 'nothing is sent once every message of the window is removed', modes: /^windowed/,
-    shownBy: inStore('windowed-passthrough', [say(717), say(695), remove(0)], { budget: 1_500 }),
-  },
-  {
     issue: '#456', kind: 'a chunk stays raw: its request carries a refused message in the head window', modes: FOLDING,
     shownBy: inStore('autobiographical/hierarchical', [say(30, 'refused'), together(2, 56, 560), apart(2, 24, 13), together(4, 39, 16)], { head: 150 }),
   },
