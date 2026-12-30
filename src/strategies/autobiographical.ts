@@ -25517,15 +25517,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   protected cappedExtra(store: MessageStoreView, msg: StoredMessage, msgCap: number): number {
     const facts = factsOf(msg);
-    if (!facts || this.prunedForSend(store, msg) !== msg || !this.cutIsOurs()) return this.cappedForSend(store, msg, msgCap).extra;
+    if (!facts || !store.pricesByFacts || this.prunedForSend(store, msg) !== msg || !this.cutIsOurs()) return this.cappedForSend(store, msg, msgCap).extra;
     if (!(msgCap > 0) || facts.text <= msgCap) return 0;
     const calibration = store.getTokenCalibration?.() ?? 1;
-    // The store's own price is part of what the extra was worked out against, and another estimator's differs.
-    const price = store.estimateTokens(msg);
     const kept = facts.extra;
-    if (kept && kept.cap === msgCap && kept.calibration === calibration && kept.price === price) return kept.value;
+    if (kept && kept.cap === msgCap && kept.calibration === calibration) return kept.value;
     const value = this.cappedForSend(store, msg, msgCap).extra;
-    facts.extra = { cap: msgCap, calibration, price, value };
+    facts.extra = { cap: msgCap, calibration, value };
     return value;
   }
 

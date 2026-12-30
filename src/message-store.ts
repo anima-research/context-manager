@@ -1,5 +1,5 @@
 import { type Diagnostics, namespaceDiagnostics } from './diagnostics.js';
-import { decode, encode, factsOf, Handles, itemsAlikeAt, LightMessage, LightReader, measure, type PlacedStore, placesOf, TableBuilder } from './message-facts.js';
+import { decode, encode, factsOf, itemsAlikeAt, LightMessage, LightReader, measure, type PlacedStore, placesOf, TableBuilder } from './message-facts.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import type {
@@ -427,7 +427,7 @@ export class MessageStore {
       this.planned = seed.planned;
       this.lightUpTo = seed.lightUpTo;
       this.reader = seed.reader;
-      this.reader.handles.add(store);
+      this.blobManager.handles.add(store);
       recordBaselineRevision(store, this.stateId);
       this.allCache = {
         branchId: store.currentBranch().id,
@@ -451,10 +451,8 @@ export class MessageStore {
     const blobManager = this.blobManager = new BlobManager(store);
     this.planned = options.plansFromFacts ?? false;
     const { malformedLogged, log } = this;
-    const handles = new Handles(store);
-    this.reader = new LightReader(handles, (internal) =>
-      blobManager.resolveBlobs(wellFormedContent(internal.content, `message ${internal.id}`, malformedLogged, log), true,
-        (hash) => handles.use((open) => open.getBlob(hash))));
+    this.reader = new LightReader(blobManager.handles, (internal) =>
+      blobManager.resolveBlobs(wellFormedContent(internal.content, `message ${internal.id}`, malformedLogged, log)));
     recordBaselineRevision(store, this.stateId);
     this.rebuildIndex();
     this.registerHistoryIndexes();
@@ -1342,12 +1340,15 @@ export class MessageStore {
     return this.store.getStateLen(this.stateId) ?? 0;
   }
 
+  /** Whether its prices are those facts hold, the default estimator's. */
+  get pricesByFacts(): boolean { return this.tokenEstimator === defaultTokenEstimator; }
+
   /**
    * Estimate tokens for a message.
    */
   estimateTokens(message: StoredMessage): number {
-    // Facts hold the default estimator's numbers, and a merged view asks this store about others' messages.
-    const facts = this.tokenEstimator === defaultTokenEstimator ? factsOf(message) : undefined;
+    // A merged view asks this store about others' messages.
+    const facts = this.pricesByFacts ? factsOf(message) : undefined;
     if (facts) {
       if (typeof facts.tokens === 'number') return Math.round(facts.tokens * this.tokenCalibration);
       let tokens = 0;
@@ -2347,7 +2348,7 @@ export class MessageStore {
   planFromFacts(planned = false): void {
     if (planned === this.planned) return;
     this.planned = planned;
-    if (planned) return;
+    if (planned || this.lightUpTo === 0) return;
     this.allCache = null;
     this.allStoredCache = null;
     this.light = null;
@@ -2448,13 +2449,14 @@ export class MessageStore {
     const builder = new TableBuilder();
     const fresh: LightMessage[] = [];
     const end = internals.length - WHOLE_TAIL;
-    for (let i = 0; i < end; i++) {
-      if (internals[i] instanceof LightMessage) continue;
-      const light = this.lighten(internals[i]!, places[i]!, builder);
-      if (!light) continue;
-      internals[i] = light as unknown as StoredMessageInternal;
+    const whole = Array.from({ length: end }, (_, i) => i).filter((i) => !(internals[i] instanceof LightMessage));
+    // Measured as they'll be read from now on.
+    (itemsAlikeAt(store, whole.map((i) => places[i]!)) as Array<StoredMessageInternal | null>).forEach((internal, k) => {
+      const light = internal && this.lighten(internal, places[whole[k]!]!, builder);
+      if (!light) return;
+      internals[whole[k]!] = light as unknown as StoredMessageInternal;
       fresh.push(light);
-    }
+    });
     this.light = internals.filter((m) => m instanceof LightMessage) as unknown as LightMessage[];
     this.lightUpTo = end;
     this.allStoredCache = null;

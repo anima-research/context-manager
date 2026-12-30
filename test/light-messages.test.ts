@@ -175,7 +175,8 @@ describe('messages whose content stays in the store', () => {
     const strategy = () => new AutobiographicalStrategy({ hierarchical: true, adaptiveResolution: true } as never);
     const first = await ContextManager.open({ store: root, strategy: strategy() });
     const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(400, 7)]).toString('base64');
-    for (let i = 0; i < 12; i++) first.addMessage('user', [...text(`line ${i}`), { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: png } }] as never);
+    const other = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(400, 9)]).toString('base64');
+    for (let i = 0; i < 12; i++) first.addMessage('user', [...text(`line ${i}`), { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: i % 2 ? png : other } }] as never);
     await first.close();
     const view = root.view('main');
     const parent = await ContextManager.open({ store: view, strategy: strategy() });
@@ -184,7 +185,10 @@ describe('messages whose content stays in the store', () => {
     assert.ok(factsOf(all(child)[1]!), 'premise: the child has light messages');
     await parent.close();
     view.close();
-    assert.equal((all(child)[1]!.content[1] as { source: { data: string } }).source.data, png);
+    const image = (message: StoredMessage) => (message.content[1] as { source: { data: string } }).source.data;
+    assert.equal(image(child.getMessage(all(child)[1]!.id)!), png, 'a lookup reads an image nothing had read');
+    assert.equal(image(child.getMessageWindow(0, 1).messages[0]!), other);
+    assert.equal(image(all(child)[1]!), png);
     assert.ok((await child.compile({ maxTokens: 100_000, reserveForResponse: 1000 })).messages.length > 0);
     await child.close();
     root.close();
@@ -219,6 +223,15 @@ describe('messages whose content stays in the store', () => {
     await manager.close();
   });
 
+  it('another strategy on a published chronicle rereads nothing', async () => {
+    unplaceItems();
+    const manager = await filled(12);
+    const before = all(manager);
+    await manager.setStrategy(new PassthroughStrategy());
+    assert.equal(all(manager)[3], before[3]);
+    await manager.close();
+  });
+
   it('a whole number too long for JSON.parse reads as the store reads it', async () => {
     placeItems();
     const manager = await filled(8, undefined, (i) => ({ externalId: i === 2 ? 1e16 : i, note: 'id:1234567890123456789' }));
@@ -228,6 +241,12 @@ describe('messages whose content stays in the store', () => {
     const again = await open();
     assert.deepEqual(all(again)[2]!.metadata, again.getMessage(id)!.metadata);
     assert.ok(factsOf(all(again)[3]!), 'the others are light');
+    // In what a message's estimate doesn't look at, and going light in use.
+    const late = again.addMessage('user', text('late'));
+    again.editMessage(late, [{ type: 'text', text: 'late', rawItem: { id: 1e16 } }] as never);
+    for (let i = 0; i < 6; i++) { again.addMessage('user', text(`more ${i}`)); all(again); }
+    const listed = all(again).find((message) => message.id === late)!;
+    assert.deepEqual(listed.content, again.getMessage(late)!.content);
     await again.close();
   });
 
@@ -305,11 +324,12 @@ describe('messages whose content stays in the store', () => {
       extra(view: unknown, message: StoredMessage): number { return this.cappedExtra(view as never, message, 100); }
       price(manager: Manager): number { return this.cappedExtra(inner(manager) as never, all(manager)[1]!, 100); }
     }
-    const manager = await filled(8, () => text('y'.repeat(2000)));
+    // Both estimators price it alike whole, and differently once it is cut.
+    const manager = await filled(8, () => text('_'.repeat(220) + 'y'.repeat(1780)));
     assert.ok(new Default().price(manager) < 0, 'premise: the default cuts it');
     assert.equal(new Uncut().price(manager), 0);
     const { MessageStore } = await import('../src/message-store.js');
-    const other = new MessageStore(manager.getStore(), { namespace: 'other', estimator: (words: string) => words.length });
+    const other = new MessageStore(manager.getStore(), { namespace: 'other', estimator: (words: string) => Math.ceil(words.length / 2.9) });
     const priced = (message: StoredMessage) => new Default().extra(mergeMessageStoreViews(other as never, [inner(manager) as never]), message);
     const own = new Default().price(manager);
     assert.equal(priced(all(manager)[1]!), priced({ ...all(manager)[1]! }), 'another estimator has its own');

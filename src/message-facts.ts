@@ -26,8 +26,8 @@ export interface MessageFacts {
   tools?: ToolFact[];
   images?: ImageFact[];
   systemChange?: true;
-  /** The price of what the cap changes, for one cap, calibration and price of the message. */
-  extra?: { cap: number; calibration: number; price: number; value: number };
+  /** The price of what the cap changes, for one cap and calibration. */
+  extra?: { cap: number; calibration: number; value: number };
 }
 
 /** Marks an object as made from a light message. A private field, so that no copy, comparison or listing of the object sees it. */
@@ -211,7 +211,7 @@ export class Handles {
 }
 
 /** A whole number JSON.parse can't give as the store's own read does, which gives a BigInt. */
-const LONG_NUMBER = /[\[:,]-?\d{16}/;
+const LONG_NUMBER = /[\[:,]\s*-?\d{16}/;
 function holdsLongNumber(value: unknown): boolean {
   if (typeof value === 'number') return Number.isInteger(value) && !Number.isSafeInteger(value);
   return typeof value === 'object' && value !== null && Object.values(value).some(holdsLongNumber);
@@ -434,7 +434,7 @@ interface Columns {
 }
 
 /** Counts up whenever what a fact holds, or how one is measured, changes. */
-const VERSION = 5;
+const VERSION = 6;
 
 export function encode(messages: readonly LightMessage[]): string {
   const seen = new Map<string, number>();

@@ -65,6 +65,7 @@ export function filterMessageStoreView(
     },
     length: () => all().length,
     estimateTokens: (msg: StoredMessage) => view.estimateTokens(msg),
+    pricesByFacts: view.pricesByFacts,
     setTokenCalibration: view.setTokenCalibration
       ? (f: number) => view.setTokenCalibration!(f)
       : undefined,
@@ -154,6 +155,7 @@ export function mergeMessageStoreViews(
     },
     length: () => auxiliary.reduce((n, v) => n + v.length(), primary.length()),
     estimateTokens: (msg: StoredMessage) => primary.estimateTokens(msg),
+    pricesByFacts: primary.pricesByFacts,
     setTokenCalibration: primary.setTokenCalibration
       ? (f: number) => primary.setTokenCalibration!(f)
       : undefined,
