@@ -16,6 +16,9 @@
   placeholder for each replacement (#379). A picture already described as
   unsupported can get both notices. This also fixes the strategies with a
   live-image window, whose XML replay sent none of the remaining pictures.
-  There, a result that had already lost pictures reads as changed once after
-  the upgrade, in the native format too: with thinking binding enabled, that
-  can remove thinking from later replies. Compression requests are unchanged.
+  There, a split result that had already lost pictures reads as changed after
+  the upgrade, even where its native-format tool result is the same: with
+  thinking binding enabled, later replies can lose their thinking, in that
+  request and the ones after it, and `kv-unified` can stop crediting cache
+  markers from that result on until a new render is accepted. The store keeps
+  the originals. Compression requests are unchanged.
