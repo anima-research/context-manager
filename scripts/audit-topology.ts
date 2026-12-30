@@ -112,7 +112,7 @@ async function main(): Promise<void> {
         const name = { 'compression-quarantine': 'quarantined chunk', 'merge-quarantine': 'quarantined merge', hold: 'operator hold on' } as const;
         const lift = (b: (typeof s.beside)[number]): string => ({
           'compression-quarantine': `quarantine ${b.id} is cleared (clearCompressionRefusalQuarantine, a strategy method connectome-host has no command for) and the chunk compresses`,
-          'merge-quarantine': `merge ${b.id} is cleared (the strategy's clearMergeQuarantine, or a drain run with --clear-merge-quarantine=${b.id}) and runs`,
+          'merge-quarantine': `merge ${b.id} is cleared (the strategy's clearMergeQuarantine, or a drain run with --clear-merge-quarantine=${b.id}) and what it held merges`,
           hold: `the hold on ${b.id} is lifted (mergeHoldSummaryIds)`,
         })[b.kind];
         const sides: string[] = [];

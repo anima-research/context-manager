@@ -175,6 +175,49 @@ test('kv-unified presentation commits only after acceptance and survives restart
   reopened.close();
 });
 
+for (const takesUp of [false, true]) {
+  const outcome = takesUp
+    ? 'a chain that took up the store since writes the base again and reopens whole'
+    : 'the receipt reopens as a fresh chain, said, not as a store that will not open';
+  test(`once another instance has replaced its leaf base, ${outcome}`, async (t) => {
+    const errors: string[] = [];
+    const original = console.error.bind(console);
+    t.mock.method(console, 'error', (...args: unknown[]) => {
+      const line = args.map(String).join(' ');
+      if (line.includes('presentation chain')) errors.push(line);
+      else original(...args);
+    });
+    const first = strategy();
+    const manager = await ContextManager.open({ path: STORE, strategy: first });
+    const second = strategy();
+    const other = await ContextManager.open({ store: manager.getStore(), strategy: second });
+    let turn = 0;
+    const present = async (through: ContextManager, selected: AutobiographicalStrategy): Promise<void> => {
+      const id = `s${++turn}`;
+      through.addMessage('user', [{ type: 'text', text: `hello continuity ${turn}` }]);
+      await through.compile({ maxTokens: 10_000, reserveForResponse: 0 }, undefined, { kvUnifiedImmutablePrefixHash: 'immutable-v1' });
+      selected.beginKvUnifiedSubmission({ submissionId: id, requestHash: id, layoutHash: id });
+      selected.reportKvUnifiedAccepted({ submissionId: id, acceptedAt: turn, wireReceipt: wireReceiptFor(id, pendingOf(selected).markers) });
+    };
+    await present(manager, first);
+    await present(other, second);
+    const others = receipts(second).head!.receiptHash;
+    if (takesUp) (first as unknown as { takeUpStoreState(): void }).takeUpStoreState();
+    await present(manager, first);
+    const { head, leaves } = receipts(first);
+    other.close();
+    manager.close();
+
+    const reopening = strategy();
+    const reopened = await ContextManager.open({ path: STORE, strategy: reopening });
+    assert.deepEqual(receipts(reopening).head, takesUp ? head : null);
+    assert.equal(receipts(reopening).leaves.size, takesUp ? leaves.size : 0);
+    assert.equal(errors.length, takesUp ? 0 : 1, errors.join('\n'));
+    if (!takesUp) assert.ok(errors[0].includes(`leaf base is the table at receipt ${others}`), errors[0]);
+    reopened.close();
+  });
+}
+
 test('kv-unified failed submission clears single flight without committing', async () => {
   const selected = strategy();
   const manager = await ContextManager.open({ path: STORE, strategy: selected });

@@ -1,3 +1,4 @@
+import { Handles } from './message-facts.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type {
   ContentBlock,
@@ -109,7 +110,9 @@ export function blockAsStored(block: ContentBlock): ContentBlock {
  * Resolves blob references back to inline content on retrieval.
  */
 export class BlobManager {
-  constructor(private store: JsStore) {}
+  /** What blobs are read through: this store, or one that shares the manager when this is closed. */
+  readonly handles: Handles;
+  constructor(private store: JsStore) { this.handles = new Handles(store); }
 
   /**
    * Content-addressed resolve cache (2026-07-18, sonn5 OOM class).
@@ -131,7 +134,12 @@ export class BlobManager {
    * CONTEXT_MANAGER_BLOB_CACHE_BYTES; 0 disables.
    */
   private static readonly DEFAULT_RESOLVE_CACHE_BYTES = 3 * 1024 * 1024 * 1024;
-  private readonly resolveCacheMaxBytes = (() => {
+  /** Lower the cache's limit, unless the environment set one. */
+  keepAtMost(bytes: number): void {
+    if (process.env.CONTEXT_MANAGER_BLOB_CACHE_BYTES === undefined) this.resolveCacheMaxBytes = Math.min(this.resolveCacheMaxBytes, bytes);
+  }
+
+  private resolveCacheMaxBytes = (() => {
     const env = Number(process.env.CONTEXT_MANAGER_BLOB_CACHE_BYTES);
     return Number.isFinite(env) && env >= 0
       ? env
@@ -148,7 +156,7 @@ export class BlobManager {
       this.resolveCache.set(hash, hit);
       return hit;
     }
-    const buffer = this.store.getBlob(hash);
+    const buffer = this.handles.use((store) => store.getBlob(hash));
     if (!buffer) return null;
     const data = buffer.toString('base64');
     if (this.resolveCacheMaxBytes > 0) {
@@ -178,8 +186,8 @@ export class BlobManager {
   /**
    * Resolve blob references back to inline content.
    */
-  resolveBlobs(content: StoredContentBlock[]): ContentBlock[] {
-    return content.map((block) => this.resolveBlobInBlock(block));
+  resolveBlobs(content: StoredContentBlock[], keep = true): ContentBlock[] {
+    return content.map((block) => this.resolveBlobInBlock(block, keep));
   }
 
   private extractBlobFromBlock(block: ContentBlock): StoredContentBlock {
@@ -208,13 +216,14 @@ export class BlobManager {
     };
   }
 
-  private resolveBlobInBlock(block: StoredContentBlock): ContentBlock {
+  private resolveBlobInBlock(block: StoredContentBlock, keep: boolean): ContentBlock {
     if (block.type !== 'blob_ref') {
       return block as ContentBlock;
     }
 
     const { ref } = block;
-    const data = this.cachedBlobBase64(ref.hash);
+    // Measuring a whole history once would only push everything else out of the cache.
+    const data = keep ? this.cachedBlobBase64(ref.hash) : this.handles.use((store) => store.getBlob(ref.hash))?.toString('base64') ?? null;
 
     if (data === null) {
       throw new Error(`Blob not found: ${ref.hash}`);

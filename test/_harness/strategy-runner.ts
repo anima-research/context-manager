@@ -32,11 +32,13 @@ import {
   MockAdapter,
   NativeFormatter,
   type NormalizedRequest,
+  type ProviderRequest,
 } from '@animalabs/membrane';
 import { ContextManager } from '../../src/context-manager.js';
-import type { ContextStrategy } from '../../src/types/index.js';
+import { CompressionWithdrawn, isCompressionWithdrawn } from '../../src/compression-withdrawn.js';
+import type { CompileResult, ContextStrategy, MessageStoreView, StoredMessage } from '../../src/types/index.js';
 
-import type { WorkloadTurn } from './workload.js';
+import type { WorkloadStep } from './workload.js';
 
 const AGENT_SENTINEL = '[[BENCH_AGENT_TURN]]';
 export const AGENT_SYSTEM_PROMPT = `${AGENT_SENTINEL} You are a helpful assistant.`;
@@ -58,6 +60,14 @@ export interface CompressionCallRecord {
   inputMessages: unknown[];
 }
 
+/** A call as `onTurn` sees it, with the strategy's state when it was made. */
+export interface WatchedCall extends CompressionCallRecord {
+  request: ProviderRequest;
+  refused: boolean;
+  windows: Windows | null;
+  snapshot: StrategySnapshot;
+}
+
 /** Minimal projection of a `Chunk` exposing only what consumers need. */
 export interface ChunkSnapshot {
   messageIds: ReadonlyArray<string>;
@@ -73,6 +83,7 @@ export interface SummarySnapshot {
   sourceRange: { first: string; last: string };
   /** Either the new `parentId` or the legacy `mergedInto`. */
   parentId?: string;
+  content: string;
 }
 
 export interface StrategySnapshot {
@@ -80,7 +91,10 @@ export interface StrategySnapshot {
   summaries: ReadonlyArray<SummarySnapshot>;
   chunks: ReadonlyArray<ChunkSnapshot>;
   compressionQueueLength: number;
+  heldMerges: ReadonlyArray<ReadonlyArray<string>>;
 }
+
+export interface Windows { headStart: number; headEnd: number; recentStart: number }
 
 export interface TurnRecord {
   turnIndex: number;
@@ -100,6 +114,25 @@ export interface TurnRecord {
   compressionsThisTurn: CompressionCallRecord[];
 }
 
+/**
+ * A turn as `onTurn` sees it. It lists the whole store, so the harness builds
+ * it only for `onTurn` and doesn't keep it: kept, it grows with the square of
+ * the run's length.
+ */
+export interface WatchedTurn extends TurnRecord {
+  stored: ReadonlyArray<StoredMessage>;
+  storedTokens: ReadonlyArray<number>;
+  windows: Windows | null;
+  pins: ReadonlyArray<readonly [first: string, last: string]>;
+  callOpen: boolean;
+  compiled: CompileResult | null;
+  compileThrew?: unknown;
+  idleBeforeCompile: StrategySnapshot | null;
+  /** The drain hit its tick limit: neither idle nor out of calls. */
+  drainCutOff: boolean;
+  compressionsThisTurn: WatchedCall[];
+}
+
 export interface HarnessOptions {
   /**
    * Called when the strategy makes a compression call. Receives the
@@ -107,7 +140,10 @@ export interface HarnessOptions {
    * the summary text. Length controls how big the resulting L1 is; content
    * controls cache-prefix divergence (only matters for cache-stat consumers).
    */
-  compressor: (call: CompressionCallRecord) => string;
+  compressor: (call: CompressionCallRecord) => string | null;
+  callsPerStep?: number;
+  onTurn?: (turn: WatchedTurn) => void;
+  storeRoot?: string;
   /**
    * Custom system prompt for agent turns. The harness discriminates agent
    * calls from compression calls by `AGENT_SENTINEL` in the system prompt,
@@ -144,9 +180,38 @@ interface StrategyInternals {
     sourceIds: ReadonlyArray<string>;
     sourceRange: { first: string; last: string };
     parentId?: string;
+    content: string;
     mergedInto?: string;
   }>;
   compressionQueue: ReadonlyArray<number>;
+  mergeQuarantine: ReadonlyMap<string, { sourceIds: ReadonlyArray<string> }>;
+  getHeadWindowStartIndex(store: MessageStoreView): number;
+  getHeadWindowEnd(store: MessageStoreView): number;
+  getRecentWindowStart(store: MessageStoreView): number;
+}
+
+const QUIET_TICKS = 3;
+/**
+ * Ticks do no I/O, so without a limit a lane that never settles hangs the
+ * process, and no test timeout fires. A tick can also skip a chunk without a
+ * call, so the limit isn't per call. The most a sweep step took is about 130.
+ */
+const GATED_TICKS = 1_000;
+
+class SummarizerAdapter extends MockAdapter {
+  readonly refused = new WeakSet<ProviderRequest>();
+  override async complete(...args: Parameters<MockAdapter['complete']>): ReturnType<MockAdapter['complete']> {
+    const response = await super.complete(...args);
+    return this.refused.has(args[0]) ? { ...response, content: [], stopReason: 'refusal' } : response;
+  }
+}
+
+class GatedMembrane extends Membrane {
+  mayCall: () => boolean = () => true;
+  override async complete(...args: Parameters<Membrane['complete']>): ReturnType<Membrane['complete']> {
+    if (!this.mayCall()) throw new CompressionWithdrawn("this step's calls are spent");
+    return super.complete(...args);
+  }
 }
 
 function stringifySystem(sys: unknown): string {
@@ -164,7 +229,11 @@ function stringifySystem(sys: unknown): string {
   return '';
 }
 
-function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
+function queueLength(strategy: ContextStrategy): number {
+  return (strategy as unknown as Partial<StrategyInternals>).compressionQueue?.length ?? 0;
+}
+
+export function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
   // Strategy internals are protected; tests and bench both reach in via
   // a structural cast. This mirrors the access pattern in
   // test/adaptive/harness.ts.
@@ -180,32 +249,45 @@ function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
     sourceIds: [...sm.sourceIds],
     sourceRange: { ...sm.sourceRange },
     parentId: sm.parentId ?? sm.mergedInto,
+    content: sm.content,
   }));
   return {
     chunks,
     summaries,
-    compressionQueueLength: (s.compressionQueue ?? []).length,
+    compressionQueueLength: queueLength(strategy),
+    heldMerges: [...(s.mergeQuarantine?.values() ?? [])].map((record) => [...record.sourceIds]),
   };
 }
 
+const viewOf = (cm: ContextManager): MessageStoreView =>
+  (cm as unknown as { messageStore: { createView(): MessageStoreView } }).messageStore.createView();
+
+function windowsOf(strategy: ContextStrategy, view: MessageStoreView): Windows | null {
+  const s = strategy as unknown as Partial<StrategyInternals>;
+  if (!s.getHeadWindowStartIndex || !s.getHeadWindowEnd || !s.getRecentWindowStart) return null;
+  return { headStart: s.getHeadWindowStartIndex(view), headEnd: s.getHeadWindowEnd(view), recentStart: s.getRecentWindowStart(view) };
+}
+
 export async function runStrategyOnWorkload(
-  strategyFactory: () => ContextStrategy,
-  workload: WorkloadTurn[],
+  strategyFactory: (config?: Record<string, unknown>) => ContextStrategy,
+  workload: WorkloadStep[],
   opts: HarnessOptions,
 ): Promise<HarnessResult> {
   const label = opts.label ?? 'harness';
   const tmpRoot = mkdtempSync(
-    join(tmpdir(), `cm-harness-${label.replace(/[^a-z0-9]/gi, '_')}-`),
+    join(opts.storeRoot ?? tmpdir(), `cm-harness-${label.replace(/[^a-z0-9]/gi, '_')}-`),
   );
   const tmpPath = join(tmpRoot, 'store.chronicle');
 
-  const compressionCalls: CompressionCallRecord[] = [];
+  let totalCompressions = 0;
+  let callsThisTurn: CompressionCallRecord[] = [];
+  let watchedCalls: WatchedCall[] = [];
   // Current turn index so the compressor callback (invoked synchronously
   // by MockAdapter inside membrane.complete) can stamp records correctly.
   // Kept as a closure variable updated each iteration.
   let currentTurn = -1;
 
-  const adapter = new MockAdapter({
+  const adapter: SummarizerAdapter = new SummarizerAdapter({
     completeDelayMs: 0,
     responseGenerator: (req) => {
       const sysText = stringifySystem(
@@ -218,35 +300,52 @@ export async function runStrategyOnWorkload(
       const messages =
         ((req as { messages?: unknown[] }).messages as unknown[]) ?? [];
       const record: CompressionCallRecord = {
-        callIndex: compressionCalls.length + 1,
+        callIndex: ++totalCompressions,
         turnIndex: currentTurn,
         inputMessages: messages,
       };
-      compressionCalls.push(record);
-      return opts.compressor(record);
+      callsThisTurn.push(record);
+      const watched: WatchedCall | undefined = opts.onTurn && {
+        ...record,
+        request: req,
+        refused: false,
+        windows: cm && windowsOf(strategy, viewOf(cm)),
+        snapshot: snapshotStrategy(strategy),
+      };
+      if (watched) watchedCalls.push(watched);
+      const answer = opts.compressor(record);
+      if (answer !== null) return answer;
+      if (watched) watched.refused = true;
+      adapter.refused.add(req);
+      return '';
     },
   });
   const membrane = new Membrane(adapter, { formatter: new NativeFormatter() });
+  const summarizer = new GatedMembrane(adapter, { formatter: new NativeFormatter() });
 
   let cm: ContextManager | null = null;
   let compileErrors = 0;
-  const strategy = strategyFactory();
-  try {
-    cm = await ContextManager.open({
+  let strategy = strategyFactory();
+  const open = async (): Promise<ContextManager> => {
+    const manager = await ContextManager.open({
       path: tmpPath,
       strategy,
-      membrane,
+      membrane: summarizer,
     });
     // Compression defers indefinitely when history contains tool blocks
     // but no tool definitions are declared — declare the one synthetic
     // tool the workload generator emits, or nothing ever compresses.
-    cm.setToolDefinitions([
+    manager.setToolDefinitions([
       {
         name: 'fake_tool',
         description: 'synthetic workload tool',
         inputSchema: { type: 'object', properties: {} },
       },
     ]);
+    return manager;
+  };
+  try {
+    cm = await open();
 
     const perTurn: TurnRecord[] = [];
     const budget =
@@ -264,37 +363,66 @@ export async function runStrategyOnWorkload(
     for (let i = 0; i < workload.length; i++) {
       currentTurn = i;
       const turn = workload[i];
-      cm.addMessage(turn.participant, turn.content);
-
-      const compressionsBefore = compressionCalls.length;
-
-      // Drain compression work so the next compile reflects post-tick state.
-      for (let k = 0; k < maxTicks; k++) {
-        if (cm.isReady()) break;
-        await cm.tick();
+      const callsPerStep = ('callsPerStep' in turn ? turn.callsPerStep : undefined) ?? opts.callsPerStep;
+      callsThisTurn = [];
+      watchedCalls = [];
+      const made = (): number => callsThisTurn.length;
+      summarizer.mayCall = () => callsPerStep === undefined || made() < callsPerStep;
+      if ('reopen' in turn) {
+        await cm.close();
+        strategy = strategyFactory(turn.reopen);
+        cm = await open();
+      } else if ('act' in turn) {
+        await turn.act(cm);
+      } else {
+        cm.addMessage(turn.participant, turn.content);
       }
-      // One extra tick: isReady() can flip true the moment the queue empties,
-      // but a follow-up merge may still be queued. tick() is a no-op when
-      // there's nothing to do.
-      await cm.tick();
+
+      let idleBeforeCompile: StrategySnapshot | null = null;
+      let drainCutOff = false;
+
+      if (callsPerStep === undefined) {
+        // Drain compression work so the next compile reflects post-tick state.
+        for (let k = 0; k < maxTicks; k++) {
+          if (cm.isReady()) break;
+          await cm.tick();
+        }
+        // One extra tick: isReady() can flip true the moment the queue empties,
+        // but a follow-up merge may still be queued. tick() is a no-op when
+        // there's nothing to do.
+        await cm.tick();
+      } else {
+        let ticksLeft = GATED_TICKS;
+        for (let quiet = 0; made() < callsPerStep && !idleBeforeCompile && !drainCutOff;) {
+          const [before, queued] = [made(), queueLength(strategy)];
+          await cm.tick().catch((error: unknown) => { if (!isCompressionWithdrawn(error)) throw error; });
+          quiet = made() === before && queueLength(strategy) === queued ? quiet + 1 : 0;
+          if (quiet === QUIET_TICKS) idleBeforeCompile = snapshotStrategy(strategy);
+          else drainCutOff = --ticksLeft === 0 && made() < callsPerStep;
+        }
+      }
 
       let rawReq: unknown = null;
       let compileError: string | undefined;
-      try {
+      let compiled: CompileResult | null = null;
+      let compileThrew: unknown;
+      const callOpen = 'callOpen' in turn && turn.callOpen === true;
+      if (!callOpen) try {
         // The compile itself can throw (e.g. the adaptive path's
         // newest-turn-retained guard fires when the workload compiles
         // mid-tool-cycle and the trailing orphan tool_use gets trimmed).
         // Count it the same as a downstream composition failure: this
         // harness measures survival, it doesn't require every compile
         // point to be a valid inference point.
-        const compiled = await cm.compile(budget);
+        const result = await cm.compile(budget);
+        compiled = result;
 
         // Tag the last compiled message with a cache breakpoint — production
         // agent callers typically mark the last message so the entire prior
         // turn is reusable. Without it, cache analysis becomes meaningless.
         // Invariant tests don't read the cache flag but pay nothing for it.
-        const taggedMessages = compiled.messages.map((m, idx) => {
-          const isLast = idx === compiled.messages.length - 1;
+        const taggedMessages = result.messages.map((m, idx) => {
+          const isLast = idx === result.messages.length - 1;
           return isLast ? { ...m, cacheBreakpoint: true } : m;
         });
 
@@ -334,6 +462,7 @@ export async function runStrategyOnWorkload(
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        compileThrew = err;
         compileError = errMsg;
         compileErrors++;
         if (opts.verbose) {
@@ -344,15 +473,31 @@ export async function runStrategyOnWorkload(
       }
 
       const snapshot = snapshotStrategy(strategy);
-      const compressionsThisTurn = compressionCalls.slice(compressionsBefore);
-
-      perTurn.push({
+      const record: TurnRecord = {
         turnIndex: i,
         rawRequest: rawReq,
         compileError,
         snapshot,
-        compressionsThisTurn,
-      });
+        compressionsThisTurn: callsThisTurn,
+      };
+      perTurn.push(record);
+      if (opts.onTurn) {
+        const view = viewOf(cm);
+        const stored = cm.getAllMessages();
+        opts.onTurn({
+          ...record,
+          stored,
+          storedTokens: stored.map((message) => view.estimateTokens(message)),
+          windows: windowsOf(strategy, view),
+          pins: cm.listPins().map((pin) => [pin.firstMessageId, pin.lastMessageId] as const),
+          callOpen,
+          compiled,
+          compileThrew,
+          idleBeforeCompile,
+          drainCutOff,
+          compressionsThisTurn: watchedCalls,
+        });
+      }
 
       if (opts.verbose) {
         const activeSummaries = snapshot.summaries.filter(
@@ -362,14 +507,14 @@ export async function runStrategyOnWorkload(
           `  [${label}] turn ${i + 1}/${workload.length}: ` +
             `chunks=${snapshot.chunks.length}, ` +
             `summaries(active)=${activeSummaries}, ` +
-            `compressions+${compressionsThisTurn.length} (total ${compressionCalls.length})\n`,
+            `compressions+${callsThisTurn.length} (total ${totalCompressions})\n`,
         );
       }
     }
 
     return {
       perTurn,
-      totalCompressions: compressionCalls.length,
+      totalCompressions,
       compileErrors,
     };
   } finally {

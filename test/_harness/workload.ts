@@ -12,6 +12,7 @@
  */
 
 import type { ContentBlock } from '@animalabs/membrane';
+import type { ContextManager } from '../../src/context-manager.js';
 
 export interface WorkloadConfig {
   /** Number of conversation turns (each turn is one message). */
@@ -28,9 +29,16 @@ export interface WorkloadConfig {
 export interface WorkloadTurn {
   participant: 'User' | 'Claude';
   content: ContentBlock[];
+  callOpen?: boolean;
 }
 
-class RNG {
+export type WorkloadStep = { callsPerStep?: number } & (
+  | WorkloadTurn
+  | { act: (manager: ContextManager) => unknown }
+  | { reopen: Record<string, unknown> }
+);
+
+export class RNG {
   private state: number;
   constructor(seed: number) {
     this.state = (seed | 0) || 1;

@@ -15,6 +15,7 @@ const passthroughKeys = [
   'compressionSourceOnlyFallback',
   'compressionMergeSourceOnly',
   'compressionMergeSourceOnlyFallback',
+  'compressionMergeSplitFallback',
   'compressionToolProseFallback',
   'compressionSplitFallback',
   'compressionSplitPlaceholder',

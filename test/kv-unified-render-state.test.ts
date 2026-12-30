@@ -361,12 +361,28 @@ const TIES: Record<string, TieCase> = {
     premise: (w) => has(w, (b) => textOf(b).includes('[truncated')),
     what: 'a cut message',
   },
-  "a body's raw shards in the middle, the first holding an image the composite leaves out": {
-    config: { headWindowTokens: 0, recentWindowTokens: 300 },
+  "a body's raw shards in the middle, the first holding an image the composite sends": {
+    config: { headWindowTokens: 0, recentWindowTokens: 300, maxLiveImages: 2 },
     first: [['u', [text('intro')]], ['a', [text('hi')]], ['u', [image(), text(PROSE.slice(0, 80_000))]], ['a', [text(plain(1))]], ...CLOSE],
-    premise: (w) => w.some((m) => m.content.length === 1 && textOf(m.content[0]!).length >= 70_000) &&
-      !has(w, (b) => (b as { type: string }).type === 'image'),
-    what: 'a middle composite of text alone',
+    premise: (w) => w.some((m) => m.content[0]?.type === 'image' && textOf(m.content.at(-1)!).length >= 70_000),
+    what: 'a middle composite sending its image',
+  },
+  "a reply's raw shards in the middle, with thinking and a call, and its result after them": {
+    config: { headWindowTokens: 0, recentWindowTokens: 300 },
+    first: [['u', [text('intro')]], ['a', [text('hi')]],
+      ['a', [{ type: 'thinking', thinking: 'pondering', signature: 'sig' } as ContentBlock, text(PROSE.slice(0, 80_000)), call('call-1', 'q')]],
+      ['u', [result('call-1', plain(2))]], ['a', [text(plain(3))]], ...CLOSE],
+    premise: (w) => w.some((m, i) => m.content[0]?.type === 'thinking' && m.content[1]?.type === 'tool_use' &&
+      textOf(m.content.at(-1)!).length >= 70_000 && w[i + 1]?.content[0]?.type === 'tool_result'),
+    what: 'a middle composite sending its thinking and call, with the result after it',
+  },
+  "a body's raw shard in the middle whose long result the cap cuts": {
+    config: { headWindowTokens: 0, recentWindowTokens: 300, maxMessageTokens: 10_000 },
+    first: [['u', [text('intro')]], ['a', [call('call-1', 'q')]],
+      ['u', [result('call-1', PROSE.slice(0, 60_000)), text(PROSE.slice(0, 80_000))]], ['a', [text(plain(3))]], ...CLOSE],
+    premise: (w) => w.some((m, i) => m.content[0]?.type === 'tool_result' && textOf(m.content[0]!).length < 60_000 &&
+      textOf(w[i + 1]?.content.at(-1) ?? text('')).length >= 60_000),
+    what: 'a middle composite sending a cut result',
   },
   "a body's raw shards in the recent window, which the merge joins": {
     config: { headWindowTokens: 0, recentWindowTokens: 1_000_000 },
@@ -457,7 +473,6 @@ describe('with history folded', () => {
   type FoldCase = { budget: number; pin?: number; body?: boolean; premise: (ref: Cache, manager: Manager) => string | null };
   const FOLDS: Record<string, FoldCase> = {
     'a marker on a recall answer is still credited when nothing changed in place': {
-      // The first third's marker lands on a recall answer.
       budget: 2_000,
       premise: (ref) => (ref.markers.some((m) => unitOf(ref, m)?.kind === 'recall') ? null : 'a marker sits on a recall unit'),
     },
@@ -638,54 +653,65 @@ describe('with history folded', () => {
     assert.ok(found, 'premise: at some budget, a marker sits on the last recall unit');
   });
 
-  it('with the messages of the first of several recall units removed, credits no marker past it', async () => {
-    // The emission renders no pair for a summary none of whose messages remain,
-    // so the rebuild mustn't either, though later pairs share its place.
-    const { dir, strategy, manager } = await folded({}, false);
-    try {
-      const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
-      accept(strategy, one);
-      const ref = reference(strategy)!;
-      assert.deepEqual(ref.layout.units.slice(0, 2).map((unit) => unit.kind), ['recall', 'recall'], 'premise: two recall units open the layout');
-      assert.ok(ref.markers.length > 0 && ref.markers.every((m) => m.unitIndex > 1), 'premise: every marker past the first');
-      const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[]; level: number }> })
-        .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
-      assert.equal(first.level, 1, 'premise: an L1, whose sources are messages');
-      for (const id of first.sourceIds) manager.removeMessage(id);
-      add(manager, [turn(40), turn(41)]);
-      await manager.compile(at(2_000), undefined, HASH);
-      assert.equal(solveMarkers(strategy), 0, 'no marker past the removed pair is credited');
-    } finally {
-      await manager.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  // Seven answers render here. With a group of six the backup marks the
+  // first answer itself. With five, every marker is beyond it. The rebuild
+  // has to detect a missing pair even without a marker on that pair.
+  for (const mergeThreshold of [5, 6]) {
+    const placement = mergeThreshold === 6 ? 'first answer marked' : 'first answer unmarked';
+    const checkPlacement = (ref: Cache) => {
+      assert.ok(ref.markers.some(m => m.unitIndex > 1), 'premise: a marker follows the first pair');
+      assert.equal(ref.markers.some(m => m.unitIndex === 1), mergeThreshold === 6, placement);
+    };
 
-  it('with one message of a recall unit removed, still credits every marker past it', async () => {
-    // The unit renders through its other messages, with its pair unchanged.
-    const { dir, strategy, manager } = await folded({}, false);
-    try {
-      const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
-      accept(strategy, one);
-      const ref = reference(strategy)!;
-      assert.equal(ref.layout.units[0]?.kind, 'recall', 'premise: a recall unit opens the layout');
-      assert.ok(ref.markers.length > 0 && ref.markers.every((m) => m.unitIndex > 1), 'premise: every marker past it');
-      const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[] }> })
-        .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
-      assert.ok(first.sourceIds.length > 1, 'premise: it covers more than one message');
-      manager.removeMessage(first.sourceIds[1]!);
-      add(manager, [turn(40), turn(41)]);
-      const two = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
-      assert.equal(firstChange(one, two), one.length, 'premise: nothing the accepted request sent changes');
-      assert.equal(solveMarkers(strategy), ref.markers.length, 'every marker survives the check');
-      const solve = solved(strategy)!;
-      assert.ok(solve.selected && solve.cacheRelevant, 'premise: a solve that weighs the cache');
-      assert.equal(solve.selected.cacheChurn, wireChurn(one, two, ref, solve.selected.layout));
-    } finally {
-      await manager.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    it(`removing the first recall drops every marker (${placement})`, async () => {
+      // The emission renders no pair for a summary none of whose messages remain,
+      // so the rebuild mustn't either, though later pairs share its place.
+      const { dir, strategy, manager } = await folded({ mergeThreshold }, false);
+      try {
+        const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
+        accept(strategy, one);
+        const ref = reference(strategy)!;
+        assert.deepEqual(ref.layout.units.slice(0, 2).map((unit) => unit.kind), ['recall', 'recall'], 'premise: two recall units open the layout');
+        checkPlacement(ref);
+        const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[]; level: number }> })
+          .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
+        assert.equal(first.level, 1, 'premise: an L1, whose sources are messages');
+        for (const id of first.sourceIds) manager.removeMessage(id);
+        add(manager, [turn(40), turn(41)]);
+        await manager.compile(at(2_000), undefined, HASH);
+        assert.equal(solveMarkers(strategy), 0, 'no marker past the removed pair is credited');
+      } finally {
+        await manager.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it(`removing one source of the first recall keeps every marker (${placement})`, async () => {
+      // The unit renders through its other messages, with its pair unchanged.
+      const { dir, strategy, manager } = await folded({ mergeThreshold }, false);
+      try {
+        const one = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
+        accept(strategy, one);
+        const ref = reference(strategy)!;
+        assert.equal(ref.layout.units[0]?.kind, 'recall', 'premise: a recall unit opens the layout');
+        checkPlacement(ref);
+        const first = (strategy as unknown as { summaries: Array<{ id: string; sourceIds: string[] }> })
+          .summaries.find((x) => x.id === ref.layout.units[0]!.key)!;
+        assert.ok(first.sourceIds.length > 1, 'premise: it covers more than one message');
+        manager.removeMessage(first.sourceIds[1]!);
+        add(manager, [turn(40), turn(41)]);
+        const two = (await manager.compile(at(2_000), undefined, HASH)).messages as Wire[];
+        assert.equal(firstChange(one, two), one.length, 'premise: nothing the accepted request sent changes');
+        assert.equal(solveMarkers(strategy), ref.markers.length, 'every marker survives the check');
+        const solve = solved(strategy)!;
+        assert.ok(solve.selected && solve.cacheRelevant, 'premise: a solve that weighs the cache');
+        assert.equal(solve.selected.cacheChurn, wireChurn(one, two, ref, solve.selected.layout));
+      } finally {
+        await manager.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 
   it("with the reference naming a summary that no longer exists, credits the markers before it and none from it on", async () => {
     // The forest check refuses a store whose chunks point at a missing

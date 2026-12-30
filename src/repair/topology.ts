@@ -78,9 +78,10 @@ export interface RepairInputs {
    * The persisted merge queue (`autobio:mergeQueue`). The strategy loads its
    * valid entries at open and runs them in turn as it ticks, so a queued
    * entry's sources are in no run, and the summary it will write is work
-   * that fills its place (merge-runs.ts).
+   * that fills its place (merge-runs.ts), also where the record of its
+   * `refusedRun` names them.
    */
-  mergeQueue?: ReadonlyArray<{ level: number; sourceIds: string[] }> | null;
+  mergeQueue?: ReadonlyArray<{ level: number; sourceIds: string[]; refusedRun?: string }> | null;
   /**
    * The persisted merge-quarantine records (`autobio:merge-quarantine`). A
    * record holds its sources out of merges as the strategy's
@@ -89,7 +90,7 @@ export interface RepairInputs {
    * list of ids) holds nothing, as the loader leaves it out; so does a queue
    * entry whose sources aren't a list of ids.
    */
-  mergeQuarantine?: ReadonlyArray<{ key: string; level: number; sourceIds: string[]; lastOutcome?: string }> | null;
+  mergeQuarantine?: ReadonlyArray<{ key: string; level: number; sourceIds: string[]; lastOutcome?: string; narrowed?: boolean }> | null;
   /**
    * The ids of the chunk records an active compression quarantine record
    * names (the strategy's compressionQuarantineHolds, over the ids of each
@@ -404,8 +405,9 @@ function heldIn<S extends RepairSummary>(
     if (record == null || typeof record.key !== 'string' || !isIdList(record.sourceIds)) continue;
     byKey.set(record.key, record);
   }
+  const tried = new Set((inputs.mergeQueue ?? []).flatMap((merge) => merge?.refusedRun !== undefined && isIdList(merge.sourceIds) ? merge.sourceIds : []));
   for (const record of byKey.values()) {
-    if (mergeRecordHoldsIn(record, (id) => byId.get(id), parentOf, position)) for (const id of record.sourceIds) held.add(id);
+    if (mergeRecordHoldsIn(record, (id) => byId.get(id), parentOf, position)) for (const id of record.sourceIds) if (!tried.has(id)) held.add(id);
   }
   const liveL1 = new Set<string>();
   for (const r of inputs.records ?? []) if (r.summaryId && byId.has(r.summaryId)) liveL1.add(r.summaryId);
