@@ -125,6 +125,7 @@ describe('KnowledgeStrategy reads today\'s tool names', () => {
     ['blank text ahead of a search', 'research', (m) => { m.addMessage('Claude', [text(' \n'), use('c0', SEARCH)]); m.addMessage('User', [result('c0')]); }],
     ['text ahead of a subagent call', 'subagent', (m) => { m.addMessage('Claude', [text('I will split this up.'), use('c0', 'subagent--spawn')]); m.addMessage('User', [result('c0')]); }],
     ['text ahead of a lesson call', 'lesson', (m) => { m.addMessage('Claude', [text('Worth keeping.'), use('c0', 'lessons--create')]); m.addMessage('User', [result('c0')]); }],
+    ['a decision after a subagent call in its message', 'synthesis', (m) => { m.addMessage('Claude', [use('c0', 'subagent--spawn'), text(DECISION)]); m.addMessage('User', [result('c0')]); }],
     ['a decision beside a subagent\'s result', 'synthesis', (m) => { m.addMessage('Claude', [use('c0', 'subagent--spawn')]); m.addMessage('User', [result('c0'), text(DECISION)]); }],
     ['calls by both their old and new names', 'research', (m) => { m.addMessage('Claude', [use('c0', 'mcpl:search')]); m.addMessage('Claude', [use('c1', SEARCH)]); m.addMessage('User', [result('c0'), result('c1')]); }],
     ['calls of two kinds', 'synthesis', (m) => { call(m, 'c0', SEARCH); call(m, 'c1', 'subagent--spawn'); }],
@@ -297,8 +298,14 @@ describe('KnowledgeStrategy leaves a chunk held that was refused before #142', (
     call(manager, 'c0', SEARCH);
     await manager.close();
     const fallback = { compressionSourceOnlyFallback: true };
-    for (const budget of [100_000, 101_000, 102_000]) await visit(path, { ...COLON_NAMES, ...fallback, compressionContextBudgetTokens: budget }, all);
-    for (const lists of [COLON_NAMES, {}]) assert.deepEqual(counts(await visit(path, { ...lists, ...fallback, compressionContextBudgetTokens: 103_000 })), [0, 3]);
+    const at = (budget: number) => ({ ...fallback, compressionContextBudgetTokens: budget });
+    for (const budget of [100_000, 101_000]) await visit(path, { ...COLON_NAMES, ...at(budget) }, all);
+    // One more try makes three, under whichever prompt.
+    const upgraded = copyOf(path);
+    assert.deepEqual(counts(await visit(upgraded, at(102_000), all)), [2, 3]);
+    assert.deepEqual(counts(await visit(upgraded, at(103_000), all)), [0, 3]);
+    await visit(path, { ...COLON_NAMES, ...at(102_000) }, all);
+    for (const lists of [COLON_NAMES, {}]) assert.deepEqual(counts(await visit(path, { ...lists, ...at(103_000) })), [0, 3]);
   });
 
   /** Refuses the chunk holding the result `id` while asked for as discussion. */

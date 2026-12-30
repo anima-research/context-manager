@@ -4,9 +4,9 @@
   discussion gets the research, subagent or lesson prompt and `phaseType` if
   all its calls are of that kind.
   - It is still summarized as discussion if it holds a message without tool
-    calls or results, text after the last call in a message, or a result whose
-    call is in another chunk. For research, any text beside a call or result
-    keeps it so too.
+    calls or results, text that no call in its message follows, or a result
+    whose call is in another chunk. For research, any text beside a call or
+    result keeps it so too.
   - Chunk boundaries and sizes don't change, and neither do existing summaries.
     A tool list the host sets works as before. A chunk held because the
     compression model refused it stays held.
