@@ -143,6 +143,11 @@ as a repair fallback: it can waive holds while leaving inspection unreadable.
   With source-only fallback enabled, changes to prompts, tools, model or other
   request inputs can make today's hash differ: multiple historical regimes can
   report true even though the gate would count only today's matching regime.
+  One exception: where `KnowledgeStrategy` gives a chunk another prompt because
+  it knows a tool's current name, the gate checks the request with the former
+  prompt too. A hold on either stops the attempt, and the records of both
+  regimes count together toward the cap, each once, so no single
+  `sameRegimeRecords` shows how near the cap such a chunk is.
   Do not present true as proof that a waiver changes today's cap. Neither field
   establishes future eligibility (exact-key/family holds can also apply).
 

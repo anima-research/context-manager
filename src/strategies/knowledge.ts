@@ -17,8 +17,9 @@ const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
 
 // The names agent-framework gives the same tools today. Where the host set no
 // list of its own they decide what a new chunk is summarized as (summaryPhase),
-// but not where chunks end: chunks are cut again on every open, and a store
-// whose chunks no longer match its summaries can fail to open (#566).
+// but not where chunks end: chunks are cut again on every open, and other cuts
+// would no longer match the summaries a store holds. Cutting by these names
+// waits for #566 (a chunk across a pin or reset head in strict kv-unified).
 const CURRENT_RESEARCH_PREFIXES = ['mcpl--', 'zulip--'];
 const CURRENT_SUBAGENT_PREFIXES = ['subagent--'];
 const CURRENT_LESSON_NAMES = ['lessons--create', 'lessons--update'];

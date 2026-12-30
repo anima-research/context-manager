@@ -4,11 +4,12 @@
   discussion gets the research, subagent or lesson prompt and `phaseType` if
   all its calls are of that kind.
   - It is still summarized as discussion if it holds a message without tool
-    calls or results, text that no call in its message follows, or a result
-    whose call is in another chunk. For research, any text beside a call or
-    result keeps it so too.
+    calls or results, nonblank text that no call in its message follows, or a
+    result whose call isn't ahead of it in the chunk. For research, any nonblank
+    text beside a call or result keeps it so too.
   - Chunk boundaries and sizes don't change, and neither do existing summaries.
-    A tool list the host sets works as before. A chunk held because the
-    compression model refused it stays held.
-  - The new `phaseType` also counts in the merge prompt and in the L1 budget
-    split, which with `positionedRecallPairs: false` also orders the memories.
+    A tool list the host sets works as before. The upgrade alone doesn't ask
+    again for a chunk held because the compression model refused it.
+  - The new `phaseType` also counts in the L2 merge prompt and, without adaptive
+    resolution, in the L1 budget split, which with `positionedRecallPairs: false`
+    also orders the memories.
