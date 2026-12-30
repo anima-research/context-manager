@@ -186,6 +186,88 @@ describe("a recall pair counts as the message cap leaves it", () => {
   });
 });
 
+describe("a summary whose text is replaced costs what its new text does", () => {
+  const TOKENS = 300;
+  const TIGHT = { maxTokens: 900, reserveForResponse: 0 }; // the adaptive modes fold to fit
+  const responseContent = [{ type: 'thinking', thinking: '', signature: 'c2ln' }, text('a short memory')] as ContentBlock[];
+
+  for (const [mode, options] of MODES) {
+    it(`${mode}: an edit that keeps the token count drops the reasoning's price, warm, dry and reopened`, async (t) => {
+      const warnings: string[] = [];
+      t.mock.method(console, 'warn', (...args: unknown[]) => { warnings.push(args.join(' ')); });
+      const settings = { ...options, recentWindowTokens: 8 };
+      const messages = Array.from({ length: 7 }, (_, i): Message => [i % 2 ? 'Claude' : 'User', [text(`turn ${i}, ${'about the mill and the river beside it '.repeat(20)}`)]]);
+      const first = await open(settings, messages);
+      const { manager, strategy, ids, path, price } = first;
+      strategy.seed('L1-1', 1, ids.slice(0, 6), 'a short memory', TOKENS, { responseContent });
+      const hidden = TOKENS - price(responseContent);
+      assert.ok(hidden > 100, 'premise: the provider counted reasoning the estimate does not see');
+      const before = await manager.compile(TIGHT);
+      assert.ok(sentText(before).includes('a short memory'), 'premise: the summary is sent');
+      assert.equal(before.renderStats!.total.tokens, first.sent(before) + hidden, 'premise: with the reasoning, whose price is now remembered');
+
+      const edit = manager.editSummaryText('L1-1', 'abc'.repeat(TOKENS), { by: 'test' }, { apply: true });
+      assert.deepEqual([edit.tokens, edit.droppedResponseBlocks], [TOKENS, 2], 'premise: the same token count, and the reasoning gone');
+      const live = await manager.compile(TIGHT);
+      const dry = await manager.compile(TIGHT, undefined, { dryRun: true });
+      for (const compiled of [live, dry]) assertCountsWhatIsSent(compiled.renderStats!, first.sent(compiled));
+
+      if (mode === 'hierarchical') { // the adaptive plan still reads the remembered price, as before (#459)
+        const free = await manager.compile(TIGHT, undefined, { requestOverhead: {}, requestLimitTokens: 10_000 });
+        const { selectedTokens } = free.renderStats!.request!;
+        const requestLimitTokens = Math.max(selectedTokens!, first.sent(free));
+        assert.ok(first.sent(free) + hidden > requestLimitTokens, 'premise: the removed reasoning would take it past the limit');
+        await manager.compile(TIGHT, undefined, { requestOverhead: {}, requestLimitTokens });
+        assert.deepEqual(warnings.filter((line) => line.includes('past its limit')), []);
+      }
+      manager.close();
+
+      const again = await open(settings, [], path);
+      const reopened = await again.manager.compile(TIGHT);
+      assert.deepEqual(reopened.messages.map((m) => m.content), live.messages.map((m) => m.content), 'the same request, whatever its cache markers');
+      assertCountsWhatIsSent(reopened.renderStats!, again.sent(reopened));
+      again.manager.close();
+    });
+  }
+});
+
+describe("[plan-vs-actual] warns when the selection overruns the plan, not when the repair adds to it", () => {
+  const linesOf = (t: { mock: { method: typeof import('node:test').mock.method } }, level: 'warn' | 'error'): string[] => {
+    const lines: string[] = [];
+    t.mock.method(console, level, (...args: unknown[]) => { if (String(args[0]).startsWith('[plan-vs-actual]')) lines.push(args.join(' ')); });
+    return lines;
+  };
+
+  for (const [mode, options] of ADAPTIVE) {
+    it(`${mode}: a stub the repair adds shows in the line, which isn't a warning`, async (t) => {
+      const [warned, logged] = [linesOf(t, 'warn'), linesOf(t, 'error')];
+      const { manager } = await open(options, UNANSWERED);
+      await manager.compile(BUDGET, undefined, { dryRun: true });
+      for (let turn = 0; turn < 3; turn++) await manager.compile(BUDGET);
+      const { delta, planned } = manager.getRenderStats()!.planVsActual!;
+      assert.ok(delta > planned * 0.02, `premise: the stub weighs ${delta} beside a plan of ${planned}`);
+      assert.deepEqual(warned, []);
+      assert.equal(logged.length, 4);
+      for (const line of logged) assert.ok(line.includes(` delta=+${delta} `), line);
+      manager.close();
+    });
+
+    it(`${mode}: a selection past the plan is a warning, though the repair drops more than that`, async (t) => {
+      const warned = linesOf(t, 'warn');
+      const { manager, strategy } = await open(options, LOST_RESULT);
+      const inner = strategy as unknown as { rsEnd(selected?: number): RenderStats | null; _plannedTokens: number | null };
+      const rsEnd = inner.rsEnd.bind(strategy);
+      let selected = 0;
+      inner.rsEnd = (count) => { selected = count!; inner._plannedTokens = Math.floor(count! * 0.95); return rsEnd(count); };
+      const { planVsActual } = (await manager.compile(BUDGET)).renderStats!;
+      assert.ok(planVsActual!.delta < 0, 'premise: the finished request is below the plan');
+      assert.equal(warned.length, 1);
+      assert.match(warned[0]!, new RegExp(`emitter overran the plan; it selected ${selected},`));
+      manager.close();
+    });
+  }
+});
+
 describe("the request limit and calibration go on reading the selection's count (#459)", () => {
   const requestOverhead = { system: 'You are a resident.' };
   const selectedOf = ({ manager, price }: Awaited<ReturnType<typeof open>>): number =>
@@ -227,7 +309,7 @@ describe("the request limit and calibration go on reading the selection's count 
       assert.equal(past().length, 0, 'a dry compile sends nothing');
       for (let turn = 0; turn < 3; turn++) await manager.compile(BUDGET, undefined, limited);
       assert.equal(past().length, 1);
-      assert.match(past()[0]!, /estimated at 44 tokens, 1 past its limit of 43, .* finished window is 44, .* as selected, 29\. .* 0 are stubs/);
+      assert.match(past()[0]!, /estimated at 44 tokens, 1 past its limit of 43, .* finished window is 44, including 0 for stubs .* checked 29 selected \+ 0 for stubs = 29\./);
       t.mock.timers.tick(60 * 60_000);
       await manager.compile(BUDGET, undefined, { requestOverhead: {}, requestLimitTokens: 44 });
       assert.equal(past().length, 1, 'a request at its limit is not past it');
@@ -236,6 +318,29 @@ describe("the request limit and calibration go on reading the selection's count 
       manager.close();
     });
   }
+
+  it('flat-profile: the warning adds the stubs to the window the strategy checked', async (t) => {
+    const warnings: string[] = [];
+    t.mock.method(console, 'warn', (...args: unknown[]) => { warnings.push(args.join(' ')); });
+    const { manager } = await open({ adaptiveResolution: true }, [['User', [text('hello')]]]);
+    const budget = { maxTokens: 100_000, reserveForResponse: 17 };
+    const hello = (await manager.compile(budget, undefined, { requestOverhead })).renderStats!;
+    (manager.getStrategy() as SeedableStrategy).reportRealInputTokens(hello.total.tokens + hello.request!.overheadTokens, requestOverhead);
+    for (const [participant, content] of [
+      ['Claude', [call('a'), call('b')]], ['User', [text('now?')]], ['User', [result('a', 'ok')]], ['User', [text('go')]],
+    ] satisfies Message[]) manager.addMessage(participant, content);
+    const { request, total } = (await manager.compile(budget, undefined, { requestOverhead, requestLimitTokens: 10_000 })).renderStats!;
+    const checked = request!.selectedTokens! + request!.stubTokens!;
+    assert.ok(request!.stubTokens! > 0 && total.tokens > checked, `premise: a stub, and a finished window of ${total.tokens} past the ${checked} checked`);
+    const least = checked + request!.overheadTokens + 17;
+    await assert.rejects(manager.compile(budget, undefined, { requestOverhead, requestLimitTokens: least - 1 }), { name: 'OverBudgetError' });
+    await manager.compile(budget, undefined, { requestOverhead, requestLimitTokens: least });
+    const [line, ...more] = warnings.filter((w) => w.includes('past its limit'));
+    assert.equal(more.length, 0);
+    assert.ok(line!.includes(`finished window is ${total.tokens}, including ${request!.stubTokens} for stubs`), line);
+    assert.ok(line!.includes(`checked ${request!.selectedTokens} selected + ${request!.stubTokens} for stubs = ${checked}.`), line);
+    manager.close();
+  });
 
   for (const [mode, options] of ADAPTIVE) {
     it(`${mode}: a sample is compared with the window as selected, so the limit's check stays in the provider's units`, async () => {

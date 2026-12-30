@@ -8,8 +8,12 @@
   total.
   - `request.stubTokens` is now part of `total`. A host that adds the two has
     to use `total` alone.
-  - The request limit still counts the window as selected, plus the stubs, and
-    refuses the requests it did before. That count is now in the stats, as
-    `request.selectedTokens`. When a request goes out though its new total is
-    past the limit, the manager logs a warning, at most once an hour.
+  - The request limit refuses the requests it did before. It still counts the
+    window as selected, which the stats now give as `request.selectedTokens`,
+    and adds the stubs, `request.stubTokens`. That doesn't guarantee that the
+    finished request fits. For that, add the overhead, the message injections
+    and the reply's reserve to `total.tokens`. When a live request is past the
+    limit by that sum, the manager logs a warning, at most once an hour.
+  - A host that compares `total` with a cap of its own may decide differently
+    than before.
   - Calibration still compares a provider count with the window as selected.

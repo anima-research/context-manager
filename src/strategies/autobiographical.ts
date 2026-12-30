@@ -12170,8 +12170,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * with the call it answers, and a recall pair under its summary's level. A
    * combined pair is shared out between the summaries its answer holds, by
    * what each costs there, as the cap left it. An answer whose carriers the
-   * provider measured keeps that measurement over their estimate
-   * (recallAnswerCost).
+   * provider measured keeps that measurement over their estimate. It's priced
+   * as the summary stands (priceRecallAnswer), not from recallAnswerCost's
+   * memo: editSummaryText drops the carriers, and an edit that leaves the
+   * token count as it was leaves the memo's price too, which the selection
+   * goes on using.
    *
    * Returns the count it replaces, the selection's own. The request limit's
    * check and calibration still read that one (#459).
@@ -12192,7 +12195,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const cut = this._cutAnswers.get(entry.summaries);
         const held = entry.summaries.map(({ id, level }, i) => {
           const summary = this.summaryById(id);
-          const { estimate, cost } = summary ? this.recallAnswerCost(summary) : { estimate: 0, cost: 0 };
+          const { estimate, cost } = summary ? this.priceRecallAnswer(summary) : { estimate: 0, cost: 0 };
           const measuredExtra = cost - estimate;
           return { level, measuredExtra, cost: cut ? this.estimateTokens(cut[i]!) + measuredExtra : cost };
         });
@@ -12294,9 +12297,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ...(this._lastFoldDiff ? { foldDiff: this._lastFoldDiff } : {}),
         ...(floor ? { floorTokens: floor.floorTokens, hardBudget: floor.hardBudget, queuedReliefTokens: queuedRelief } : {}),
       };
-      // Loud only when the request overruns the plan. Under-spend is harmless
-      // slack.
-      const loud = delta > 0 && Math.abs(pct) >= 2;
+      // Loud only when the selection itself overran the plan. What the pairing
+      // repair adds afterwards is expected, and comes back on every compile
+      // that holds the same calls, so it shows in `delta` alone.
+      const emitted = selected ?? actual;
+      const loud = planned > 0 && ((emitted - planned) / planned) * 100 >= 2;
       const line =
         `[plan-vs-actual] planned=${planned} actual=${actual} delta=${delta >= 0 ? '+' : ''}${delta}` +
         ` (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%) budgetMet=${m?.budgetMet} exhausted=${m?.exhausted}` +
@@ -12306,7 +12311,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         (changePenalty > 0 ? ` changePenalty=${changePenalty}` : '') +
         (floor ? ` floor=${floor.floorTokens} hardBudget=${floor.hardBudget} queuedRelief=${queuedRelief}` : '') +
         (dryRun ? ' dryRun=true' : '');
-      if (loud) this.diag.warn(`${line} — the finished request overran the plan`);
+      if (loud) this.diag.warn(`${line} — emitter overran the plan; it selected ${emitted}, and the recent window pays for the overrun`);
       else this.diag.error(line);
     }
     r.calibration = {
@@ -21057,6 +21062,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const key = JSON.stringify([s.id, s.tokens, recallEnvelope, carrierPolicy, calibration]);
     const cached = this._answerCostCache.get(key);
     if (cached !== undefined) return cached;
+    const priced = this.priceRecallAnswer(s);
+    this._answerCostCache.set(key, priced);
+    return priced;
+  }
+
+  /** What recallAnswerCost memoizes, priced from the summary as it stands. */
+  private priceRecallAnswer(s: SummaryEntry): { estimate: number; cost: number } {
     const estimate = this.estimateTokens(this.liveWindowAnswerContent(s));
     // When responseContent exists, `tokens` is normally the provider's exact
     // output-token count for those same replayed blocks (thinking carriers +
@@ -21073,12 +21085,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Mica-2026-07-26 wedge from the other side — so the stripped render's
     // estimate stands alone.
     const cost =
-      carrierPolicy === 'full' && s.responseContent && Number.isFinite(s.tokens) && s.tokens > 0
+      this.liveCarrierPolicy() === 'full' && s.responseContent && Number.isFinite(s.tokens) && s.tokens > 0
         ? Math.max(s.tokens, estimate)
         : estimate;
-    const priced = { estimate, cost };
-    this._answerCostCache.set(key, priced);
-    return priced;
+    return { estimate, cost };
   }
 
   /** The true render cost of a summary's recall pair: the question it asks,

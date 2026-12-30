@@ -926,7 +926,8 @@ export interface SelectOptions {
    * a block, scaled by the ceiling over the multiplier. The stock
    * strategies refuse with `OverBudgetError` if the limit leaves the
    * window no room. An AutobiographicalStrategy's window counts here as
-   * selected (`selectedTokens` in `RenderStats.request`), not as `total`:
+   * selected (`selectedTokens` in `RenderStats.request`, to which the check
+   * adds `stubTokens`), not as `total`:
    * a request that only the repair's other changes take past the limit is
    * sent, with a warning in the log at most once an hour.
    * It needs `requestOverhead`: one given without it, or one that isn't a
@@ -1491,9 +1492,9 @@ export interface RenderStats {
    * a limit where the pairing repair added tool-result stubs, is their price,
    * which `total` includes. `selectedTokens`, present under a limit from the
    * autobiographical strategies, is the window as the select counted it,
-   * before that repair, and is what the limit is checked against, with the
-   * stubs. `total` can be larger or smaller. A request whose `total` alone
-   * takes it past the limit is sent.
+   * before that repair, so without the stubs. The limit is checked against
+   * the two together. `total` can be larger or smaller than their sum. A
+   * request whose `total` alone takes it past the limit is sent.
    */
   request?: { overheadTokens: number; injectedTokens: number; limitTokens?: number; allowanceTokens?: number; selectedTokens?: number; stubTokens?: number };
 
