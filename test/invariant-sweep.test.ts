@@ -69,6 +69,15 @@ describe('invariant sweep over generated stores', () => {
     assert.deepEqual(await run(), await run());
   });
 
+  it('a result is not taken for a cut one when both images in it are stripped', async () => {
+    const store = inStore('windowed-passthrough', [
+      { op: 'file', type: 'generated_image', bytes: 3_000, besideImage: true }, { op: 'image', tokens: 100 },
+    ], { liveImages: 1 });
+    const { found, turns } = await runStore(store);
+    assert.equal(JSON.stringify((turns.at(-1)!.rawRequest as { messages: unknown }).messages).split('[image not shown').length, 3, 'premise: both images were stripped');
+    assert.deepEqual(found.filter((f) => f.tracker === '#457'), []);
+  });
+
   for (const { issue, kind, modes, shownBy } of KNOWN_FAILURES) {
     it(`known failure, ${issue}: ${kind} (${modes.source})`, async () => {
       const { found } = await runStore(shownBy);

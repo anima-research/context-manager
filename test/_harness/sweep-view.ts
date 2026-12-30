@@ -25,7 +25,7 @@ const blocksOf = (message: unknown): Block[] => {
   return typeof content === 'string' ? [{ type: 'text', text: content }] : content;
 };
 const textOf = (content: unknown): string =>
-  typeof content === 'string' ? content : Array.isArray(content) ? (content as Block[]).map((b) => b.text ?? '').join('\n') : '';
+  typeof content === 'string' ? content : Array.isArray(content) ? (content as Block[]).flatMap((b) => b.text ?? []).join('\n') : '';
 
 // The turn before the asked part, in src/strategies/autobiographical.ts.
 const ASKED = 'You will soon form a new memory';
