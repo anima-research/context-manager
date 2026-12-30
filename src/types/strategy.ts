@@ -3542,13 +3542,13 @@ export type PhaseType = 'research' | 'synthesis' | 'lesson' | 'subagent';
  */
 export interface KnowledgeConfig extends AutobiographicalConfig {
   /** Tool name prefixes that indicate research/retrieval activity.
-   *  Default: ['mcpl:', 'zulip:'] */
+   *  Default: ['mcpl--', 'zulip--', 'mcpl:', 'zulip:'] */
   researchToolPrefixes?: string[];
   /** Tool name prefixes that indicate subagent coordination.
-   *  Default: ['subagent:'] */
+   *  Default: ['subagent--', 'subagent:'] */
   subagentToolPrefixes?: string[];
   /** Exact tool names that indicate lesson capture.
-   *  Default: ['lessons:create', 'lessons:update'] */
+   *  Default: ['lessons--create', 'lessons--update', 'lessons:create', 'lessons:update'] */
   lessonToolNames?: string[];
 
   /** Max chunk tokens for research phases (default: 2x targetChunkTokens) */

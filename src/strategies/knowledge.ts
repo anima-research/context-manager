@@ -11,9 +11,12 @@ import { AutobiographicalStrategy, type Chunk } from './autobiographical.js';
 import type { ConfigLayer } from '../config-provenance.js';
 import { systemChangePositions } from '../system-changes.js';
 
-const DEFAULT_RESEARCH_PREFIXES = ['mcpl:', 'zulip:'];
-const DEFAULT_SUBAGENT_PREFIXES = ['subagent:'];
-const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
+// agent-framework names a tool `<module>--<tool>`, and an MCPL server's
+// `mcpl--<server>--<tool>` unless its toolPrefix says otherwise. The colon
+// forms are the older names, which old stores still hold.
+const DEFAULT_RESEARCH_PREFIXES = ['mcpl--', 'zulip--', 'mcpl:', 'zulip:'];
+const DEFAULT_SUBAGENT_PREFIXES = ['subagent--', 'subagent:'];
+const DEFAULT_LESSON_NAMES = ['lessons--create', 'lessons--update', 'lessons:create', 'lessons:update'];
 
 /**
  * Domain-aware compression strategy for knowledge extraction workflows.
@@ -158,6 +161,13 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       const summaryChanges = previous !== undefined
         && coveredBy.get(previous.id) !== coveredBy.get(msg.id)
         && !(this.hasToolUse(previous) && this.hasToolResult(msg));
+      // Nor does a phase or size boundary cut a summary's span: the tool names
+      // or limits may have changed since it was written. Its chunk would no
+      // longer match it, so the load audit could refuse the store, and its
+      // messages would go out raw beside it until tick dropped the pieces.
+      const insideSummary = previous !== undefined
+        && coveredBy.has(msg.id)
+        && coveredBy.get(previous.id) === coveredBy.get(msg.id);
       if (previous && (changeBefore || summaryChanges)) {
         // The compressible stream skips a system change, which stays raw. A
         // chunk across it would summarize both sides as one, rendered at its
@@ -200,6 +210,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       const shouldClose =
         currentChunk.length >= 2 &&
         (phaseChanged || sizeExceeded) &&
+        !insideSummary &&
         !this.lastMessageContainsToolUse(currentChunk);
 
       if (shouldClose) closeAt(i);

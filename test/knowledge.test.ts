@@ -1041,7 +1041,7 @@ describe('KnowledgeStrategy defaults and options', () => {
     });
   }
 
-  it('merges adjacent L1s after a size recut removes one chunk link', async () => {
+  it('keeps each L1\'s chunk whole under a new size limit, and merges adjacent L1s after a pin removes one chunk link', async () => {
     cleanup();
     const config = {
       headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
@@ -1054,9 +1054,10 @@ describe('KnowledgeStrategy defaults and options', () => {
       strategy: new KnowledgeStrategy({ ...config, maxSynthesisChunkTokens: 5000, mergeThreshold: 99 }),
     });
     let l1Ids: string[];
+    let dialogue: string[];
     try {
       first.setToolDefinitions(tools);
-      const dialogue = Array.from({ length: 4 }, (_, i) =>
+      dialogue = Array.from({ length: 4 }, (_, i) =>
         first.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: 'Dialogue ' + 'word '.repeat(60) }]));
       const call = first.addMessage('Claude', [{ type: 'tool_use', id: 'search', name: 'mcpl:search', input: {} }]);
       const result = first.addMessage('User', [{ type: 'tool_result', toolUseId: 'search', content: 'Result ' + 'word '.repeat(60) }]);
@@ -1075,7 +1076,11 @@ describe('KnowledgeStrategy defaults and options', () => {
       reopened.setToolDefinitions(tools);
       await reopened.compile();
       assert.deepStrictEqual(getStrategyState(strategy).chunks.map((c) => [c.messages.length, c.summaryId]),
-        [[2, undefined], [2, undefined], [2, l1Ids[1]]], 'premise: only the research L1 still matches a chunk');
+        [[4, l1Ids[0]], [2, l1Ids[1]]], 'the new limit cuts no chunk inside a summary');
+      reopened.pinRange(dialogue[1]!, dialogue[1]!);
+      await reopened.compile();
+      assert.deepStrictEqual(getStrategyState(strategy).chunks.map((c) => [c.messages.length, c.summaryId]),
+        [[3, undefined], [2, l1Ids[1]]], 'premise: only the research L1 still matches a chunk');
       await settle(reopened);
       assert.deepStrictEqual(reopened.getSummariesInRange({ level: 2 }).map((s) => s.sourceIds), [l1Ids]);
     } finally {
