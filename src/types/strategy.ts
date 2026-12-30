@@ -3468,7 +3468,7 @@ export function getSummaryParentId(s: SummaryEntry): string | undefined {
  *   information the agent wants to keep; semantically identical to a
  *   single-message pin, distinguished by metadata for tooling.
  *
- * With `AutobiographicalStrategy`, either kind made on one half of a tool
+ * With `AutobiographicalStrategy`, either kind made raw on one half of a tool
  * call and its result is stored with a wider first and last id, over both
  * (`toolPairSpan`), so a document mark can span several messages.
  */

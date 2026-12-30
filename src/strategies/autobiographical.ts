@@ -2416,7 +2416,7 @@ function cycleParts(content: ContentBlock[]): ContentBlock[][] {
 }
 
 const TOP_LEVEL_IMAGES = Symbol('top-level images');
-/** How many messages after its call pairing repair still finds a result (`lookAheadEnd`), and so how far a new pin follows a pair. */
+/** How many sent messages after its call pairing repair still finds a result (`lookAheadEnd`), and so how far a new pin follows a pair. */
 const PAIRING_REACH = 7;
 /** Which of its message's image groups a block's images belong to, for the
  *  verdicts postStripEstimates keeps: a tool result's are its call's, and a
@@ -4341,7 +4341,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Anywhere else the range is raw. Where bounds are read and pins overlap at
    * a message, the bound `ProtectedRange` names holds it
    * (`resolvedPinBounds`), which can compress a message a raw pin covers.
-   * Given `store`, as the manager gives it, a pin that would cover only one
+   * Given `store`, as the manager gives it, a raw pin that would cover only one
    * half of a tool call and its result is stored wider, to cover both
    * (`toolPairSpan`). Returns the pin id; `listPins` shows the stored span.
    */
@@ -4350,7 +4350,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const id = `pin-${this.pinIdCounter++}`;
     this.pins.push({
       id,
-      ...this.toolPairSpan(id, firstMessageId, lastMessageId, store),
+      ...this.toolPairSpan(id, firstMessageId, lastMessageId, opts, store),
       kind: 'pin',
       name: opts?.name,
       created: Date.now(),
@@ -4379,7 +4379,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const id = `pin-${this.pinIdCounter++}`;
     this.pins.push({
       id,
-      ...this.toolPairSpan(id, messageId, messageId, store),
+      ...this.toolPairSpan(id, messageId, messageId, opts, store),
       kind: 'document',
       name: opts?.name,
       created: Date.now(),
@@ -4423,22 +4423,29 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * and the other halves of their calls and results in turn. Three things
    * keep that short:
    *  - a half more than PAIRING_REACH messages from its other half isn't
-   *    followed, since pairing repair can't bring the two together anyway;
+   *    followed: with every message between them raw, pairing repair doesn't
+   *    reach that far;
    *  - the span grows by at most PAIRING_REACH messages at each end;
    *  - it doesn't grow over a message locked with `lockChunk`, whose lock a
    *    pin would override or, under kv-unified, contradict.
    * A message stored in parts counts as one under adaptive resolution, as
    * for every reader of pins (`pinPositions`). A half left uncovered, or not
    * stored yet, is logged.
+   *
+   * A pin with a level above 0 is stored as named where the solver reads it:
+   * a level takes a raw pin's place, so over more messages it could fold one
+   * that another pin keeps raw.
    */
   private toolPairSpan(
     pinId: string,
     firstMessageId: MessageId,
     lastMessageId: MessageId,
+    opts: PinLevelOptions | undefined,
     store: MessageStoreView | undefined,
   ): { firstMessageId: MessageId; lastMessageId: MessageId } {
     const named = { firstMessageId, lastMessageId };
     if (!store || !this.pinsWholeToolPairs) return named;
+    if (this.readsPinBounds() && (opts?.level ?? opts?.maxLevel ?? 0) > 0) return named;
     const messages = store.getAll();
     const a = messages.findIndex((m) => m.id === firstMessageId);
     const b = lastMessageId === firstMessageId ? a : messages.findIndex((m) => m.id === lastMessageId);

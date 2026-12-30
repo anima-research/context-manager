@@ -4233,7 +4233,7 @@ export class ContextManager {
    * `ProtectedRange` names holds it, which can compress a message a raw pin
    * covers.
    *
-   * With `AutobiographicalStrategy`, a pin that would cover only one half of a
+   * With `AutobiographicalStrategy`, a raw pin that would cover only one half of a
    * tool call and its result is stored as a wider range that covers both, and
    * the messages between them, where the two are at most 7 messages apart.
    * `KnowledgeStrategy` stores it as named. Returns the new pin id; `listPins`

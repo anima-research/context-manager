@@ -132,15 +132,35 @@ describe('a pin on one half of a tool call and its result covers both', () => {
     });
   });
 
-  it('a pin with a level covers both halves at that level', async () => {
-    await using({ ...ADAPTIVE, foldingStrategy: 'kv-stable' }, async (f) => {
-      f.add(text('start'), call('a'), result('a'), text('end'));
-      f.pin(2, 2, { maxLevel: 1 });
-      f.cm.pinAtLevel(f.ids[1]!, f.ids[1]!, 2);
-      assert.deepEqual(f.cm.listPins().map((p) => [p.level, p.maxLevel]), [[undefined, 1], [2, undefined]]);
-      assert.deepEqual(f.spans(), [[1, 2], [1, 2]]);
+  for (const [mode, config] of FOLDING_MODES) {
+    const reads = mode.startsWith('kv-');
+    it(`${mode}: a pin with a level ${reads ? 'is stored as named, since the solver reads it' : 'covers both halves, since it keeps them raw here'}`, async () => {
+      await using(config, async (f) => {
+        f.add(text('start'), call('a'), result('a'), text('end'));
+        f.pin(2, 2, { maxLevel: 1 });
+        f.cm.markDocument(f.ids[2]!, { level: 1 });
+        f.cm.pinAtLevel(f.ids[2]!, f.ids[2]!, 0);
+        f.pin(2, 2, { maxLevel: 0 });
+        const bounded = reads ? [2, 2] : [1, 2];
+        assert.deepEqual(f.spans(), [bounded, bounded, [1, 2], [1, 2]]);
+        assert.deepEqual(f.cm.listPins().map((p) => [p.level, p.maxLevel]), [[undefined, 1], [1, undefined], [0, undefined], [undefined, 0]]);
+      });
     });
-  });
+  }
+
+  for (const [mode, config] of FOLDING_MODES.filter(([name]) => name.startsWith('kv-'))) {
+    it(`${mode}: a level mark on one result doesn't fold another result of the same message that is pinned raw`, async () => {
+      for (const rawFirst of [true, false]) {
+        await using(config, async (f) => {
+          f.add(...[0, 1, 2, 3].map((i) => text(`early${i}`, 150)), call('a', 'b'), result('a'), result('b'));
+          const marks = [() => f.pin(5), () => f.cm.markDocument(f.ids[6]!, { level: 1 })];
+          for (const mark of rawFirst ? marks : marks.reverse()) mark();
+          await f.later();
+          assert.equal((await f.answered()).a, true, `raw pin ${rawFirst ? 'first' : 'last'}`);
+        });
+      }
+    });
+  }
 
   it('covers every result of a message\'s calls, whichever message is pinned', async () => {
     await using(ADAPTIVE, async (f) => {
@@ -162,7 +182,7 @@ describe('a pin on one half of a tool call and its result covers both', () => {
     });
   });
 
-  it('follows a result up to 7 messages from its call, as far as a compile brings the two together, and logs one further away', async (t) => {
+  it('follows a result up to 7 messages from its call, as far as one range over both sends it, and logs one further away', async (t) => {
     const logged = warnings(t);
     for (const distance of [7, 8]) {
       for (const half of ['call', 'result']) {
@@ -172,7 +192,7 @@ describe('a pin on one half of a tool call and its result covers both', () => {
           f.pin(at);
           assert.deepEqual(f.spans(), distance === 7 ? [[1, 8]] : [[at, at]], `${half}, ${distance}`);
           assert.equal(logged.splice(0).filter((l) => HALF.test(l)).length, distance === 7 ? 0 : 1, `${half}, ${distance}`);
-          // Pinning both by hand at 8 doesn't send the result either.
+          // One range over both, pinned by hand, doesn't send the result at 8 either.
           f.cm.unpin(f.cm.listPins()[0]!.id);
           f.pin(1, 1 + distance);
           await f.later();
