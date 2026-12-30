@@ -768,10 +768,8 @@ describe("the adaptive strip applies the estimate's verdicts", () => {
       const body = (b as { content?: unknown }).content;
       return [typeof body === 'string' ? body : ((body as Array<{ type: string; text?: string }>).find((p) => p.type === 'text')?.text ?? '')];
     });
-    /** The text the repair leaves where it moved a message's only result, which no estimate prices. */
-    const movedText = store.estimateTokens({ content: [{ type: 'text', text: '[tool result moved during context repair]' }] } as unknown as StoredMessage);
     cm.close();
-    return { sent, total: stats.total.tokens, planned: stats.planVsActual?.planned, actual: stats.planVsActual?.actual, live, results, movedText };
+    return { sent, total: stats.total.tokens, planned: stats.planVsActual?.planned, actual: stats.planVsActual?.actual, live, results };
   }
   function* imagesOf(content: ContentBlock[]): Generator<ContentBlock> {
     for (const b of content) {
@@ -869,8 +867,7 @@ describe("the adaptive strip applies the estimate's verdicts", () => {
       ['Claude', [{ type: 'text', text: 'done' }]],
     ]);
     assert.deepEqual(r.live.filter((data) => data !== '').sort(), ['FFFF', 'SSSS'], 'both rounds\' images go out live, within the limit of two');
-    // Everything is priced but the text the repair leaves in the first result's place.
-    assert.equal(r.total + r.movedText, r.sent, `render stats ${r.total} and the repair's text ${r.movedText}, sent ${r.sent}`);
+    assert.equal(r.total, r.sent, `render stats ${r.total}, sent ${r.sent}, the text the repair leaves in the first result's place included`);
   });
 
   it("sends no image live on another's verdict where two results for one call id share a message and the repair moves one", async () => {
@@ -916,7 +913,6 @@ describe("the adaptive strip applies the estimate's verdicts", () => {
       ['Claude', [{ type: 'text', text: 'done' }]],
     ]);
     assert.deepEqual(r.live, ['OOOO', '', 'AAAA', '', ''], 'premise: result a moved beside result b; both images live');
-    // Everything is priced but the text the repair leaves in result a's place.
-    assert.equal(r.total + r.movedText, r.sent, `render stats ${r.total} and the repair's text ${r.movedText}, sent ${r.sent}`);
+    assert.equal(r.total, r.sent, `render stats ${r.total}, sent ${r.sent}, the text the repair leaves in result a's place included`);
   });
 });

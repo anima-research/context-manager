@@ -86,6 +86,11 @@ function requestTokens(stats: RenderStats, reserve = BUDGET.reserveForResponse):
   return stats.total.tokens + stats.request!.injectedTokens + stats.request!.overheadTokens + reserve;
 }
 
+/** What the pairing repair's stubs in a request cost. */
+const stubsPrice = (messages: ReadonlyArray<{ content: ContentBlock[] }>): number => messages.flatMap((m) => m.content)
+  .filter((b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result' && String(b.content).startsWith('[this call\'s result isn\'t shown'))
+  .reduce((sum, b) => sum + jsonTokenEstimator(b.content as string), 0);
+
 const strip = (s: RenderStats) => ({ ...s, planVsActual: s.planVsActual && { ...s.planVsActual, compileMs: 0, solveMs: 0 } });
 
 /** What a compile without a limit sends, on a twin store. */
@@ -487,7 +492,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
       const stubs = open.messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_result' && (b as { toolUseId: string }).toolUseId === 'x1');
       assert.equal(stubs.length, 1, 'premise: the repair stubs the unanswered call');
       const stubPrice = jsonTokenEstimator((stubs[0] as { content: string }).content);
-      const top = requestTokens(open.renderStats!);
+      const top = requestTokens(open.renderStats!) - stubPrice;
       await assert.rejects(cm.compile(BUDGET, undefined, { requestOverhead: OVERHEAD, requestLimitTokens: top, dryRun: true }), (e: Error) => {
         assert.equal(e.name, 'OverBudgetError', e.message);
         assert.ok(e.message.startsWith('The tool-result stubs the pairing repair added'), `the select refused it for the stubs: ${e.message}`);
@@ -510,7 +515,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
         assert.equal(refused.moves, 0);
         assert.equal(refused.producedCount, 0);
       }
-      assert.ok(requestTokens(fits.renderStats!) + stubPrice <= top + stubPrice, 'and the request with it is within the limit');
+      assert.equal(requestTokens(fits.renderStats!), top + stubPrice, 'and the request, which counts it, is at the limit');
       cm.close();
     });
   }
@@ -523,7 +528,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
       cm.addMessage('Claude', [{ type: 'text', text: 'Let me look.' }, { type: 'tool_use', id: 'x1', name: 'look', input: {} }] as ContentBlock[]);
       cm.addMessage('User', [{ type: 'text', text: 'And what did you see?' }]);
       const open = await cm.compile(budget, undefined, { requestOverhead: OVERHEAD, dryRun: true });
-      const options = { requestOverhead: OVERHEAD, requestLimitTokens: requestTokens(open.renderStats!) };
+      const options = { requestOverhead: OVERHEAD, requestLimitTokens: requestTokens(open.renderStats!) - stubsPrice(open.messages) };
       let attempt = 0;
       let forceFirstOver = false;
       // The middle sends a message at the plan's price for it, so the discount
@@ -548,7 +553,8 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
       const control = await cm.compile(budget, undefined, { ...options, dryRun: true });
       assert.equal(attempt, 2, 'premise: a fitting first plan triggers a stub-room retry');
       assert.ok(control.renderStats!.request!.stubTokens! > 0, 'the fitting retry still emits stubs');
-      assert.ok(requestTokens(control.renderStats!) + control.renderStats!.request!.stubTokens! <= options.requestLimitTokens,
+      const { selectedTokens, stubTokens, overheadTokens, injectedTokens } = control.renderStats!.request!;
+      assert.ok(selectedTokens! + stubTokens! + overheadTokens + injectedTokens + budget.reserveForResponse <= options.requestLimitTokens,
         'premise: the discounted retry fits including stubs');
       attempt = 0;
       forceFirstOver = true;
@@ -576,7 +582,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
       cm.addMessage('Claude', [{ type: 'text', text: 'Nothing yet.' }]);
       cm.addMessage('User', [{ type: 'text', text: 'Look again.' }]);
       const open = await cm.compile(budget, undefined, { requestOverhead: OVERHEAD, dryRun: true });
-      const limit = requestTokens(open.renderStats!);
+      const limit = requestTokens(open.renderStats!) - stubsPrice(open.messages);
       let discountEmission = false;
       const emitter = strategy as unknown as { estimateTokens(content: ContentBlock[]): number };
       const originalEstimate = emitter.estimateTokens;
@@ -643,7 +649,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
       .filter((b) => b.type === 'tool_result' && /^[om]\d+$/.test((b as { toolUseId: string }).toolUseId));
     const open = await cm.compile(BUDGET, undefined, { requestOverhead: OVERHEAD, dryRun: true });
     const before = sentStubs(open.messages);
-    const top = requestTokens(open.renderStats!);
+    const top = requestTokens(open.renderStats!) - stubsPrice(open.messages);
     const allowance = top - BUDGET.reserveForResponse - open.renderStats!.request!.overheadTokens - open.renderStats!.request!.injectedTokens;
     assert.ok(before.length >= 20, `premise: the repair stubs many calls (${before.length})`);
     const room = await cm.compile(BUDGET, undefined, { requestOverhead: OVERHEAD, requestLimitTokens: top, dryRun: true });
@@ -652,7 +658,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
     assert.ok(room.renderStats!.request!.allowanceTokens! < allowance, 'the second select ran with the stubs\' price reserved');
     assert.ok(after.length < before.length, `it folded away some unanswered calls (${after.length} of ${before.length} stubs)`);
     assert.equal(room.renderStats!.request!.stubTokens, price, 'and the stubs it sends are priced, not the first select\'s');
-    assert.ok(requestTokens(room.renderStats!) + price <= top, `the request with them, ${requestTokens(room.renderStats!) + price}, is within ${top}`);
+    assert.ok(requestTokens(room.renderStats!) <= top, `the request with them, ${requestTokens(room.renderStats!)}, is within ${top}`);
     const picks: Array<ReturnType<Picker['run']>> = [];
     const originalRun = Picker.prototype.run;
     t.mock.method(Picker.prototype, 'run', function (this: Picker, inputs: PickerInputs, budget: FoldingBudget) {
@@ -675,7 +681,7 @@ describe('a request limit (SelectOptions.requestLimitTokens)', () => {
   it('refuses a select that trims the newest turn for that turn, not for stubs the limit leaves no room for (adaptive)', async () => {
     const { cm } = await seededAt('newest-trimmed', 1, {}, 60, true);
     const open = await cm.compile(BUDGET, undefined, { requestOverhead: OVERHEAD, dryRun: true });
-    const top = requestTokens(open.renderStats!);
+    const top = requestTokens(open.renderStats!) - stubsPrice(open.messages);
     const allowance = top - BUDGET.reserveForResponse - open.renderStats!.request!.overheadTokens - open.renderStats!.request!.injectedTokens;
     const room = await cm.compile(BUDGET, undefined, { requestOverhead: OVERHEAD, requestLimitTokens: top, dryRun: true });
     assert.ok(room.renderStats!.request!.allowanceTokens! < allowance, 'premise: at this limit the stubs take the first select past it');

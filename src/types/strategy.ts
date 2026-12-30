@@ -925,7 +925,10 @@ export interface SelectOptions {
    * to the ceiling the request can pass the limit by up to half a token
    * a block, scaled by the ceiling over the multiplier. The stock
    * strategies refuse with `OverBudgetError` if the limit leaves the
-   * window no room.
+   * window no room. An AutobiographicalStrategy's window counts here as
+   * selected (`selectedTokens` in `RenderStats.request`), not as `total`:
+   * a request that only the repair's other changes take past the limit is
+   * sent, with a warning in the log at most once an hour.
    * It needs `requestOverhead`: one given without it, or one that isn't a
    * positive finite number, is refused with a `TypeError` before anything is
    * selected. After selection, `ContextManager.compile` checks the estimated
@@ -951,9 +954,11 @@ export class NoFoldPlanToPreviewError extends Error {
  * the rendered entries. Mirrors the diagnostics `OverBudgetError` would carry.
  */
 export interface PreviewResult {
-  /** Rendered token total the layout would occupy. A preview a request
-   *  limit refused before planning, for want of room, gives what the request
-   *  holds besides the window instead. */
+  /** The plan's token total, before the pairing repair changes the entries,
+   *  so it can differ from what a compile sends: read `stats.total` for
+   *  that (`render: true`). A preview a request limit refused before
+   *  planning, for want of room, gives what the request holds besides the
+   *  window instead. */
   finalTokens: number;
   /** Hard budget the preview ran against; for that refusal, the limit. */
   budgetTokens: number;
@@ -1386,14 +1391,13 @@ export interface CalibrationReset {
 }
 
 /**
- * Per-render observability stats from a strategy, recorded by a compile as it
- * emits each entry: any compile's from its `CompileResult.renderStats`, the
+ * Per-render observability stats from a strategy, recorded by a compile from the
+ * entries it sends: any compile's from its `CompileResult.renderStats`, the
  * last live compile's from `getRenderStats()`, a preview's from
  * `previewContext(..., { render: true })`. Counts and token sums for head / tail / summaries /
  * pending work, suitable for TUIs and dashboards that want to display "how
- * much of the context is folded vs raw" at a glance. Token sums use the
- * strategy's own estimates so they line up with the numbers `select()` uses
- * for budget math.
+ * much of the context is folded vs raw" at a glance. Token sums price what
+ * is sent, with the strategy's own estimates.
  */
 export interface RenderStats {
   head: { messages: number; tokens: number };
@@ -1413,10 +1417,13 @@ export interface RenderStats {
   };
   pending: { chunks: number; merges: number };
   /**
-   * Sum across all buckets — the rendered context's size as the selection
-   * priced it: the adaptive selection prices each message after the image
-   * strip, and the hierarchical one counts an image the strip replaces at its
-   * full price. A summary is a Q/A pair, so it counts as 2 messages here.
+   * Sum across all buckets: the price of the context as it is sent, taken
+   * once the pairing repair, the image strip and the message cap have done
+   * their work. So a tool result the repair leaves out isn't in it, and a
+   * stub it adds, a stripped image's placeholder and a cut summary count as
+   * sent. The message counts are the selection's: a message counts as one
+   * though the repair left all of it out, and an entry the repair added
+   * doesn't. A summary is a Q/A pair, so it counts as 2 messages here.
    */
   total: { messages: number; tokens: number };
 
@@ -1482,17 +1489,20 @@ export interface RenderStats {
    * select kept it at, and less the price of the first select's stubs where
    * a second select reserved room for them. `stubTokens`, present only under
    * a limit where the pairing repair added tool-result stubs, is their price,
-   * which `total` doesn't count; the limit counts them.
+   * which `total` includes. `selectedTokens`, present under a limit from the
+   * autobiographical strategies, is the window as the select counted it,
+   * before that repair, and is what the limit is checked against, with the
+   * stubs. `total` can be larger or smaller. A request whose `total` alone
+   * takes it past the limit is sent.
    */
-  request?: { overheadTokens: number; injectedTokens: number; limitTokens?: number; allowanceTokens?: number; stubTokens?: number };
+  request?: { overheadTokens: number; injectedTokens: number; limitTokens?: number; allowanceTokens?: number; selectedTokens?: number; stubTokens?: number };
 
   /**
-   * Planner/emitter reconciliation for this compile. `planned` is the picker's
-   * projection after folding; `actual` is what the emitter committed. A
-   * persistent positive `delta` means the emitter spends in units the planner
-   * doesn't model, and the overrun lands on whatever renders last — the recent
-   * window — which is how tail eviction becomes reachable despite the picker
-   * reporting `budgetMet`. Absent when no picker ran (hierarchical path).
+   * The plan against the request for this compile. `planned` is the picker's
+   * projection after folding; `actual` is `total.tokens`, the price of the
+   * finished entries. `delta` is what the plan doesn't foresee: calls and
+   * results the pairing repair leaves out or stubs, and a summary the message
+   * cap cuts. Absent when no picker ran (hierarchical path).
    */
   planVsActual?: {
     planned: number;

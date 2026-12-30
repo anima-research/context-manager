@@ -171,9 +171,9 @@ export interface ContextInjection {
 export interface PlanVsActual {
   /** Picker's projected total after folding. */
   planned: number;
-  /** Tokens the emitter actually committed. */
+  /** The finished entries' price, `RenderStats.total.tokens`. */
   actual: number;
-  /** actual - planned; positive means the emitter overran the plan. */
+  /** actual - planned; positive means the request overran the plan. */
   delta: number;
   budgetMet: boolean;
   exhausted: boolean;
@@ -258,15 +258,15 @@ export interface CompileResult {
   firstChanged?: number | null;
 
   /**
-   * This compile's render stats, as its select tallied them while emitting
-   * entries: the same accounting `getRenderStats()` gives a live compile.
-   * They describe the selection rather than the exact request: injections
-   * merged in afterwards aren't counted in its buckets or `total` (`request`
-   * prices them when the compile is given the request's overhead), an entry
-   * that mixes tool calls and results counts once though the compile splits
-   * it into several messages,
-   * and the select's last structural passes, which can trim an orphaned tool
-   * call or add a stub tool result, aren't counted either. A live compile's
+   * This compile's render stats: the same accounting `getRenderStats()`
+   * gives a live compile. The tokens are estimates of the entries as the
+   * select finished them, with the tool calls its pairing repair dropped left
+   * out and the stubs it added counted, not the provider's count of the
+   * request. Injections merged in afterwards aren't in its buckets or `total`
+   * (`request` prices them when the compile is given the request's overhead),
+   * thinking the manager leaves out afterwards still is, and an entry that
+   * mixes tool calls and results counts as one message though the compile
+   * splits it into several. A live compile's
    * are the object `ContextManager.getRenderStats()` then returns, so treat
    * them as read-only. A dry compile's
    * (`dryRun`) are its own, which `getRenderStats()` never returns, so a host
