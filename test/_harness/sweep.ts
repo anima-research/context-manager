@@ -97,7 +97,7 @@ export function generateStore(seed: number, mode: string): SweepStore {
   return withExtras(seed, { mode, head: often(0.5) ? 0 : 150, budget, calls: 1 + below(3), sourceOnlyFallback: often(0.5), ops });
 }
 
-/** Drawn apart from the ops above, so a seed keeps the messages it had before these. */
+/** Drawn apart from the ops above, so a seed keeps those. Its messages can differ: an extra shifts who speaks, how words and calls are numbered, and what a pin or a removal reaches. */
 function withExtras(seed: number, store: SweepStore): SweepStore {
   const rng = new RNG(seed * 184_989);
   const below = (n: number): number => Math.floor(rng.next() * n);
