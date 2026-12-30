@@ -248,6 +248,13 @@ export interface ContextStrategy {
    * says so; absent or false, a binding compile's select gets none.
    */
   readsThinkingStanding?(): boolean;
+  /**
+   * Whether it plans a long history from what is measured of each message
+   * (message-facts.ts) and reads content only of the few it sends or
+   * summarizes. For one that says so, a store that can leaves content where
+   * it is until it's read; any other gets every message whole in memory.
+   */
+  readonly plansFromFacts?: boolean;
   /** Strategy name for identification */
   readonly name: string;
 

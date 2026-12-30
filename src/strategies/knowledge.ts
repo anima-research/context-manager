@@ -29,6 +29,8 @@ const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
  */
 export class KnowledgeStrategy extends AutobiographicalStrategy {
   readonly name = 'knowledge' as const;
+  /** It sorts every message by its content. */
+  override get plansFromFacts(): boolean { return false; }
 
   private knowledgeConfig: KnowledgeConfig;
 
