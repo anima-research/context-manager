@@ -26,9 +26,9 @@
   - Refused means a refusal by the model, or a policy block or safety error
     of its provider. The summaries of a merge that failed otherwise, or was
     refused only with history in its request, stay in the requests, and so
-    does one held with `mergeHoldSummaryIds`. A model that a policy block
-    came from isn't sent the merge again, so a merge blocked with no
-    `compressionFallbackModel` to go to stays in them too.
+    does one held with `mergeHoldSummaryIds`. A policy block ends the attempts
+    on the model it came from. If it comes before the summaries are tried
+    alone and there is no `compressionFallbackModel`, they stay in too.
   - A summary is left out until it merges, is gone, or the record is cleared,
     also where its group can no longer merge as it stands, as after a host
     deletes a message under it. So such a record now stays until none of its
