@@ -120,7 +120,7 @@ import type { MessageId } from '../types/message.js';
 import type { CarrierPolicy, IngressChunkResult } from '../types/strategy.js';
 import { type Diagnostics, namespaceDiagnostics } from '../diagnostics.js';
 import { holdsSystemChange, isSystemChange } from '../system-changes.js';
-import { factsOf, type ImageFact, messageHoldsSystemChange, staticSalience, systemChangePositions, textOnlyTokens } from '../message-facts.js';
+import { factsOf, type ImageFact, itemsAt, messageHoldsSystemChange, type PlacedStore, placesOf, staticSalience, systemChangePositions, textOnlyTokens } from '../message-facts.js';
 import { storedJson } from '../stored-json.js';
 
 /** A persisted reset record is trusted only if it has the expected shape. */
@@ -2476,6 +2476,7 @@ export interface StrandedSummary {
  */
 export class AutobiographicalStrategy implements ResettableStrategy {
   readonly name: string = 'autobiographical';
+  get plansFromFacts(): boolean { return true; }
   /** History renders raw, through summaries, or (uncovered) not at all. */
   readonly renderedForms: ReadonlyArray<'raw' | 'summary' | 'omitted'> = ['raw', 'summary', 'omitted'];
   /** Why the last committed select changed resolutions (takeSelectionCause). */
@@ -4866,20 +4867,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * megabytes on a long-lived resident, and one merge looked at it four times. Otherwise the list
    * as stored. Callers must not mutate what it returns.
    */
-  private storedSummaries(): unknown {
-    const store = this.store as (JsStore & {
-      getStateItemPlaces?(id: string): Buffer | null; getItemsAtPlaces(places: number[]): Buffer; stateHeadOffset(id: string): number | null;
-    }) | undefined | null;
-    if (!store) return undefined;
-    const buffer = typeof store.getStateItemPlaces === 'function' ? store.getStateItemPlaces(this.summariesStateId) : null;
-    if (!buffer) return store.getStateJson(this.summariesStateId);
-    const places = Array.from(new BigUint64Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.length)), Number);
+  private storedSummaries(read = (): unknown => this.store?.getStateJson(this.summariesStateId)): unknown {
+    const store = this.store as (JsStore & PlacedStore) | undefined | null;
+    const places = store && placesOf(store, this.summariesStateId);
+    if (!places) return read();
     const had = this._storedSummaries?.store === store ? this._storedSummaries.byPlace : new Map<number, unknown>();
     const missing = places.filter((place) => !had.has(place));
     for (let i = 0; i < missing.length; i += 200) {
       const part = missing.slice(i, i + 200);
-      const items = JSON.parse(store.getItemsAtPlaces(part).toString('utf8')) as unknown[];
-      items.forEach((item, k) => had.set(part[k]!, withoutTexts(item, () => JSON.parse(store.getItemsAtPlaces([part[k]!]).toString('utf8'))[0])));
+      itemsAt(store, part).forEach((item, k) => had.set(part[k]!, withoutTexts(item, () => itemsAt(store, [part[k]!])[0] as Record<string, unknown>)));
     }
     // What is no longer in the list isn't kept, so that branches and edits don't pile up.
     const byPlace = had.size > places.length + 1000 ? new Map(places.map((place) => [place, had.get(place)])) : had;
@@ -4891,7 +4887,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private findExactL1(chunkIdKey: string): SummaryEntry | undefined {
     const held = this.heldExactL1(chunkIdKey);
     if (held) return held;
-    const persisted = this.storedSummaries();
+    const persisted = this.storedSummaries(() => this.readPersistedSummariesShared());
     if (!Array.isArray(persisted)) return undefined;
     const written = (persisted as Array<SummaryEntry | null>).some(
       (summary) => summary?.level === 1 && isIdList(summary.sourceIds) && summary.sourceIds.join(':') === chunkIdKey,
@@ -24871,6 +24867,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (next !== block) (content ??= msg.content.slice())[i] = next;
     }
     const sent = content ? { ...msg, content: releaseEditedRawForms(msg.content, content) } : msg;
+    // The pruned form is kept with its message. Of one whose content is in the store it has blocks of
+    // its own, since a block that is kept keeps everything it was read with, what was pruned included.
+    if (content && factsOf(msg)) sent.content = sent.content.map((block) => (msg.content.includes(block) ? { ...block } : block));
     // A message with no tool call to measure and nothing replaced costs a
     // scan, so only the others are kept.
     if (content || inputs) this._prunedForSend.set(msg, { inputCap: pruning.inputCap, results, sent });
@@ -25530,7 +25529,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   private cutIsOurs(): boolean {
     return this.truncateContent === AutobiographicalStrategy.prototype.truncateContent
-      && this.cappedForSend === AutobiographicalStrategy.prototype.cappedForSend;
+      && this.cappedForSend === AutobiographicalStrategy.prototype.cappedForSend
+      && this.estimateTextOnlyTokens === AutobiographicalStrategy.prototype.estimateTextOnlyTokens;
   }
 
   /** The images of a message that goes out whole, as facts; undefined where its content has to be cut first. */

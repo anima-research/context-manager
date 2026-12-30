@@ -892,9 +892,11 @@ export class ContextManager {
     // the caller didn't supply a namespace.
     const strategyNamespace = config.namespace ?? 'default';
     registerBindingState(store, strategyNamespace);
+    const plansFromFacts = config.strategy?.plansFromFacts;
     const messageStore = new MessageStore(store, {
       estimator: config.tokenEstimator,
       namespace: messageNamespace,
+      plansFromFacts,
     });
     const contextLog = new ContextLog(store, {
       estimator: config.tokenEstimator,
@@ -930,6 +932,7 @@ export class ContextManager {
       return [new MessageStore(store, {
         estimator: config.tokenEstimator,
         namespace: aux.namespace,
+        plansFromFacts,
       })];
     });
 
@@ -2990,7 +2993,7 @@ export class ContextManager {
       const view = source.view(branch);
 
       const coldStore = (namespace: string | undefined) =>
-        new MessageStore(view, { estimator: this.slots.tokenEstimator, namespace });
+        new MessageStore(view, { estimator: this.slots.tokenEstimator, namespace, plansFromFacts: options.strategy?.plansFromFacts });
       const messageStore = atHead
         ? this.messageStore.deriveOnto(view)
         : coldStore(this.slots.messageNamespace);

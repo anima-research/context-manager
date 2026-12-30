@@ -6,6 +6,7 @@
  * before calibration. They are derived from the message as stored, and kept under its place in the
  * store's log, which never comes to hold anything else, so they can be thrown away and never go stale.
  */
+import type { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { MessageMetadata, StoredMessage, StoredMessageInternal } from './types/index.js';
 import { imagesIn, inlineImageBytes } from './inline-images.js';
@@ -29,13 +30,18 @@ export interface MessageFacts {
   extra?: { cap: number; calibration: number; value: number };
 }
 
-const LIGHT = Symbol('light');
+/** Marks an object as made from a light message. A private field, so that no copy, comparison or listing of the object sees it. */
+class Mark extends (function (object: object) { return object; } as unknown as new (object: object) => object) {
+  #light: LightMessage;
+  constructor(object: object, light: LightMessage) {
+    super(object);
+    this.#light = light;
+  }
+  static of(object: object): LightMessage | undefined { return #light in object ? object.#light : undefined; }
+}
 
 /** A message's facts, where it is one whose content is in the store. A copy of it, whose content may differ, has none. */
-export function factsOf(message: object): MessageFacts | undefined {
-  const light = (message as { [LIGHT]?: LightMessage })[LIGHT];
-  return light !== undefined && light.view === message ? light : undefined;
-}
+export function factsOf(message: object): MessageFacts | undefined { return Mark.of(message); }
 
 export function messageHoldsSystemChange(message: { content: readonly ContentBlock[] }): boolean {
   const facts = factsOf(message);
@@ -152,9 +158,82 @@ export function measure(message: StoredMessage, rawTokens: (block: ContentBlock)
 /** A message's content and metadata as read from the store. */
 export interface Loaded { internal: StoredMessageInternal; content: ContentBlock[] }
 
+/** A chronicle that says where each item of a list is kept, and reads items there. */
+export interface PlacedStore {
+  getStateItemPlaces?(stateId: string): Buffer | null;
+  getItemsAtPlaces(places: number[]): Buffer;
+  putDerived(name: string, data: Buffer, replace: boolean): void;
+  getDerived(name: string): Buffer[];
+}
+
+export function placesOf(store: PlacedStore, stateId: string): number[] | null {
+  const buffer = store.getStateItemPlaces?.(stateId);
+  return buffer ? Array.from(new BigUint64Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.length) as ArrayBuffer), Number) : null;
+}
+
+export function itemsAt(store: PlacedStore, places: number[]): unknown[] {
+  return JSON.parse(store.getItemsAtPlaces(places).toString('utf8')) as unknown[];
+}
+
+/** The handles on one store that light messages are read through: a derived store shares its parent's messages, and either may be closed first. */
+export class Handles {
+  private readonly open: JsStore[] = [];
+  add(store: JsStore): void { if (!this.open.includes(store)) this.open.push(store); }
+  use<T>(read: (store: JsStore) => T): T {
+    for (;;) {
+      const store = this.open[this.open.length - 1]!;
+      try {
+        return read(store);
+      } catch (error) {
+        if ((error as { code?: unknown }).code !== 'StoreClosed' || this.open.length === 1) throw error;
+        this.open.pop();
+      }
+    }
+  }
+}
+
+const RECENT_BYTES = 32 << 20;
+
+/** Keeps a message's loaded form as long as its content or a block of it, so rereading gives the same objects. */
+const heldBy = new WeakMap<object, Loaded>();
+
+/** The characters of the media in a message's content. */
+function mediaSize(content: readonly ContentBlock[]): number {
+  let size = 0;
+  for (const block of content) {
+    const { source, data, content: inner } = block as { source?: { data?: string }; data?: unknown; content?: unknown };
+    size += (source?.data?.length ?? 0) + (typeof data === 'string' ? data.length : 0) + (Array.isArray(inner) ? mediaSize(inner as ContentBlock[]) : 0);
+  }
+  return size;
+}
+
+/** Reads light messages' content. It holds the store's handles and nothing of the listing, since every light message holds it. */
+export class LightReader {
+  private readonly recent: Array<[Loaded, number]> = [];
+  private recentBytes = 0;
+
+  constructor(readonly handles: Handles, private readonly contentOf: (internal: StoredMessageInternal) => ContentBlock[]) {}
+
+  /** The content stays while anyone holds it or a block of it. */
+  read(light: LightMessage): Loaded {
+    const text = this.handles.use((store) => (store as JsStore & PlacedStore).getItemsAtPlaces([light.place])).toString('utf8');
+    const internal = (JSON.parse(text) as StoredMessageInternal[])[0]!;
+    const loaded: Loaded = { internal, content: this.contentOf(internal) };
+    light.loaded = new WeakRef(loaded);
+    heldBy.set(loaded.content, loaded);
+    for (const block of loaded.content) heldBy.set(block, loaded);
+    // The latest ones stay too: one pass of a compile often comes back to what another read.
+    const size = text.length + mediaSize(loaded.content);
+    this.recent.push([loaded, size]);
+    this.recentBytes += size;
+    while (this.recentBytes > RECENT_BYTES) this.recentBytes -= this.recent.shift()![1];
+    return loaded;
+  }
+}
+
 const CONTENT: PropertyDescriptor = {
   enumerable: true, configurable: true,
-  get(this: { [LIGHT]: LightMessage }) { return this[LIGHT].load().content; },
+  get(this: object) { return Mark.of(this)!.load().content; },
 };
 
 /**
@@ -180,12 +259,12 @@ export class LightMessage implements MessageFacts {
     /** Its metadata: a shape and a place in the table; a shape of -1 where it has none. */
     readonly table: MetadataTable, readonly shape: number, readonly at: number,
     facts: MessageFacts,
-    private readonly read: (light: LightMessage) => Loaded,
+    private readonly reader: LightReader,
   ) {
     ({ tokens: this.tokens, text: this.text, salience: this.salience, tools: this.tools, images: this.images, systemChange: this.systemChange } = facts);
   }
 
-  load(): Loaded { return this.loaded?.deref() ?? this.read(this); }
+  load(): Loaded { return this.loaded?.deref() ?? this.reader.read(this); }
 
   get content(): StoredMessageInternal['content'] { return this.load().internal.content; }
   get metadata(): MessageMetadata | undefined { return this.view ? this.view.metadata : this.table.make(this); }
@@ -211,7 +290,7 @@ export class LightMessage implements MessageFacts {
       if (currentResolution !== undefined) view.currentResolution = currentResolution;
       if (lockedByAgent !== undefined) view.lockedByAgent = lockedByAgent;
     }
-    (view as { [LIGHT]?: LightMessage })[LIGHT] = this;
+    new Mark(view, this);
     return (this.view = view);
   }
 }
@@ -228,6 +307,7 @@ interface Shape { keys: string[]; small: boolean[] }
  */
 export class MetadataTable {
   readonly shapes: Shape[] = [];
+  /** A list or an object as its JSON in a list, so that each message gets its own. */
   readonly values: unknown[] = [];
   at: Int32Array | number[] = [];
   private readonly getters = new Map<string, PropertyDescriptor>();
@@ -244,20 +324,24 @@ export class MetadataTable {
     if (light.shape < 0) return undefined;
     const { keys, small } = this.shapes[light.shape]!;
     let at = light.at;
-    const out: Record<string | symbol, unknown> = {};
+    const out: Record<string, unknown> = {};
     let whole = true;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i]!;
-      if (small[i]) { out[key] = this.values[this.at[at++]!]; continue; }
+      if (small[i]) {
+        const value = this.values[this.at[at++]!];
+        out[key] = Array.isArray(value) ? JSON.parse(value[0] as string) : value;
+        continue;
+      }
       let getter = this.getters.get(key);
       if (!getter) {
-        getter = { enumerable: true, configurable: true, get(this: { [LIGHT]: LightMessage }) { return (this[LIGHT].load().internal.metadata as Record<string, unknown>)[key]; } };
+        getter = { enumerable: true, configurable: true, get(this: object) { return (Mark.of(this)!.load().internal.metadata as Record<string, unknown>)[key]; } };
         this.getters.set(key, getter);
       }
       Object.defineProperty(out, key, getter);
       whole = false;
     }
-    if (!whole) Object.defineProperty(out, LIGHT, { value: light });
+    if (!whole) new Mark(out, light);
     return out as MessageMetadata;
   }
 }
@@ -279,7 +363,11 @@ export class TableBuilder {
   take({ table, shape, at }: LightMessage): [shape: number, at: number] {
     if (shape < 0) return [-1, 0];
     const { keys, small } = table.shapes[shape]!;
-    return this.keep(keys, small, keys.map((_, i) => (small[i] ? JSON.stringify(table.values[table.at[at++]!]) : '')));
+    return this.keep(keys, small, keys.map((_, i) => {
+      if (!small[i]) return '';
+      const value = table.values[table.at[at++]!];
+      return Array.isArray(value) ? value[0] as string : JSON.stringify(value);
+    }));
   }
 
   private keep(keys: string[], small: boolean[], json: string[]): [shape: number, at: number] {
@@ -297,7 +385,7 @@ export class TableBuilder {
       let id = this.valueIds.get(text);
       if (id === undefined) {
         this.valueIds.set(text, (id = values.length));
-        values.push(JSON.parse(text));
+        values.push(/^[[{]/.test(text) ? [text] : JSON.parse(text));
       }
       places.push(id);
     });
@@ -314,14 +402,14 @@ interface Columns {
 }
 
 /** Counts up whenever what a fact holds, or how one is measured, changes. */
-const VERSION = 4;
+const VERSION = 5;
 
 export function encode(messages: readonly LightMessage[]): string {
   const seen = new Map<string, number>();
   const builder = new TableBuilder();
   const c: Columns = {
     version: VERSION, place: [], id: [], sequence: [], timestamp: [], participant: [], participants: [],
-    tokens: [], text: [], salience: [], shape: [], at: [], sparse: {}, table: builder.table as unknown as Columns['table'],
+    tokens: [], text: [], salience: [], shape: [], at: [], sparse: {}, table: { shapes: builder.table.shapes, values: builder.table.values, at: builder.table.at as number[] },
   };
   messages.forEach((m, i) => {
     let p = seen.get(m.participant);
@@ -332,17 +420,17 @@ export function encode(messages: readonly LightMessage[]): string {
     const { rest, tools, images, systemChange } = m;
     if (rest || tools || images || systemChange) c.sparse[i] = { rest, tools, images, systemChange };
   });
-  return JSON.stringify(c, (key, value) => (key === 'getters' ? undefined : value));
+  return JSON.stringify(c);
 }
 
-export function decode(text: string, read: (light: LightMessage) => Loaded): LightMessage[] {
+export function decode(text: string, reader: LightReader): LightMessage[] {
   const c = JSON.parse(text) as Columns;
   if (c.version !== VERSION) return [];
   const table = MetadataTable.from(c.table);
   return c.place.map((place, i) => {
     const s = c.sparse[i];
     return new LightMessage(place, c.id[i]!, c.sequence[i]!, c.timestamp[i]!, c.participants[c.participant[i]!]!, s?.rest, table, c.shape[i]!, c.at[i]!,
-      { tokens: c.tokens[i]!, text: c.text[i]!, salience: c.salience[i]!, tools: s?.tools, images: s?.images, systemChange: s?.systemChange }, read);
+      { tokens: c.tokens[i]!, text: c.text[i]!, salience: c.salience[i]!, tools: s?.tools, images: s?.images, systemChange: s?.systemChange }, reader);
   });
 }
 

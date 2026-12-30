@@ -10,7 +10,7 @@ const store = JsStore.open({ path: process.argv[2]! });
 const before = store.stats().recordCount;
 for (const { id } of store.listStates()) {
   if (id !== 'messages' && !id.endsWith('/messages')) continue;
-  const messages = new MessageStore(store, id === 'messages' ? {} : { namespace: id.slice(0, -'/messages'.length) });
+  const messages = new MessageStore(store, { plansFromFacts: true, ...(id === 'messages' ? {} : { namespace: id.slice(0, -'/messages'.length) }) });
   const t = performance.now();
   const n = messages.getAll().length;
   console.log(`${id}: ${n} messages in ${((performance.now() - t) / 1000).toFixed(1)} s`);

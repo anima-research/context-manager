@@ -2,7 +2,8 @@ import { JsStore } from '@animalabs/chronicle';
 
 /**
  * Gives every store of the process the calls of a chronicle that says where a list's items are kept,
- * worked out from the published one: an item's place is a number its text got when it was first seen.
+ * worked out from the published one: an item's place is a number its text got when it was first seen,
+ * and its text gives what `getStateJson` does.
  * What is derived outlives a reopen, until `forget`.
  */
 export function placeItems(): { read: number[]; derived: Map<string, Buffer[]>; forget(): void } {
@@ -20,7 +21,8 @@ export function placeItems(): { read: number[]; derived: Map<string, Buffer[]>; 
         return BigInt(place);
       }).buffer);
     },
-    getItemsAtPlaces(wanted: number[]): Buffer {
+    getItemsAtPlaces(this: JsStore, wanted: number[]): Buffer {
+      if (this.isClosed()) throw Object.assign(new Error('View has been closed'), { code: 'StoreClosed' });
       seen.read.push(...wanted);
       return Buffer.from(`[${wanted.map((place) => texts[place]).join(',')}]`);
     },

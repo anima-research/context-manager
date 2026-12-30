@@ -1,3 +1,4 @@
+import { Handles } from './message-facts.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type {
   ContentBlock,
@@ -109,7 +110,9 @@ export function blockAsStored(block: ContentBlock): ContentBlock {
  * Resolves blob references back to inline content on retrieval.
  */
 export class BlobManager {
-  constructor(private store: JsStore) {}
+  /** What blobs are read through: this store, and those that share the manager. */
+  readonly handles = new Handles();
+  constructor(private store: JsStore) { this.handles.add(store); }
 
   /**
    * Content-addressed resolve cache (2026-07-18, sonn5 OOM class).
@@ -153,7 +156,7 @@ export class BlobManager {
       this.resolveCache.set(hash, hit);
       return hit;
     }
-    const buffer = this.store.getBlob(hash);
+    const buffer = this.handles.use((store) => store.getBlob(hash));
     if (!buffer) return null;
     const data = buffer.toString('base64');
     if (this.resolveCacheMaxBytes > 0) {
@@ -220,7 +223,7 @@ export class BlobManager {
 
     const { ref } = block;
     // Measuring a whole history once would only push everything else out of the cache.
-    const data = keep ? this.cachedBlobBase64(ref.hash) : this.store.getBlob(ref.hash)?.toString('base64') ?? null;
+    const data = keep ? this.cachedBlobBase64(ref.hash) : this.handles.use((store) => store.getBlob(ref.hash))?.toString('base64') ?? null;
 
     if (data === null) {
       throw new Error(`Blob not found: ${ref.hash}`);

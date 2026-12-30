@@ -1,13 +1,15 @@
+import { JsStore } from '@animalabs/chronicle';
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, rmSync } from 'node:fs';
+import type { StoredMessage } from '../src/index.js';
 import { placeItems, unplaceItems } from './_harness/placed-store.js';
 
 // Read once, when the store's module loads: every message but the newest two is light, however few there are.
 process.env.CONTEXT_MANAGER_LIGHT_FROM = '0';
 process.env.CONTEXT_MANAGER_WHOLE_TAIL = '2';
 const { generateStore, MODES, runStore } = await import('./_harness/sweep.js');
-const { AutobiographicalStrategy, ContextManager, PassthroughStrategy } = await import('../src/index.js');
+const { AutobiographicalStrategy, ContextManager, mergeMessageStoreViews, PassthroughStrategy } = await import('../src/index.js');
 const { factsOf } = await import('../src/message-facts.js');
 
 const PATH = './test-light-messages-store';
@@ -18,7 +20,6 @@ describe('messages whose content stays in the store', () => {
 
   for (const mode of MODES.keys()) {
     it(`${mode}: every request is the one sent with whole messages`, async () => {
-      let light = 0;
       for (const seed of [10, 13, 17, 32]) {
         const run = async (): Promise<unknown> => {
           const { found, turns } = await runStore(generateStore(seed, mode));
@@ -28,10 +29,9 @@ describe('messages whose content stays in the store', () => {
         const whole = await run();
         const seen = placeItems();
         const kept = await run();
-        light += [...seen.derived.keys()].length;
-        assert.deepEqual(kept, whole, `seed ${seed}`);
+        assert.equal(seen.derived.size > 0, mode.startsWith('autobiographical'), `seed ${seed}: only a strategy that plans from facts gets light messages`);
+        assert.equal(JSON.stringify(kept), JSON.stringify(whole), `seed ${seed}`);
       }
-      assert.ok(light > 0, 'premise: facts were kept');
     });
   }
 
@@ -68,8 +68,20 @@ describe('messages whose content stays in the store', () => {
     }
   });
 
-  const open = () => ContextManager.open({ path: PATH, strategy: new PassthroughStrategy() });
-  const all = (manager: Awaited<ReturnType<typeof open>>) => (manager as unknown as { messageStore: { getAll(): Array<{ id: string; content: unknown; metadata?: unknown }> } }).messageStore.getAll();
+  const open = (config = {}) => ContextManager.open({ path: PATH, strategy: new AutobiographicalStrategy({ hierarchical: true, adaptiveResolution: true, ...config } as never) });
+  type Manager = Awaited<ReturnType<typeof open>>;
+  type Inner = { getAll(): StoredMessage[]; estimateTokens(message: StoredMessage): number };
+  const inner = (manager: Manager) => (manager as unknown as { messageStore: Inner }).messageStore;
+  const all = (manager: Manager) => inner(manager).getAll();
+  const text = (t: string) => [{ type: 'text' as const, text: t }];
+  /** A store of `n` messages, opened again, so that they are light. */
+  const filled = async (n: number, content = (i: number) => text(`line ${i}`), metadata?: (i: number) => object): Promise<Manager> => {
+    clean();
+    const manager = await open();
+    for (let i = 0; i < n; i++) manager.addMessage(i % 2 ? 'agent' : 'user', content(i) as never, metadata?.(i) as never);
+    await manager.close();
+    return open();
+  };
 
   it('a store opened again measures only what was written since, and reads content where it is asked for', async () => {
     clean();
@@ -108,5 +120,170 @@ describe('messages whose content stays in the store', () => {
       assert.ok(Number(facts.tokens) > before * 10, `${stale ? 'facts of another version' : 'the edit'}: ${facts.tokens} after ${before}`);
       await manager.close();
     }
+  });
+
+  it('facts are what the content gives', async () => {
+    placeItems();
+    class Open extends AutobiographicalStrategy {
+      of(message: StoredMessage): number[] { return [this.estimateTextOnlyTokens(message), Open.staticSalience(message)]; }
+    }
+    const strategy = new Open();
+    const manager = await filled(12, (i) => [
+      { type: 'text', text: `line ${i} ${'word '.repeat(i * 7)}${i % 3 ? '' : '\n```\ncode\n```\nhttps://example.org/x'}` },
+      ...(i % 4 === 1 ? [{ type: 'tool_use', id: `t${i}`, name: 'look', input: { at: 35 / 37, deep: [i, null] } }] : []),
+      ...(i % 4 === 2 ? [{ type: 'tool_result', toolUseId: `t${i - 1}`, content: 'seen '.repeat(i) }] : []),
+    ] as never);
+    for (const message of all(manager)) {
+      assert.ok(factsOf(message), 'premise: light');
+      assert.deepEqual(strategy.of(message), strategy.of({ ...message }));
+      assert.equal(inner(manager).estimateTokens(message), inner(manager).estimateTokens({ ...message }));
+    }
+    await manager.close();
+  });
+
+  it('a message looked up is its own: changing it changes no other and nothing sent', async () => {
+    placeItems();
+    const manager = await filled(12, undefined, () => ({ tags: ['same'] }));
+    const [first, second] = all(manager);
+    assert.ok(factsOf(first!), 'premise: light');
+    const mine = manager.getMessage(first!.id)!;
+    mine.content[0] = text('another text')[0]!;
+    (mine.metadata!.tags as string[]).push('mine');
+    mine.content = [];
+    assert.deepEqual([first!.content, first!.metadata, second!.metadata], [text('line 0'), { tags: ['same'] }, { tags: ['same'] }]);
+    (first!.metadata!.tags as string[]).push('shared');
+    assert.deepEqual(second!.metadata, { tags: ['same'] }, 'no two messages share a value');
+    await manager.close();
+  });
+
+  it('a copy of a message holds nothing of the store, and compares as a whole one', async () => {
+    placeItems();
+    const manager = await filled(12);
+    const message = all(manager)[2]!;
+    const copy = { ...message };
+    assert.ok(factsOf(message));
+    assert.equal(factsOf(copy), undefined);
+    assert.deepEqual(Object.getOwnPropertySymbols(message), []);
+    assert.deepEqual(message, { id: message.id, sequence: message.sequence, participant: 'user', content: text('line 2'), metadata: undefined, timestamp: message.timestamp, causedBy: undefined });
+    await manager.close();
+  });
+
+  it('a manager derived from another reads on when the other is closed first', async () => {
+    placeItems();
+    clean();
+    const root = JsStore.openOrCreate({ path: PATH });
+    const strategy = () => new AutobiographicalStrategy({ hierarchical: true, adaptiveResolution: true } as never);
+    const first = await ContextManager.open({ store: root, strategy: strategy() });
+    const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(400, 7)]).toString('base64');
+    for (let i = 0; i < 12; i++) first.addMessage('user', [...text(`line ${i}`), { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: png } }] as never);
+    await first.close();
+    const view = root.view('main');
+    const parent = await ContextManager.open({ store: view, strategy: strategy() });
+    all(parent);
+    const child = await parent.derive({ branch: 'child', strategy: strategy() });
+    assert.ok(factsOf(all(child)[1]!), 'premise: the child has light messages');
+    await parent.close();
+    view.close();
+    assert.equal((all(child)[1]!.content[1] as { source: { data: string } }).source.data, png);
+    assert.ok((await child.compile({ maxTokens: 100_000, reserveForResponse: 1000 })).messages.length > 0);
+    await child.close();
+    root.close();
+  });
+
+  it('a store that grew in use gets light too, and its newest messages stay whole', async () => {
+    placeItems();
+    clean();
+    const manager = await open();
+    for (let i = 0; i < 30; i++) { manager.addMessage('user', text(`line ${i}`)); all(manager); }
+    const light = all(manager).map((message) => factsOf(message) !== undefined);
+    assert.ok(light.slice(0, 26).every(Boolean), 'older ones are light');
+    assert.deepEqual(light.slice(-2), [false, false]);
+    await manager.close();
+  });
+
+  it('going back to a branch measures nothing again', async () => {
+    const seen = placeItems();
+    const manager = await filled(20);
+    await manager.fork('side').then((side) => manager.switchBranch(side));
+    for (let i = 0; i < 9; i++) manager.addMessage('user', text(`side ${i}`));
+    await manager.switchBranch('main');
+    for (let i = 0; i < 9; i++) manager.addMessage('user', text(`main ${i}`));
+    for (const branch of ['side', 'main']) { await manager.switchBranch(branch); all(manager); }
+    seen.read.length = 0;
+    for (const branch of ['side', 'main', 'side', 'main']) { await manager.switchBranch(branch); all(manager); }
+    assert.deepEqual(seen.read, []);
+    await manager.close();
+  });
+
+  it('a metadata field may have any name', async () => {
+    placeItems();
+    const manager = await filled(8, undefined, () => ({ getters: true, show: { getters: { a: 1 } } }));
+    all(manager);
+    await manager.close();
+    const again = await open();
+    assert.deepEqual(all(again)[1]!.metadata, { getters: true, show: { getters: { a: 1 } } });
+    await again.close();
+  });
+
+  it('a missing image stops an open just where it does with whole messages', async () => {
+    const outcome = async (): Promise<string> => {
+      const manager = await filled(8);
+      const store = manager.getStore();
+      store.editStateItem('messages', 2, Buffer.from(JSON.stringify({ ...(store.getStateItemJson('messages', 2) as object), content: [{ type: 'blob_ref', ref: { hash: 'ab'.repeat(32), mediaType: 'image/png', originalType: 'image' } }] })));
+      await manager.close();
+      const asked = await open().then(async (again) => { await again.close(); return 'opened'; }, (error: Error) => error.message);
+      const looked = await ContextManager.open({ path: PATH, strategy: new PassthroughStrategy() });
+      const { length } = looked.getMessageWindow(0, 8, { resolveBlobs: false }).messages;
+      await looked.close();
+      return `${asked}, ${length}`;
+    };
+    unplaceItems();
+    const whole = await outcome();
+    placeItems();
+    assert.equal(await outcome(), whole);
+  });
+
+  it('a view with another estimator prices light messages itself', async () => {
+    placeItems();
+    const manager = await filled(8, () => text('x'.repeat(350)));
+    const { MessageStore } = await import('../src/message-store.js');
+    const other = new MessageStore(manager.getStore(), { namespace: 'other', estimator: () => 350 });
+    const light = all(manager)[1]!;
+    const view = mergeMessageStoreViews(other as never, [inner(manager) as never]);
+    assert.equal(view.estimateTokens(light), other.estimateTokens({ ...light }));
+    await manager.close();
+  });
+
+  it("a subclass that measures text its own way doesn't take prices worked out for the default", async () => {
+    placeItems();
+    class Uncut extends AutobiographicalStrategy {
+      protected override estimateTextOnlyTokens(): number { return 0; }
+      price(manager: Manager): number { return this.cappedExtra(inner(manager) as never, all(manager)[1]!, 100); }
+    }
+    class Default extends AutobiographicalStrategy {
+      price(manager: Manager): number { return this.cappedExtra(inner(manager) as never, all(manager)[1]!, 100); }
+    }
+    const manager = await filled(8, () => text('y'.repeat(2000)));
+    assert.ok(new Default().price(manager) < 0, 'premise: the default cuts it');
+    assert.equal(new Uncut().price(manager), 0);
+    await manager.close();
+  });
+
+  it('on a published chronicle one compression reads the summary list once', async () => {
+    unplaceItems();
+    clean();
+    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text('a summary'), usage: { input_tokens: 1, output_tokens: 1 } }) };
+    const strategy = new AutobiographicalStrategy({ hierarchical: true, compressionModel: 'm', targetChunkTokens: 60, headWindowTokens: 0, recentWindowTokens: 0, mergeThreshold: 1000 } as never);
+    const manager = await ContextManager.open({ path: PATH, strategy, membrane: membrane as never });
+    for (let i = 0; i < 24; i++) manager.addMessage(i % 2 ? 'agent' : 'user', text(`line ${i} `.repeat(20)));
+    const store = manager.getStore();
+    const read = store.getStateJson.bind(store);
+    const counts: number[] = [];
+    let reads = 0;
+    store.getStateJson = ((id: string) => { if (id.endsWith(':summaries')) reads++; return read(id); }) as never;
+    for (let i = 0; i < 3; i++) { reads = 0; await manager.tick(); counts.push(reads); }
+    assert.ok((strategy as unknown as { summaries: unknown[] }).summaries.length > 0, 'premise: it compressed');
+    assert.ok(Math.max(...counts) <= 1, `reads per tick: ${counts}`);
+    await manager.close();
   });
 });
