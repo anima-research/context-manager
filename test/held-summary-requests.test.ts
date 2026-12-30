@@ -898,13 +898,15 @@ describe('a group refused alone is tried again', () => {
     await next.close();
   });
 
-  const unchanged = async (name: string, refuse: (group: SummaryEntry[]) => (request: Sent) => boolean) => {
+  const unchanged = async (name: string, refuse: (group: SummaryEntry[]) => (request: Sent) => boolean, by: 'landing' | 'change' = 'landing') => {
     const { fx, refused: [group], land } = await storm(name, 1);
-    fx.state.refuse = () => false;
-    await land();
+    if (by === 'landing') {
+      fx.state.refuse = () => false;
+      await land();
+    } else fx.manager.setSystemPrompt('another prompt');
     fx.state.refuse = REFUSE_MERGES;
     await fx.ticks(1);
-    assert.deepEqual(asksOf(fx).map(({ tries, landed }) => [tries, landed]), [[1, true]], 'premise: the try after the first landing was refused');
+    assert.deepEqual(asksOf(fx).map(({ tries, landed }) => [tries, landed]), [[1, by === 'landing' ? true : undefined]], `premise: the try after the first ${by} was refused`);
     fx.state.refuse = refuse(group!);
     return { fx, group: group! };
   };
@@ -960,8 +962,35 @@ describe('a group refused alone is tried again', () => {
     await fx.close();
   });
 
-  it('a record main wrote, whose hash covers other text and which has no count, gets its next try at the next landing', async () => {
-    const { fx, group } = await unchanged('older', () => () => false);
+  it('after a try that a change brought and the model refused, the next waits for 50 more summaries too, or for another change', async () => {
+    for (const changed of [false, true]) {
+      const { fx, group } = await unchanged(`by-change-${changed}`, () => () => false, 'change');
+      const { at } = asksOf(fx)[0]!;
+      await landNext(fx, group);
+      assert.deepEqual([retries(fx), asksOf(fx)[0]!.tries], [[], 1], 'the first landing after it brings none');
+      if (changed) {
+        fx.manager.setSystemPrompt('a third prompt');
+        await fx.ticks(2);
+        assert.deepEqual([retries(fx), asksOf(fx)[0]!.tries], [[], 1], 'nor does a change alone');
+        await landNext(fx, group);
+        assert.ok(fx.strategy.all.length - at! < 50, 'premise: the wait is not over');
+      } else {
+        while (retries(fx).length === 0) {
+          const written = fx.strategy.all.length;
+          assert.ok(written - at! < 60, `no try after ${written - at!} summaries`);
+          await landNext(fx, group);
+        }
+        assert.ok(fx.strategy.all.length - at! >= 50, `a try after only ${fx.strategy.all.length - at!}`);
+      }
+      assert.deepEqual(retries(fx), [idsOf(group)]);
+      await fx.ticks(1);
+      assert.deepEqual(fx.strategy.records(), []);
+      await fx.close();
+    }
+  });
+
+  for (const by of ['landing', 'change'] as const) it(`a record main wrote after a try that a ${by} brought, whose hash covers other text and which has no count, gets its next try at the next landing`, async () => {
+    const { fx, group } = await unchanged(`older-${by}`, () => () => false, by);
     fx.strategy.persistQuarantine(fx.strategy.records().map((record) => ({ ...record, triedAlone: asksOf(fx).map(({ at: _at, ...ask }) => ({ ...ask, parts: 'hashed otherwise' })) })));
     await fx.ticks(3);
     assert.deepEqual([retries(fx), fx.strategy.records().length], [[], 1], 'not before');
@@ -1022,7 +1051,7 @@ describe('a group refused alone is tried again', () => {
       await fx.ticks(3);
       if (i === 0) assert.deepEqual([fx.inOrder(2).map((s) => s.sourceIds), triesOf(fx, healthy!, from)], [[idsOf(healthy!)], 1], 'at the first change');
     }
-    assert.deepEqual(['same-model', 'model-b'].map((model) => triesOf(fx, hostile!, from, model)), [2, 1]);
+    assert.deepEqual(['same-model', 'model-b'].map((model) => triesOf(fx, hostile!, from, model)), [1, 1]);
     await fx.close();
   });
 
@@ -1036,7 +1065,10 @@ describe('a group refused alone is tried again', () => {
       const order: string[] = [];
       for (let i = 0; i < 4; i++) {
         fx.manager.setToolDefinitions(TOOL(`version ${i}`));
-        if (i === 0) await fx.ticks(3);
+        if (i === 0) {
+          await fx.ticks(3);
+          fx.manager.setToolDefinitions(TOOL('changed again before the first landing'));
+        }
         const from = fx.sent.length;
         await land(2);
         order.push([oldest, second, third].map((group) => triesOf(fx, group!, from)).join(''));

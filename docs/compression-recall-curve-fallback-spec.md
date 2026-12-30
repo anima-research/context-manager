@@ -471,14 +471,15 @@ groups marked too. So the mark is provisional, and a marked group is tried
 alone again (`queueRefusedRetry`). For each model it was asked on, the record
 keeps in `triedAlone` a hash of those parts as a try of the group last sent
 them (`mergeParts`), how many tries it had there, whether the last one followed
-a landing, and how many summaries the store had written by then (`at`). A try
-is due:
+a landing, and how many summaries had been written by then (`at`). A try is
+due:
 
-- **after a merge lands on `compressionModel`**. If the group's last try on that
-  model followed a landing too and carried the same parts, the store must have
-  written more summaries since, of any level: 50 for the second try, 400 for
-  the third (`RETRY_AFTER_SUMMARIES`). At the default `mergeThreshold` that is
-  about 8 and 64 merges;
+- **after a merge lands on `compressionModel`**. If the group had a try on that
+  model already and it carried the same parts, more summaries must have been
+  written since, of any level: 50 for the second try, 400 for the third
+  (`RETRY_AFTER_SUMMARIES`). At the default `mergeThreshold` that is about 8
+  and 64 merges. It makes no difference whether that last try followed a
+  landing or a change;
 - **without a landing**, if the group hasn't been tried again on the current
   model yet, and wasn't refused there with the current parts. So a change of
   the model or the parts makes one try due for each such group. After a

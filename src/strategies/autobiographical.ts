@@ -8898,7 +8898,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const last = record.triedAlone?.find((tried) => tried.model === model);
     if (!last) return true;
     if (last.tries >= AutobiographicalStrategy.CHUNK_QUARANTINE_SHAPE_CAP || (!landed && last.tries > 0)) return false;
-    if (landed && (!last.landed || this.summariesWritten() - (last.at ?? 0) >= RETRY_AFTER_SUMMARIES[last.tries - 1]!)) return true;
+    if (landed && (last.tries === 0 || this.summariesWritten() - (last.at ?? 0) >= RETRY_AFTER_SUMMARIES[last.tries - 1]!)) return true;
     const sources = record.sourceIds.map((id) => this.summaryById(id)).filter((source) => source !== undefined);
     return sources.length < record.sourceIds.length || last.parts !== this.mergeParts(shared, record.level, sources);
   }
