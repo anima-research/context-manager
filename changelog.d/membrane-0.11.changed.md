@@ -14,5 +14,11 @@
   cache marks can now go out as explicit breakpoints, where they used to be
   dropped. A mark can move back to an earlier item, merge with another or be
   left out. On a ChatGPT subscription, and for earlier models, none are sent.
-  membrane's cache receipts count the marks either way, so `kv-unified` can
-  fold history differently on all of these (antra-tess/membrane#315).
+  membrane's cache receipts count the marks whether or not they are sent, and
+  `kv-unified` takes a matching count as its own boundaries being cached, so it
+  can fold history differently on all of these (antra-tess/membrane#315).
+- **Hosts on Anthropic, with membrane 0.11.0:** when a workspace reaches its API
+  usage limit, compression and merges now pause and try again, as they already
+  did for a low credit balance. membrane 0.10 reported that limit as an invalid
+  request, so context-manager took it for a fault of the request and could
+  quarantine a chunk or a merge over it.
