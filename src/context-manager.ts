@@ -70,7 +70,7 @@ import { MINT_PREIMAGE_ENVELOPE_INDEX_STATE_ID } from './mint-preimage.js';
 import type { StoreBranchGeneration } from './branch-generation.js';
 import { randomUUID } from 'node:crypto';
 import { attributeEntries, buildRenderedLayout, rawBodiesOf } from './compile-provenance.js';
-import { FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity } from './fold-journal.js';
+import { FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity, reportingLoss, shareLossReport } from './fold-journal.js';
 import { describeThrown, logThrown } from './describe-thrown.js';
 import {
   IDENTITY_KEYS, UNVOUCHED, bindThinking, continueRecord, isThinkingBlock, markThinkingLeftOut, messageDigest, readBindingRecord,
@@ -2991,6 +2991,7 @@ export class ContextManager {
     let derived: ContextManager | undefined;
     try {
       const view = source.view(branch);
+      shareLossReport(this.store, view);
 
       const coldStore = (namespace: string | undefined) =>
         new MessageStore(view, { estimator: this.slots.tokenEstimator, namespace, plansFromFacts: options.strategy?.plansFromFacts });
@@ -3091,6 +3092,7 @@ export class ContextManager {
     }
     const { derivation } = options;
     const view = (options.store as unknown as DerivableStore).view(derivation.branch);
+    shareLossReport(options.store, view);
     const namespace = derivation.slots.contextNamespace ?? undefined;
     const manager = await ContextManager.open({
       store: view,
@@ -3697,9 +3699,10 @@ export class ContextManager {
    * across the upgrade), is read as counting store sequences, which it did;
    * a layout of any other version without it is refused, writing nothing.
    *
-   * Throws DurabilityLostError while the store can't make records durable,
-   * which is logged once until one of the fold journal's syncs succeeds:
-   * see it for when durable writes resume.
+   * Throws DurabilityLostError when the store can't make the record durable,
+   * and logs that once until one is durable again: once for managers that
+   * share a store object or were derived from one another, and separately
+   * for one on another handle. A round that needs no sync isn't refused.
    */
   acceptRound(args: {
     provenance: CompileProvenance;
@@ -3708,7 +3711,9 @@ export class ContextManager {
     presentation?: Presentation;
   }): FoldReceipt | null {
     this.requireOpen('acceptRound');
-    return this.write(() => this.foldJournal.accept(args.provenance, args.acceptedAt ?? Date.now(), args.usage, args.presentation));
+    return this.write(() =>
+      reportingLoss(this.store, () => this.foldJournal.accept(args.provenance, args.acceptedAt ?? Date.now(), args.usage, args.presentation)),
+    );
   }
 
   /**

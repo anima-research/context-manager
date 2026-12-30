@@ -686,81 +686,154 @@ describe('fold journal', () => {
     cm.close();
   });
 
-  // Chronicle's failed fsync is simulated: sync() and appendJson() throw the
-  // error it documents, without a code as 0.6 does, or with one as from 0.7.
-  for (const code of [undefined, 'DurabilityLost']) {
-    it(`throws DurabilityLostError and logs once while the store has lost durability (chronicle's error ${code ? 'with' : 'without'} a code)`, async () => {
-      const real = JsStore.openOrCreate({ path: STORE });
-      const lost = Object.assign(new Error('Durability lost: fsync of the record log failed (os error 5)'), code ? { code } : {});
-      let failing: 'nothing' | 'sync' | 'append' | 'other' = 'nothing';
-      const store = wrapStore(real, {
-        sync: () => {
-          if (failing === 'sync') throw lost;
-          if (failing === 'other') throw new Error('disk full');
-          real.sync();
-        },
-        appendJson: (type: string, payload: unknown) => {
-          if (failing === 'append') throw lost;
-          return real.appendJson(type, payload);
-        },
-      });
-      const lines: string[] = [];
-      const original = console.error;
-      console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
-      const isLost = (err: unknown): boolean => {
-        assert.ok(err instanceof DurabilityLostError, String(err));
-        assert.equal(err.cause, lost);
-        assert.equal(err.message, lost.message);
-        assert.equal(err.code, 'DurabilityLost');
-        return true;
-      };
-      try {
-        const strategy = new ScriptedStrategy();
-        const cm = await ContextManager.open({ store, strategy, namespace: 'agents/tester' });
-        const [first] = add(cm, 3);
+  /** Runs `body` with the lines that say durable writes stopped collected. */
+  async function collectingLosses(body: (lines: string[]) => Promise<void>): Promise<void> {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      const line = args.map(String).join(' ');
+      if (line.includes('durable writes to the store have stopped')) lines.push(line);
+      else original(...args);
+    };
+    try {
+      await body(lines);
+    } finally {
+      console.error = original;
+    }
+  }
 
-        failing = 'sync';
-        assert.throws(() => cm.getStoreId(), isLost);
-        for (let round = 0; round < 3; round++) {
-          add(cm, 1);
-          const { provenance } = await cm.compile(BUDGET);
-          assert.throws(() => cm.acceptRound({ provenance: provenance! }), isLost);
-        }
-        assert.equal(lines.length, 1, lines.join('\n'));
-        assert.match(lines[0]!, /durable writes to the store have stopped/);
-        assert.match(lines[0]!, /only reopening the store resumes them/);
-        assert.ok(lines[0]!.includes(lost.message));
-
-        failing = 'nothing';
-        assert.equal((await acceptCompile(cm))?.kind, 'baseline', 'accepted once syncs succeed');
-
-        strategy.plan.set(first!, 'omit');
-        const { provenance } = await cm.compile(BUDGET);
-        failing = 'append';
-        assert.throws(() => cm.acceptRound({ provenance: provenance! }), isLost);
-        assert.equal(lines.length, 2, 'a later loss is logged again');
-        failing = 'sync';
-        assert.throws(() => cm.acceptRound({ provenance: provenance! }), isLost);
-        assert.equal(lines.length, 2);
-        failing = 'other';
-        assert.throws(() => cm.acceptRound({ provenance: provenance! }), (err: unknown) => !(err instanceof DurabilityLostError) && /disk full/.test(String(err)));
-        assert.equal(lines.length, 2, 'another error passes as it is');
-        failing = 'nothing';
-        assert.equal(cm.acceptRound({ provenance: provenance! })?.kind, 'change', 'the retry records the round');
-        cm.close();
-
-        // A record already in the log is synced before anyone reads it.
-        const reopened = wrapStore(real, { sync: () => { throw lost; } });
-        const journal = new FoldJournal(reopened, 'agents/tester');
-        assert.throws(() => journal.query(), isLost);
-        assert.throws(() => journal.accept(provenance!, Date.now(), undefined), isLost);
-        assert.equal(lines.length, 3, 'one line for another store object');
-      } finally {
-        console.error = original;
-        if (!real.isClosed()) real.close();
-      }
+  /** acceptRound fails with DurabilityLostError over `cause`. */
+  function refusesAsLost(cm: ContextManager, provenance: CompileProvenance, cause: Error): void {
+    assert.throws(() => cm.acceptRound({ provenance }), (err: unknown) => {
+      assert.ok(err instanceof DurabilityLostError, String(err));
+      assert.equal(err.cause, cause);
+      assert.equal(err.message, cause.message);
+      assert.equal(err.code, 'DurabilityLost');
+      return true;
     });
   }
+
+  // A failed fsync is simulated here: sync() throws what chronicle throws. The
+  // first is 0.6's error; the second keeps 0.7's code but not its message, so
+  // each is recognised by one of the two alone.
+  for (const [by, lost] of [
+    ['message', Object.assign(new Error('Durability lost: fsync of the record log failed'), { code: 'GenericFailure' })],
+    ['code', Object.assign(new Error('fsync failed'), { code: 'DurabilityLost' })],
+  ] as const) {
+    it(`acceptRound throws DurabilityLostError, known by its ${by}, and logs a loss once until a record is durable`, () => collectingLosses(async (lines) => {
+      const real = JsStore.openOrCreate({ path: STORE });
+      let thrown: unknown = null;
+      let syncsBeforeLoss = 0;
+      const store = wrapStore(real, {
+        sync: () => {
+          if (thrown !== null && syncsBeforeLoss-- <= 0) throw thrown;
+          real.sync();
+        },
+      });
+      const strategy = new ScriptedStrategy();
+      const cm = await ContextManager.open({ store, strategy, namespace: 'agents/tester' });
+      const announced: string[] = [];
+      cm.onFoldReceipt((r) => announced.push(r.id));
+      const [first] = add(cm, 3);
+
+      thrown = lost;
+      for (let round = 0; round < 3; round++) {
+        add(cm, 1);
+        refusesAsLost(cm, (await cm.compile(BUDGET)).provenance!, lost);
+      }
+      assert.equal(lines.length, 1, lines.join('\n'));
+      assert.match(lines[0]!, /^\[fold-journal\] .*only reopening the store resumes/);
+      assert.ok(lines[0]!.includes(lost.message));
+
+      thrown = null;
+      const baseline = await acceptCompile(cm);
+      assert.equal(baseline?.kind, 'baseline', 'accepted once syncs succeed');
+
+      // Lost at the sync after the append: the record is in the log, and the
+      // retry finds it, answers with it once it's durable, and adds none.
+      strategy.plan.set(first!, 'omit');
+      const provenance = (await cm.compile(BUDGET)).provenance!;
+      thrown = lost;
+      syncsBeforeLoss = 1;
+      refusesAsLost(cm, provenance, lost);
+      assert.equal(real.getRecordIdsByType('context-manager/accepted-layout').length, 2, 'the record landed');
+      refusesAsLost(cm, provenance, lost);
+      assert.equal(lines.length, 2, 'a later loss is logged again, once');
+      assert.deepEqual(announced, [baseline!.id]);
+      thrown = null;
+      const change = cm.acceptRound({ provenance });
+      assert.equal(change?.kind, 'change');
+      assert.equal(real.getRecordIdsByType('context-manager/accepted-layout').length, 2);
+      assert.deepEqual(announced, [baseline!.id, change!.id]);
+
+      // The retry made that record durable, so the next loss is another one.
+      strategy.plan.delete(first!);
+      const next = (await cm.compile(BUDGET)).provenance!;
+      thrown = lost;
+      refusesAsLost(cm, next, lost);
+      assert.equal(lines.length, 3);
+
+      // Anything else thrown passes as it is, one that can't be read included.
+      const unreadable = Proxy.revocable({}, {});
+      unreadable.revoke();
+      for (const other of [new Error('disk full'), unreadable.proxy]) {
+        thrown = other;
+        let caught: unknown;
+        try { cm.acceptRound({ provenance: next }); } catch (err) { caught = err; }
+        assert.ok(caught === other);
+      }
+      assert.equal(lines.length, 3);
+      cm.close();
+      real.close();
+    }));
+  }
+
+  it('logs lost durability once for a store and the managers derived from it, and apart from another store', () => collectingLosses(async (lines) => {
+    const lost = Object.assign(new Error('Durability lost: fsync of the record log failed'), { code: 'DurabilityLost' });
+    let failing = false;
+    const flaky = (real: JsStore): JsStore => wrapStore(real, {
+      sync: () => {
+        if (failing) throw lost;
+        real.sync();
+      },
+      view: (branch: string) => flaky(real.view(branch)),
+    });
+    const openOn = (store: JsStore) => ContextManager.open({ store, strategy: new ScriptedStrategy(), namespace: 'agents/tester' });
+    const provenanceOf = async (cm: ContextManager) => (await cm.compile(BUDGET)).provenance!;
+
+    const real = JsStore.openOrCreate({ path: STORE });
+    const root = flaky(real);
+    const parent = await openOn(root);
+    add(parent, 2);
+    const child = await parent.derive({ branch: 'child', strategy: new ScriptedStrategy() });
+    const reopened = await ContextManager.reopenDerived({ store: root, derivation: child.getDerivation()!, strategy: new ScriptedStrategy() });
+    const grandchild = await child.derive({ branch: 'grandchild', strategy: new ScriptedStrategy() });
+    const family = [parent, child, reopened, grandchild];
+
+    failing = true;
+    for (const cm of [...family, ...family]) refusesAsLost(cm, await provenanceOf(cm), lost);
+    assert.equal(lines.length, 1, lines.join('\n'));
+
+    failing = false;
+    assert.ok(await acceptCompile(parent));
+    failing = true;
+    add(child, 1);
+    for (const cm of [child, reopened, grandchild]) refusesAsLost(cm, await provenanceOf(cm), lost);
+    assert.equal(lines.length, 2, 'the second loss is logged once, whichever of them meets it');
+
+    const path = `${STORE}-other`;
+    const otherReal = JsStore.openOrCreate({ path });
+    try {
+      const other = await openOn(flaky(otherReal));
+      add(other, 1);
+      refusesAsLost(other, await provenanceOf(other), lost);
+      assert.equal(lines.length, 3, 'another store says so itself');
+    } finally {
+      otherReal.close();
+      rmSync(path, { recursive: true, force: true });
+    }
+    real.close();
+  }));
 
   it('announces the branch\'s newest receipt to a journal that missed it, across later records without a receipt', async () => {
     const { cm, strategy } = await open();

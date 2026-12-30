@@ -1,8 +1,7 @@
-- When chronicle can't make the store's records durable (an fsync of its log
-  failed), `acceptRound` now throws the new exported `DurabilityLostError`, and
-  one `[fold-journal]` line on stderr says that durable writes have stopped and
-  how they resume, once until one of the fold journal's syncs succeeds (#384).
-  Before, each round threw chronicle's own error and context-manager logged
-  nothing. The new error has chronicle's message, the code `DurabilityLost`
-  that chronicle gives from 0.7, and chronicle's error as its `cause`. `listFoldReceipts`, `getStoreId` and `storeIdentity` throw it
-  too. Reopening the store stays with the host.
+- When chronicle can't make a round's record durable (an fsync of its log
+  failed), `acceptRound` now throws the new exported `DurabilityLostError`, with
+  chronicle's error as its `cause`, that error's message, and the code
+  `DurabilityLost`. One `[fold-journal]` line on stderr says that durable writes
+  have stopped and how they resume; it comes again only for a loss after a record
+  has been made durable (#384). Before, `acceptRound` threw chronicle's own error
+  and nothing said how to recover. Reopening the store stays with the host.
