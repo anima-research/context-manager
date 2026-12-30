@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JsStore } from '@animalabs/chronicle';
 import { ContextManager, AutobiographicalStrategy, type SummaryEntry } from '../src/index.js';
+import { placeItems, unplaceItems } from './_harness/placed-store.js';
 
 const SUMMARIES = 'default/autobio:summaries';
 /** A summary only another writer knows. */
@@ -32,6 +33,14 @@ class Counted extends AutobiographicalStrategy {
   reads = 0;
   readonly readsPerMark: number[] = [];
   held(): SummaryEntry[] { return this.summaries; }
+  /** Carries a summary up a level alone, as executeMerge's carry does. */
+  carryAlone(summary: SummaryEntry): SummaryEntry {
+    const { mergedInto: _mergedInto, ...rest } = summary;
+    const carried = { ...rest, id: `L${summary.level + 1}-900`, level: summary.level + 1, sourceLevel: summary.level, sourceIds: [summary.id], carriedFrom: summary.id } as SummaryEntry;
+    this.pushSummary(carried);
+    this.setMergedInto(summary, carried.id);
+    return carried;
+  }
   protected override setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
     const before = this.reads;
     super.setMergedInto(entry, mergedIntoId);
@@ -178,5 +187,78 @@ describe('summaries held as the store holds them', () => {
     } finally {
       inside.store = store;
     }
+  });
+
+  // A carried parent's variant shows the children of the summary it was carried from (#553).
+  for (const changed of [false, true]) {
+    it(`a carried parent's recall variant is ${changed ? 'not sent where its children changed in memory only' : 'sent where the store holds its children'}`, async (t) => {
+      const calls = model();
+      const { manager, strategy } = await open(t, 3, calls);
+      await take(manager, 60);
+      const parent = strategy.held().filter((summary) => summary.level > 1 && !summary.mergedInto).at(-1)!;
+      const carried = strategy.carryAlone(parent);
+      const children = strategy.held().filter((summary) => parent.sourceIds.includes(summary.id));
+      assert.ok(children.length > 1, 'premise: the carried summary was merged from others');
+      if (changed) children[0]!.content = 'never written';
+      await refused(manager, strategy, calls);
+      assert.ok(calls.refused.some((sent) => sent.includes(`Recall memory ${carried.id}.`)), 'premise: a request recalls the carried parent');
+      const opened = calls.refused.filter((sent) => children.every((child) => sent.includes(`Recall memory ${child.id}.`)));
+      assert.equal(opened.length > 0, !changed);
+      assert.ok(!calls.refused.some((sent) => sent.includes('never written')));
+    });
+  }
+});
+
+describe('summaries held as the store holds them, on a store that says where it keeps each item', () => {
+  /** As `open`, without counting the reads the harness makes to work out the places. */
+  async function openPlaced(t: TestContext, mergeThreshold: number): ReturnType<typeof open> {
+    placeItems();
+    t.after(unplaceItems);
+    const opened = await open(t, mergeThreshold);
+    const store = opened.store as unknown as { getStateItemPlaces(id: string): Buffer | null };
+    const places = store.getStateItemPlaces.bind(store);
+    store.getStateItemPlaces = (id) => {
+      const before = opened.strategy.reads;
+      try { return places(id); } finally { opened.strategy.reads = before; }
+    };
+    return opened;
+  }
+
+  it('compressions and merges never read the whole list, and each mark lands on its own row', async (t) => {
+    const { manager, store, strategy } = await openPlaced(t, 3);
+    await take(manager, 60);
+    assert.equal(strategy.reads, 0);
+    const rows = stored(store);
+    const merges = rows.filter((row) => row.level > 1);
+    assert.ok(merges.length > 0, 'premise: a merge landed');
+    for (const merge of merges) {
+      for (const id of merge.sourceIds) assert.equal(rows.find((row) => row.id === id)?.mergedInto, merge.id);
+    }
+  });
+
+  it("after another writer's summary moves the list, each mark still lands on its own row", async (t) => {
+    const { manager, store } = await openPlaced(t, 3);
+    await take(manager, 8);
+    store.setStateJson(SUMMARIES, [FOREIGN, ...stored(store)]);
+    await take(manager, 60);
+    const rows = stored(store);
+    assert.equal(new Set(rows.map((row) => row.id)).size, rows.length, 'no row was written over another');
+    const merges = rows.filter((row) => row.level > 1 && row.id !== FOREIGN.id);
+    assert.ok(merges.length > 0, 'premise: a merge landed');
+    for (const merge of merges) {
+      for (const id of merge.sourceIds) assert.equal(rows.find((row) => row.id === id)?.mergedInto, merge.id);
+    }
+  });
+
+  it("a merge's check asks the store, not memory that lost a mark", async (t) => {
+    const { manager, store, strategy } = await openPlaced(t, 3);
+    await take(manager, 60);
+    const sources = strategy.held().filter((summary) => summary.level === 1 && summary.mergedInto).slice(0, 3);
+    assert.equal(sources.length, 3, 'premise: a merge landed');
+    const before = stored(store);
+    for (const source of sources) delete source.mergedInto;
+    const parented = (strategy as unknown as { parentedMergeSources(sources: SummaryEntry[]): string[] }).parentedMergeSources(sources);
+    assert.deepEqual(parented, sources.map((source) => source.id));
+    assert.deepEqual(stored(store), before);
   });
 });
