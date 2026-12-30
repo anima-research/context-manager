@@ -32,19 +32,20 @@ const INSTRUCTION = {
   synthesis: 'Capture the reasoning and conclusions',
 } as const;
 
-function recordingMembrane() {
+function recordingMembrane(refuse?: string) {
   const requests: string[] = [];
   return {
     requests,
     complete: async (request: unknown) => {
       requests.push(JSON.stringify(request));
+      if (refuse && requests.at(-1)!.includes(refuse)) return { stopReason: 'refusal', content: [], usage: { inputTokens: 1, outputTokens: 0 } };
       return { stopReason: 'end_turn', content: [{ type: 'text', text: `Summary ${requests.length} ${'word '.repeat(40)}` }], usage: { inputTokens: 1, outputTokens: 1 } };
     },
   };
 }
 
-async function open(path: string, options: KnowledgeOptions, tools: readonly string[], Strategy = KnowledgeStrategy) {
-  const membrane = recordingMembrane();
+async function open(path: string, options: KnowledgeOptions, tools: readonly string[], Strategy = KnowledgeStrategy, refuse?: string) {
+  const membrane = recordingMembrane(refuse);
   const strategy = new Strategy(options);
   const manager = await ContextManager.open({ path, strategy, membrane: membrane as never });
   manager.setToolDefinitions(tools.map((name) => ({ name, description: name, inputSchema: { type: 'object' } })) as never);
@@ -202,7 +203,68 @@ describe('KnowledgeStrategy default tool names', () => {
   });
 });
 
+/** Each chunk's length and the L1 it is linked to. */
+function chunkLinks(manager: ContextManager): Array<[number, string | undefined]> {
+  const { chunks } = manager.getStrategy() as unknown as { chunks: Array<{ messages: unknown[]; summaryId?: string }> };
+  return chunks.map((c) => [c.messages.length, c.summaryId]);
+}
+
+describe('KnowledgeStrategy reopens a store whose summaries it cut itself', () => {
+  it('keeps every chunk under its L1, also after an edit or another minChunkCharsForLLM made a thin run thick', async () => {
+    const path = join(dir, `store-${opened++}`);
+    const { minChunkCharsForLLM: _, ...config } = CONFIG;
+    const first = await open(path, config, ['mcpl--gitlab--search']);
+    let short: string;
+    for (let i = 0; i < 24; i++) {
+      call(first.manager, `c${i}`, 'mcpl--gitlab--search', 100);
+      if (i % 8 !== 7) continue;
+      short = first.manager.addMessage('User', [{ type: 'text', text: 'Should I publish?' }]);
+      first.manager.addMessage('Claude', [{ type: 'text', text: 'No.' }]);
+    }
+    call(first.manager, 'last', 'mcpl--gitlab--search', 100);
+    await first.manager.compile();
+    await settle(first.manager);
+    const links = chunkLinks(first.manager);
+    assert.ok(links.length > 3 && links.every(([, l1]) => l1), 'premise: every chunk has its L1');
+    await first.manager.close();
+    for (const edit of [false, true]) {
+      const { manager } = await open(path, edit ? config : { ...config, minChunkCharsForLLM: 0 }, ['mcpl--gitlab--search']);
+      try {
+        if (edit) manager.editMessage(short!, [{ type: 'text', text: 'Should I publish? ' + 'word '.repeat(50) }]);
+        await manager.compile();
+        const now = chunkLinks(manager);
+        assert.deepEqual(now.map(([length]) => length), links.map(([length]) => length));
+        if (!edit) assert.deepEqual(now, links);
+      } finally {
+        await manager.close();
+      }
+    }
+  });
+});
+
 describe('KnowledgeStrategy reopens a store whose summaries were cut before #142', () => {
+  it('cuts under an L1 as before, though the chunk ahead of it has no L1 and now counts as research', async () => {
+    const path = join(dir, `store-${opened++}`);
+    const TOOL = ['mcpl--gitlab--search'];
+    const first = await open(path, CONFIG, TOOL, EarlierKnowledgeStrategy, 'UNIQUE-REFUSED');
+    const ids = ['a', 'b', 'c'];
+    for (const id of ids) first.manager.addMessage('Claude', [{ type: 'tool_use', id, name: TOOL[0], input: { q: 'UNIQUE-REFUSED' } } as ContentBlock]);
+    for (const id of ids) first.manager.addMessage('User', [{ type: 'tool_result', toolUseId: id, content: 'word '.repeat(id === 'a' ? 600 : 20) } as ContentBlock]);
+    for (let i = 0; i < 6; i++) talk(first.manager, 40);
+    await first.manager.compile();
+    for (let i = 0; i < 40 && !first.manager.isReady(); i++) await first.manager.tick();
+    const links = chunkLinks(first.manager);
+    assert.ok(!links[0]![1] && links[1]![1], `premise: only the first chunk was refused: ${JSON.stringify(links)}`);
+    await first.manager.close();
+    const { manager } = await open(path, CONFIG, TOOL);
+    try {
+      await manager.compile();
+      assert.deepEqual(chunkLinks(manager).filter(([, l1]) => l1), links.filter(([, l1]) => l1));
+    } finally {
+      await manager.close();
+    }
+  });
+
   const TOOLS = ['mcpl--gitlab--search', 'subagent--spawn', 'lessons--create', 'workspace--read'];
   const BUDGET = { maxTokens: 9000, reserveForResponse: 500 };
 

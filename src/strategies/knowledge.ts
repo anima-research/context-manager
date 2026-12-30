@@ -148,7 +148,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     let currentChunk: StoredMessage[] = [];
     let currentTokens = 0;
     let currentPhase: PhaseType | null = null;
-    let lastToolPhase: PhaseType = 'synthesis';
+    let lastToolNames: string[] = [];
     let chunkFilteredStart = 0;
     /** The running chunk's calls whose results it doesn't hold yet. */
     const unanswered = new Set<string>();
@@ -204,12 +204,11 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // refuse the store.
       const summary = coveredBy.get(msg.id);
       const earlierRules = (summary ? summary.chunkRules : this.chunkRules) !== CHUNK_RULES;
-      const phase = this.classifyMessage(msg, lastToolPhase, earlierRules ? COLON_NAMES : DEFAULT_NAMES);
+      const phase = this.classifyMessage(msg, lastToolNames, earlierRules ? COLON_NAMES : DEFAULT_NAMES);
 
-      // Track tool phase for tool_result inheritance
-      if (this.getToolNames(msg).length > 0) {
-        lastToolPhase = phase;
-      }
+      // Track the last call's tools for tool_result inheritance
+      const toolNames = this.getToolNames(msg);
+      if (toolNames.length > 0) lastToolNames = toolNames;
 
       let msgTokens = store.estimateTokens(msg);
       if (this.config.attachmentsIgnoreSize) {
@@ -223,9 +222,12 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // text stands between them (a long reply sharded at ingress has its calls
       // on its first shard): the requests would drop a call and result cut
       // apart. Nor does it end a chunk the thin-chunk guard would write off as
-      // a quiet stretch: a short exchange joins the work after it.
+      // a quiet stretch: a short exchange joins the work after it. Nor does it
+      // cut a summary's messages: an edit or another minChunkCharsForLLM can
+      // change what is thin.
       const phaseChanged = currentPhase !== null && phase !== currentPhase
-        && (earlierRules || (unanswered.size === 0 && this.thinChunkChars({ messages: currentChunk }) === undefined));
+        && (earlierRules || (!summary && unanswered.size === 0
+          && this.thinChunkChars({ messages: currentChunk }) === undefined));
       const maxTokens = this.getMaxChunkTokens(currentPhase ?? phase);
       const sizeExceeded = currentTokens >= maxTokens;
       // Same tool-pair boundary guard as the base chunker (rebuildChunks in
@@ -237,7 +239,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // the Anthropic API rejects the request. Deferring the close by one
       // iteration pulls the tool_result into the same chunk. (Phase never
       // changes between a tool_use and its tool_result — the result inherits
-      // lastToolPhase — so this defers sizeExceeded closes in practice.)
+      // the call's phase — so this defers sizeExceeded closes in practice.)
       const shouldClose =
         currentChunk.length >= 2 &&
         (phaseChanged || sizeExceeded) &&
@@ -416,9 +418,9 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   /**
    * Classify a single message by the phase it belongs to.
    * Uses tool_use block names for classification.
-   * Messages with only tool_result (no tool_use) inherit from the last tool phase.
+   * Messages with only tool_result (no tool_use) inherit from the last call's tools.
    */
-  private classifyMessage(msg: StoredMessage, lastToolPhase: PhaseType, defaults: typeof DEFAULT_NAMES): PhaseType {
+  private classifyMessage(msg: StoredMessage, lastToolNames: string[], defaults: typeof DEFAULT_NAMES): PhaseType {
     const toolNames = this.getToolNames(msg);
 
     if (toolNames.length > 0) {
@@ -427,7 +429,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
 
     // tool_result without tool_use → inherit from preceding tool phase
     if (this.hasToolResult(msg)) {
-      return lastToolPhase;
+      return this.classifyByToolNames(lastToolNames, defaults);
     }
 
     // Pure dialogue
