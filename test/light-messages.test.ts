@@ -190,6 +190,47 @@ describe('messages whose content stays in the store', () => {
     root.close();
   });
 
+  it('a manager reads on when a manager derived from it is closed and its branch deleted', async () => {
+    placeItems();
+    const parent = await filled(12);
+    all(parent);
+    const child = await parent.derive({ branch: 'child', strategy: new AutobiographicalStrategy({ hierarchical: true, adaptiveResolution: true } as never) });
+    all(child);
+    await child.close();
+    parent.getStore().deleteBranch('child');
+    assert.deepEqual(all(parent)[3]!.content, text('line 3'));
+    assert.ok((await parent.compile({ maxTokens: 100_000, reserveForResponse: 1000 })).messages.length > 0);
+    await parent.close();
+  });
+
+  it('messages are light for the strategy that plans from them now', async () => {
+    placeItems();
+    const manager = await filled(12);
+    const light = (m: Manager) => all(m).some((message) => factsOf(message) !== undefined);
+    assert.ok(light(manager), 'premise');
+    const plain = await manager.derive({ branch: 'plain', strategy: new PassthroughStrategy() });
+    assert.equal(light(plain), false);
+    await plain.close();
+    await manager.setStrategy(new PassthroughStrategy());
+    assert.equal(light(manager), false);
+    await manager.setStrategy(new AutobiographicalStrategy({ hierarchical: true, adaptiveResolution: true } as never));
+    for (let i = 0; i < 6; i++) { manager.addMessage('user', text(`more ${i}`)); all(manager); }
+    assert.ok(light(manager));
+    await manager.close();
+  });
+
+  it('a whole number too long for JSON.parse reads as the store reads it', async () => {
+    placeItems();
+    const manager = await filled(8, undefined, (i) => ({ externalId: i === 2 ? 1e16 : i, note: 'id:1234567890123456789' }));
+    const id = all(manager)[2]!.id;
+    manager.editMessage(id, text('edited'));
+    await manager.close();
+    const again = await open();
+    assert.deepEqual(all(again)[2]!.metadata, again.getMessage(id)!.metadata);
+    assert.ok(factsOf(all(again)[3]!), 'the others are light');
+    await again.close();
+  });
+
   it('a store that grew in use gets light too, and its newest messages stay whole', async () => {
     placeItems();
     clean();
@@ -261,11 +302,18 @@ describe('messages whose content stays in the store', () => {
       price(manager: Manager): number { return this.cappedExtra(inner(manager) as never, all(manager)[1]!, 100); }
     }
     class Default extends AutobiographicalStrategy {
+      extra(view: unknown, message: StoredMessage): number { return this.cappedExtra(view as never, message, 100); }
       price(manager: Manager): number { return this.cappedExtra(inner(manager) as never, all(manager)[1]!, 100); }
     }
     const manager = await filled(8, () => text('y'.repeat(2000)));
     assert.ok(new Default().price(manager) < 0, 'premise: the default cuts it');
     assert.equal(new Uncut().price(manager), 0);
+    const { MessageStore } = await import('../src/message-store.js');
+    const other = new MessageStore(manager.getStore(), { namespace: 'other', estimator: (words: string) => words.length });
+    const priced = (message: StoredMessage) => new Default().extra(mergeMessageStoreViews(other as never, [inner(manager) as never]), message);
+    const own = new Default().price(manager);
+    assert.equal(priced(all(manager)[1]!), priced({ ...all(manager)[1]! }), 'another estimator has its own');
+    assert.equal(new Default().price(manager), own);
     await manager.close();
   });
 

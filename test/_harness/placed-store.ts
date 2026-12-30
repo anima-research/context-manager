@@ -15,7 +15,7 @@ export function placeItems(): { read: number[]; derived: Map<string, Buffer[]>; 
       const items = this.getStateJson(id) as unknown;
       if (!Array.isArray(items)) return null;
       return Buffer.from(BigUint64Array.from(items, (item) => {
-        const text = JSON.stringify(item);
+        const text = JSON.stringify(item, (_, value) => (typeof value === 'bigint' ? (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON(String(value)) : value));
         let place = places.get(text);
         if (place === undefined) { places.set(text, place = texts.length); texts.push(text); }
         return BigInt(place);
@@ -23,6 +23,7 @@ export function placeItems(): { read: number[]; derived: Map<string, Buffer[]>; 
     },
     getItemsAtPlaces(this: JsStore, wanted: number[]): Buffer {
       if (this.isClosed()) throw Object.assign(new Error('View has been closed'), { code: 'StoreClosed' });
+      this.currentBranch(); // throws where the handle's branch was deleted
       seen.read.push(...wanted);
       return Buffer.from(`[${wanted.map((place) => texts[place]).join(',')}]`);
     },

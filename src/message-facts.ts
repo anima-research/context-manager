@@ -26,8 +26,8 @@ export interface MessageFacts {
   tools?: ToolFact[];
   images?: ImageFact[];
   systemChange?: true;
-  /** The price of what the cap changes, for one cap and calibration. */
-  extra?: { cap: number; calibration: number; value: number };
+  /** The price of what the cap changes, for one cap, calibration and price of the message. */
+  extra?: { cap: number; calibration: number; price: number; value: number };
 }
 
 /** Marks an object as made from a light message. A private field, so that no copy, comparison or listing of the object sees it. */
@@ -175,21 +175,53 @@ export function itemsAt(store: PlacedStore, places: number[]): unknown[] {
   return JSON.parse(store.getItemsAtPlaces(places).toString('utf8')) as unknown[];
 }
 
-/** The handles on one store that light messages are read through: a derived store shares its parent's messages, and either may be closed first. */
+/** Whether a handle can no longer read: it was closed, or its branch deleted. */
+const isGone = (error: unknown): boolean => ['StoreClosed', 'BranchNotFound'].includes((error as { code?: string }).code ?? '');
+
+/**
+ * The handle light messages are read through. A derived store shares its parent's messages, and either's
+ * handle may go first, so when this one is gone another store's that still has them takes its place.
+ */
 export class Handles {
-  private readonly open: JsStore[] = [];
-  add(store: JsStore): void { if (!this.open.includes(store)) this.open.push(store); }
+  private others: Array<WeakRef<JsStore>> = [];
+  constructor(private store: JsStore) {}
+  add(store: JsStore): void {
+    this.others = this.others.filter((other) => other.deref());
+    this.others.push(new WeakRef(store));
+  }
   use<T>(read: (store: JsStore) => T): T {
-    for (;;) {
-      const store = this.open[this.open.length - 1]!;
-      try {
-        return read(store);
-      } catch (error) {
-        if ((error as { code?: unknown }).code !== 'StoreClosed' || this.open.length === 1) throw error;
-        this.open.pop();
+    try {
+      return read(this.store);
+    } catch (error) {
+      if (!isGone(error)) throw error;
+      for (const other of this.others) {
+        const store = other.deref();
+        if (!store) continue;
+        try {
+          const value = read(store);
+          this.store = store;
+          return value;
+        } catch (failure) {
+          if (!isGone(failure)) throw failure;
+        }
       }
+      throw error;
     }
   }
+}
+
+/** A whole number JSON.parse can't give as the store's own read does, which gives a BigInt. */
+const LONG_NUMBER = /[\[:,]-?\d{16}/;
+function holdsLongNumber(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isInteger(value) && !Number.isSafeInteger(value);
+  return typeof value === 'object' && value !== null && Object.values(value).some(holdsLongNumber);
+}
+
+/** Items as JSON.parse reads them, with null for one that holds a number it reads another way than the store does. */
+export function itemsAlikeAt(store: PlacedStore, places: number[]): unknown[] {
+  const text = store.getItemsAtPlaces(places).toString('utf8');
+  const items = JSON.parse(text) as unknown[];
+  return LONG_NUMBER.test(text) ? items.map((item) => (holdsLongNumber(item) ? null : item)) : items;
 }
 
 const RECENT_BYTES = 32 << 20;

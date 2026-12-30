@@ -1,5 +1,5 @@
 import { type Diagnostics, namespaceDiagnostics } from './diagnostics.js';
-import { decode, encode, factsOf, itemsAt, LightMessage, LightReader, measure, type PlacedStore, placesOf, TableBuilder } from './message-facts.js';
+import { decode, encode, factsOf, Handles, itemsAlikeAt, LightMessage, LightReader, measure, type PlacedStore, placesOf, TableBuilder } from './message-facts.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import type {
@@ -427,7 +427,7 @@ export class MessageStore {
       this.planned = seed.planned;
       this.lightUpTo = seed.lightUpTo;
       this.reader = seed.reader;
-      this.blobManager.handles.add(store);
+      this.reader.handles.add(store);
       recordBaselineRevision(store, this.stateId);
       this.allCache = {
         branchId: store.currentBranch().id,
@@ -451,8 +451,10 @@ export class MessageStore {
     const blobManager = this.blobManager = new BlobManager(store);
     this.planned = options.plansFromFacts ?? false;
     const { malformedLogged, log } = this;
-    this.reader = new LightReader(blobManager.handles, (internal) =>
-      blobManager.resolveBlobs(wellFormedContent(internal.content, `message ${internal.id}`, malformedLogged, log)));
+    const handles = new Handles(store);
+    this.reader = new LightReader(handles, (internal) =>
+      blobManager.resolveBlobs(wellFormedContent(internal.content, `message ${internal.id}`, malformedLogged, log), true,
+        (hash) => handles.use((open) => open.getBlob(hash))));
     recordBaselineRevision(store, this.stateId);
     this.rebuildIndex();
     this.registerHistoryIndexes();
@@ -473,7 +475,7 @@ export class MessageStore {
    * writes. If the seed does not match the branch (it was not forked at
    * this store's head), the derived store falls back to a cold load.
    */
-  deriveOnto(view: JsStore): MessageStore {
+  deriveOnto(view: JsStore, plansFromFacts = this.planned): MessageStore {
     const internals = this.getAllInternal();
     const length = view.getStateLen(this.stateId) ?? 0;
     let coherent = length === internals.length;
@@ -483,8 +485,9 @@ export class MessageStore {
       const mine = internals[length - 1]!;
       coherent = !!last && last.id === mine.id && last.sequence === mine.sequence;
     }
-    if (!coherent) {
-      const cold = new MessageStore(view, { estimator: this.tokenEstimator, namespace: this.namespace, plansFromFacts: this.planned });
+    // Light messages are no use to one that reads them all.
+    if (!coherent || (this.lightUpTo > 0 && !plansFromFacts)) {
+      const cold = new MessageStore(view, { estimator: this.tokenEstimator, namespace: this.namespace, plansFromFacts });
       cold.tokenCalibration = this.tokenCalibration;
       return cold;
     }
@@ -496,7 +499,7 @@ export class MessageStore {
         internals: internals.slice(),
         blobManager: this.blobManager,
         tokenCalibration: this.tokenCalibration,
-        planned: this.planned,
+        planned: plansFromFacts,
         lightUpTo: this.lightUpTo,
         reader: this.reader,
       },
@@ -2321,6 +2324,7 @@ export class MessageStore {
     const _t = CACHE_DIAG ? Date.now() : 0;
     let internals = this.loadLight();
     if (!internals) {
+      this.lightUpTo = 0;
       const state = this.store.getStateJson(this.stateId);
       internals = !state || !Array.isArray(state) ? [] : (state as StoredMessageInternal[]);
     }
@@ -2339,12 +2343,27 @@ export class MessageStore {
   private planned = false;
   private reader!: LightReader;
 
+  /** Another strategy plans from this store now. */
+  planFromFacts(planned = false): void {
+    if (planned === this.planned) return;
+    this.planned = planned;
+    if (planned) return;
+    this.allCache = null;
+    this.allStoredCache = null;
+    this.light = null;
+    this.aside.clear();
+    this.lightUpTo = 0;
+  }
+
   /** The store, where it says where it keeps a list's items, what plans from them goes by facts, and the slot is long enough. */
   private placed(): (JsStore & PlacedStore) | null {
     const store = this.store as JsStore & PlacedStore;
     return this.planned && typeof store.getStateItemPlaces === 'function' && this.tokenEstimator === defaultTokenEstimator
       && this.length() >= LIGHT_FROM ? store : null;
   }
+
+  /** An image is wanted again only while it's in the context, so with light messages not many are kept. */
+  private keepFewImages(): void { this.blobManager.keepAtMost(256 << 20); }
 
   /**
    * Every message of the slot as its few always-needed fields, with its content and larger metadata
@@ -2354,12 +2373,11 @@ export class MessageStore {
     const store = this.placed();
     const places = store && placesOf(store, this.stateId);
     if (!places) return null;
+    this.keepFewImages();
     if (!this.light) {
       const saved = store.getDerived(this.factsName());
       this.savedParts = saved.length;
       this.light = saved.flatMap((part) => decode(part.toString('utf8'), this.reader));
-      // An image is wanted again only while it's in the context, so not many are kept.
-      this.blobManager.keepAtMost(256 << 20);
     }
     const had = this.light;
     const used = new Uint8Array(had.length);
@@ -2388,10 +2406,10 @@ export class MessageStore {
     const fresh: LightMessage[] = [];
     for (let a = 0; a < missing.length; a += 2000) {
       const at = missing.slice(a, a + 2000);
-      (itemsAt(store, at.map((i) => places[i]!)) as StoredMessageInternal[]).forEach((internal, k) => {
-        const light = this.lighten(internal, places[at[k]!]!, builder);
+      (itemsAlikeAt(store, at.map((i) => places[i]!)) as Array<StoredMessageInternal | null>).forEach((internal, k) => {
+        const light = internal && this.lighten(internal, places[at[k]!]!, builder);
         if (light) fresh.push(light);
-        out[at[k]!] = (light ?? internal) as StoredMessageInternal;
+        out[at[k]!] = (light ?? internal ?? store.getStateItemJson(this.stateId, at[k]!)) as StoredMessageInternal;
       });
     }
     this.light = out.filter((m) => m instanceof LightMessage) as unknown as LightMessage[];
@@ -2426,6 +2444,7 @@ export class MessageStore {
     const store = this.placed();
     const places = store && placesOf(store, this.stateId);
     if (!places || places.length !== internals.length) return;
+    this.keepFewImages();
     const builder = new TableBuilder();
     const fresh: LightMessage[] = [];
     const end = internals.length - WHOLE_TAIL;
