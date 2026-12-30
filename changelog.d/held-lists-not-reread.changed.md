@@ -5,4 +5,5 @@
   that are left, such as a merge's checks, share one copy while nothing writes
   the list. This replaces the one shared read per compression of 0.30.2. On a
   chronicle that says where it keeps each item of a list, a merge's checks still
-  read only the entries written since.
+  keep what they know about each entry, and fetch single entries again when they
+  need their texts.
