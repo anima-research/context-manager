@@ -3700,11 +3700,11 @@ export class ContextManager {
    * a layout of any other version without it is refused, writing nothing.
    *
    * Throws DurabilityLostError when it meets a failed fsync of chronicle's log
-   * that still stands; any other error of the store's passes as it is. The
-   * first loss at acceptance is logged once per handle and its
-   * context-manager-created views. A successful journal sync rearms the
-   * warning; recovery outside the journal alone may go unnoticed. An
-   * acceptance that needs no sync isn't refused.
+   * that still stands, with chronicle's error as its cause; any other error
+   * that escapes the journal passes as it is. The first loss at acceptance is
+   * logged once per handle and its context-manager-created views. A successful
+   * journal sync rearms the warning; recovery outside the journal alone may go
+   * unnoticed. An acceptance that needs no sync isn't refused.
    */
   acceptRound(args: {
     provenance: CompileProvenance;

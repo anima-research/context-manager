@@ -773,6 +773,10 @@ describe('fold journal', () => {
       thrown = lost;
       refusesAsLost(cm, next, lost);
       assert.equal(lines.length, 3);
+      // An answer that needs no sync comes while the loss stands, and doesn't end it.
+      assert.equal(cm.acceptRound({ provenance })?.id, change!.id);
+      refusesAsLost(cm, next, lost);
+      assert.equal(lines.length, 3);
       thrown = null;
       assert.equal(cm.acceptRound({ provenance: next })?.kind, 'change');
 
