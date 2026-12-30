@@ -720,7 +720,7 @@ describe('fold journal', () => {
     ['message', Object.assign(new Error('Durability lost: fsync of the record log failed'), { code: 'GenericFailure' })],
     ['code', Object.assign(new Error('fsync failed'), { code: 'DurabilityLost' })],
   ] as const) {
-    it(`acceptRound throws DurabilityLostError, known by its ${by}, and logs a loss once until a record is durable`, () => collectingLosses(async (lines) => {
+    it(`acceptRound throws DurabilityLostError, known by its ${by}, and logs a loss once until the journal syncs again`, () => collectingLosses(async (lines) => {
       const real = JsStore.openOrCreate({ path: STORE });
       let thrown: unknown = null;
       let syncsBeforeLoss = 0;
@@ -809,7 +809,12 @@ describe('fold journal', () => {
     const lost = Object.assign(new Error('Durability lost: fsync of the record log failed'), { code: 'DurabilityLost' });
     let failing = false;
     let syncsBeforeLoss = 0;
+    let appendsFail = false; // as from chronicle 0.8, while the failure stands
     const flaky = (real: JsStore): JsStore => wrapStore(real, {
+      appendJson: (type: string, value: unknown) => {
+        if (failing && appendsFail) throw lost;
+        return real.appendJson(type, value);
+      },
       sync: () => {
         if (failing && syncsBeforeLoss-- <= 0) throw lost;
         real.sync();
@@ -867,13 +872,19 @@ describe('fold journal', () => {
     try {
       const other = await openOn(flaky(otherReal));
       add(other, 1);
+      appendsFail = true;
       refusesAsLost(other, await provenanceOf(other), lost);
       assert.equal(lines.length, 5, 'another store says so itself');
-      failing = false;
-      assert.ok(other.getStoreId(), 'read, and synced');
-      failing = true;
-      refusesAsLost(other, await provenanceOf(other), lost);
-      assert.equal(lines.length, 6, 'the sync of the store id counts too');
+      // The syncs of the store id count too: minted here, read on a new view.
+      const view = await other.derive({ branch: 'view', strategy: new ScriptedStrategy() });
+      for (const cm of [other, view]) {
+        const logged: number = lines.length;
+        failing = false;
+        assert.ok(cm.getStoreId());
+        failing = true;
+        refusesAsLost(cm, await provenanceOf(cm), lost);
+        assert.equal(lines.length, logged + 1);
+      }
     } finally {
       otherReal.close();
       rmSync(path, { recursive: true, force: true });
