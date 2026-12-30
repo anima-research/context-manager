@@ -337,6 +337,8 @@ describe('messages whose content stays in the store', () => {
     class Twice extends MessageStore { override estimateTokens(message: StoredMessage): number { return 2 * super.estimateTokens(message); } }
     const twice = (message: StoredMessage) => new Default().extra(mergeMessageStoreViews(new Twice(manager.getStore(), { namespace: 'other' }) as never, [inner(manager) as never]), message);
     assert.equal(twice(all(manager)[1]!), twice({ ...all(manager)[1]! }), 'so does a store that prices its own way');
+    const copied = { ...inner(manager), ...(manager as unknown as { messageStore: { createView(): object } }).messageStore.createView(), estimateTokens: (message: StoredMessage) => Math.ceil((message.content[0] as { text: string }).text.length / 2.9) };
+    assert.equal(new Default().extra(copied, all(manager)[1]!), new Default().extra(copied, { ...all(manager)[1]! }), 'and a copied view with prices of its own');
     assert.equal(new Default().price(manager), own);
     await manager.close();
   });

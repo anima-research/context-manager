@@ -46,8 +46,6 @@ export interface MessageStoreView {
   length(): number;
   /** Estimate tokens for a message */
   estimateTokens(message: StoredMessage): number;
-  /** Whether those are the default estimator's prices, which message facts hold. */
-  readonly pricesByFacts?: boolean;
   /**
    * Closed-loop estimator calibration (optional — MessageStore provides it).
    * The strategy owns the factor (see MessageStore's tokenCalibration). A view

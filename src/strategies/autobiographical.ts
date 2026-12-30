@@ -25519,15 +25519,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const facts = factsOf(msg);
     if (!facts || this.prunedForSend(store, msg) !== msg || !this.cutIsOurs()) return this.cappedForSend(store, msg, msgCap).extra;
     if (!(msgCap > 0) || facts.text <= msgCap) return 0;
-    // What a cut changes depends on who prices it.
-    if (!store.pricesByFacts) return this.cappedForSend(store, msg, msgCap).extra;
     const calibration = store.getTokenCalibration?.() ?? 1;
-    const kept = facts.extra;
+    const kept = this._cappedExtra.get(facts);
     if (kept && kept.cap === msgCap && kept.calibration === calibration) return kept.value;
     const value = this.cappedForSend(store, msg, msgCap).extra;
-    facts.extra = { cap: msgCap, calibration, value };
+    this._cappedExtra.set(facts, { cap: msgCap, calibration, value });
     return value;
   }
+  /** What a cut changes depends on who prices it, so each strategy keeps its own. */
+  private readonly _cappedExtra = new WeakMap<object, { cap: number; calibration: number; value: number }>();
 
   private cutIsOurs(): boolean {
     return this.truncateContent === AutobiographicalStrategy.prototype.truncateContent

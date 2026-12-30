@@ -1340,11 +1340,6 @@ export class MessageStore {
     return this.store.getStateLen(this.stateId) ?? 0;
   }
 
-  /** Whether its prices are those facts hold, the default estimator's. */
-  get pricesByFacts(): boolean {
-    return this.tokenEstimator === defaultTokenEstimator && this.estimateTokens === MessageStore.prototype.estimateTokens;
-  }
-
   /**
    * Estimate tokens for a message.
    */
@@ -1597,7 +1592,6 @@ export class MessageStore {
       setTokenCalibration: (f: number) => this.setTokenCalibration(f),
       getTokenCalibration: () => this.getTokenCalibration(),
       estimateTokens: (msg) => this.estimateTokens(msg),
-      pricesByFacts: this.pricesByFacts,
     };
   }
 

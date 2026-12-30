@@ -26,8 +26,6 @@ export interface MessageFacts {
   tools?: ToolFact[];
   images?: ImageFact[];
   systemChange?: true;
-  /** The price of what the cap changes, for one cap and calibration. */
-  extra?: { cap: number; calibration: number; value: number };
 }
 
 /** Marks an object as made from a light message. A private field, so that no copy, comparison or listing of the object sees it. */
@@ -279,7 +277,6 @@ export class LightMessage implements MessageFacts {
   /** The message readers see, once made. */
   view: StoredMessage | null = null;
   loaded: WeakRef<Loaded> | null = null;
-  extra: MessageFacts['extra'] = undefined;
   tokens: number | number[];
   text: number;
   salience: number;
