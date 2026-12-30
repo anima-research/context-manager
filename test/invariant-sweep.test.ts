@@ -57,6 +57,18 @@ describe('invariant sweep over generated stores', () => {
     assert.deepEqual(await run(), await run());
   });
 
+  for (const mode of MODES.keys()) {
+    if (!mode.startsWith('autobiographical')) continue;
+    it(`${mode}: a pin on one message of a call and its results covers them all (#564)`, async () => {
+      const known = KNOWN_FAILURES.find(({ kind }) => kind === 'a pin covers only part of a call and its results')!;
+      for (const store of [{ ...known.shownBy, mode }, generateStore(2, mode)]) {
+        assert.ok(store.ops.some((op) => op.op === 'pin' && op.alone), 'premise: the store pins one message');
+        const { found } = await runStore(store);
+        assert.ok(!found.some(({ kind }) => kind === known.kind), JSON.stringify(found));
+      }
+    });
+  }
+
   for (const { issue, kind, modes, shownBy } of KNOWN_FAILURES) {
     it(`known failure, ${issue}: ${kind} (${modes.source})`, async () => {
       const { found } = await runStore(shownBy);

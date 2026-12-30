@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, KnowledgeStrategy } from '../src/index.js';
+import type { PinLevelOptions, ProtectedRange } from '../src/types/index.js';
 import { FOLDING_MODES } from './_harness/folding-modes.js';
 
 const text = (label: string, words = 5): ContentBlock[] => [{ type: 'text', text: `${label} `.repeat(words) }];
@@ -27,7 +28,7 @@ type Strategy = typeof AutobiographicalStrategy | typeof KnowledgeStrategy;
 class Fixture {
   cm!: ContextManager;
   ids: string[] = [];
-  constructor(readonly dir: string, readonly config: Record<string, unknown>, readonly Kind: Strategy) {}
+  constructor(readonly dir: string, public config: Record<string, unknown>, readonly Kind: Strategy) {}
   get strategy(): AutobiographicalStrategy {
     return this.cm.getStrategy() as AutobiographicalStrategy;
   }
@@ -43,8 +44,10 @@ class Fixture {
     });
     this.cm.setToolDefinitions([{ name: 'read', description: 'reads', inputSchema: { type: 'object', properties: {} } }]);
   }
-  async reopen(): Promise<void> {
+  /** Opens the store again, under `config` where it's given. */
+  async reopen(config = this.config): Promise<void> {
     await this.cm.close();
+    this.config = config;
     await this.open();
   }
   add(...rows: ContentBlock[][]): void {
@@ -57,7 +60,7 @@ class Fixture {
     this.add(...Array.from({ length: n }, (_, i) => text(`later${i}`, 150)));
     for (let i = 0; i < 60; i++) await this.cm.tick();
   }
-  pin(first: number, last = first, opts?: Parameters<ContextManager['pinRange']>[2]): string {
+  pin(first: number, last = first, opts?: PinLevelOptions): string {
     return this.cm.pinRange(this.ids[first]!, this.ids[last]!, opts);
   }
   /** The first and last positions each pin is stored with. */
@@ -93,6 +96,10 @@ function warnings(t: { mock: { method: (o: object, m: string, f: (...a: unknown[
   return out;
 }
 const HALF = /without its other half/;
+const UNSEEN = /isn't in the strategy's view/;
+const EARLY = [0, 1, 2, 3].map((i) => text(`early${i}`, 150));
+const KV = FOLDING_MODES.filter(([mode]) => mode.startsWith('kv-'));
+const LONG_BUDGET = 100_000;
 
 describe('a pin on one half of a tool call and its result covers both', () => {
   for (const [mode, config] of FOLDING_MODES) {
@@ -104,7 +111,7 @@ describe('a pin on one half of a tool call and its result covers both', () => {
       it(`${mode}: ${half}, pinned before or after compression: both are sent, also after a reopen`, async () => {
         for (const when of ['before', 'after']) {
           await using(config, async (f) => {
-            f.add(...[0, 1, 2, 3].map((i) => text(`early${i}`, 150)), call('a'), result('a'));
+            f.add(...EARLY, call('a'), result('a'));
             if (when === 'before') pin(f);
             await f.later();
             if (when === 'after') pin(f);
@@ -133,32 +140,86 @@ describe('a pin on one half of a tool call and its result covers both', () => {
   });
 
   for (const [mode, config] of FOLDING_MODES) {
-    const reads = mode.startsWith('kv-');
-    it(`${mode}: a pin with a level ${reads ? 'is stored as named, since the solver reads it' : 'covers both halves, since it keeps them raw here'}`, async () => {
+    it(`${mode}: a pin with a level above 0 is stored as named, and one at 0 covers both halves`, async () => {
       await using(config, async (f) => {
         f.add(text('start'), call('a'), result('a'), text('end'));
         f.pin(2, 2, { maxLevel: 1 });
         f.cm.markDocument(f.ids[2]!, { level: 1 });
         f.cm.pinAtLevel(f.ids[2]!, f.ids[2]!, 0);
         f.pin(2, 2, { maxLevel: 0 });
-        const bounded = reads ? [2, 2] : [1, 2];
-        assert.deepEqual(f.spans(), [bounded, bounded, [1, 2], [1, 2]]);
-        assert.deepEqual(f.cm.listPins().map((p) => [p.level, p.maxLevel]), [[undefined, 1], [1, undefined], [0, undefined], [undefined, 0]]);
+        f.pin(2, 2, { level: 0, maxLevel: 1 });
+        assert.deepEqual(f.spans(), [[2, 2], [2, 2], [1, 2], [1, 2], [1, 2]]);
+        assert.deepEqual(f.cm.listPins().map((p) => [p.level, p.maxLevel]),
+          [[undefined, 1], [1, undefined], [0, undefined], [undefined, 0], [0, undefined]]);
+      });
+    });
+
+    it(`${mode}: the level a pin is stored with decides, not an invalid one it was asked for`, async () => {
+      await using(config, async (f) => {
+        f.add(text('start'), call('a'), result('a'), text('end'));
+        f.pin(2, 2, { level: -1, maxLevel: 1 });
+        f.cm.markDocument(f.ids[2]!, { level: 0.5 });
+        assert.deepEqual(f.spans(), [[2, 2], [1, 2]]);
+        assert.deepEqual(f.cm.listPins().map((p) => [p.level, p.maxLevel]), [[undefined, 1], [undefined, undefined]]);
       });
     });
   }
 
-  for (const [mode, config] of FOLDING_MODES.filter(([name]) => name.startsWith('kv-'))) {
+  for (const [mode, config] of KV) {
     it(`${mode}: a level mark on one result doesn't fold another result of the same message that is pinned raw`, async () => {
-      for (const rawFirst of [true, false]) {
-        await using(config, async (f) => {
-          f.add(...[0, 1, 2, 3].map((i) => text(`early${i}`, 150)), call('a', 'b'), result('a'), result('b'));
-          const marks = [() => f.pin(5), () => f.cm.markDocument(f.ids[6]!, { level: 1 })];
-          for (const mark of rawFirst ? marks : marks.reverse()) mark();
-          await f.later();
-          assert.equal((await f.answered()).a, true, `raw pin ${rawFirst ? 'first' : 'last'}`);
-        });
+      for (const bound of [{ level: 1 }, { level: -1, maxLevel: 1 }]) {
+        for (const rawFirst of [true, false]) {
+          await using(config, async (f) => {
+            f.add(...EARLY, call('a', 'b'), result('a'), result('b'));
+            const marks = [() => f.pin(5), () => f.cm.markDocument(f.ids[6]!, bound)];
+            for (const mark of rawFirst ? marks : marks.reverse()) mark();
+            await f.later();
+            assert.equal((await f.answered()).a, true, `raw pin ${rawFirst ? 'first' : 'last'}, ${JSON.stringify(bound)}`);
+          });
+        }
       }
+    });
+
+    for (const [made, madeUnder] of FOLDING_MODES.filter(([name]) => !name.startsWith('kv-'))) {
+      it(`a level mark made under ${made} takes no other result from a raw pin once ${mode} reads it`, async () => {
+        for (const raw of [[4, 6], [5, 5]] as const) {
+          await using(madeUnder, async (f) => {
+            f.add(...EARLY, call('a', 'b'), result('a'), result('b'));
+            f.pin(raw[0], raw[1]);
+            f.cm.markDocument(f.ids[6]!, { level: 1 });
+            await f.reopen(config);
+            await f.later();
+            assert.equal((await f.answered(LONG_BUDGET)).a, true, `raw pin over ${raw}`);
+            assert.deepEqual(f.spans(), [[4, 6], [6, 6]]);
+          });
+        }
+      });
+    }
+  }
+
+  // The strategy's own methods, which a host that kept the strategy can call.
+  class Plain extends AutobiographicalStrategy {
+    override pinRange(first: string, last: string, opts?: PinLevelOptions): string { return super.pinRange(first, last, opts); }
+    override markDocument(id: string, opts?: PinLevelOptions): string { return super.markDocument(id, opts); }
+  }
+  for (const [name, pin, Kind] of [
+    ['the strategy\'s pinRange', (f: Fixture) => f.strategy.pinRange(f.ids[5]!, f.ids[5]!), AutobiographicalStrategy],
+    ['the strategy\'s markDocument', (f: Fixture) => f.strategy.markDocument(f.ids[5]!), AutobiographicalStrategy],
+    ['the strategy\'s pinAtLevel at 0', (f: Fixture) => f.strategy.pinAtLevel(f.ids[5]!, f.ids[5]!, 0), AutobiographicalStrategy],
+    ['the manager\'s pinRange, over an override that passes three arguments on', (f: Fixture) => f.pin(5), Plain],
+    ['the manager\'s markDocument, over an override that passes two arguments on', (f: Fixture) => f.cm.markDocument(f.ids[5]!), Plain],
+  ] as const) {
+    it(`${name}: covers both`, async () => {
+      await using({ adaptiveResolution: true, foldingStrategy: 'kv-stable' }, async (f) => {
+        f.add(...EARLY, call('a'), result('a'));
+        pin(f);
+        await f.later();
+        assert.deepEqual(await f.answered(), { a: true });
+        await f.reopen();
+        await f.later(10);
+        assert.deepEqual(await f.answered(), { a: true }, 'reopened, with more traffic');
+        assert.deepEqual(f.spans(), [[4, 5]]);
+      }, Kind);
     });
   }
 
@@ -286,14 +347,60 @@ describe('a pin on one half of a tool call and its result covers both', () => {
     });
   });
 
+  for (const [mode, config] of FOLDING_MODES.filter(([name]) => name !== 'hierarchical')) {
+    it(`${mode}: a pin on a long message whose part with the call is locked covers neither half, and isn't widened`, async (t) => {
+      const logged = warnings(t);
+      await using(config, async (f) => {
+        f.add(...EARLY, [...text('long', 6000), ...call('a')], [{ type: 'tool_result', toolUseId: 'a', content: 'FACT-a '.repeat(4000) }], text('end'));
+        await f.later();
+        await f.answered(6_000);
+        const parts = f.cm.getAllMessages().filter((m) => m.bodyGroupId !== undefined);
+        assert.ok(parts.length > 2 && has(parts[0]!.content, 'tool_use'), 'premise: the call is in the first of several parts');
+        f.strategy.lockChunk(parts[0]!.id);
+        const last = parts.at(-1)!.id;
+        logged.length = 0;
+        f.cm.markDocument(last);
+        // Over the call and its result, 23,000 tokens, the pin would be refused.
+        await f.cm.compile({ maxTokens: 14_000, reserveForResponse: 0 });
+        assert.deepEqual(f.cm.listPins().map((p) => [p.firstMessageId, p.lastMessageId]), [[last, last]]);
+        assert.deepEqual(logged.filter((l) => HALF.test(l)), []);
+        // Named itself, the locked part is covered: then the result is followed.
+        f.cm.pinRange(parts[0]!.id, parts[0]!.id);
+        assert.deepEqual([f.cm.listPins()[1]!.firstMessageId, f.cm.listPins()[1]!.lastMessageId], [parts[0]!.id, f.ids[5]]);
+      });
+    });
+  }
+
   it('a pin stored before this stays as it is', async () => {
     await using(ADAPTIVE, async (f) => {
       f.add(text('start'), call('a'), result('a'), text('end'));
-      // Without the manager's view, the strategy stores the ids as named, as before.
-      f.strategy.pinRange(f.ids[2]!, f.ids[2]!);
+      const inner = f.strategy as unknown as { pins: ProtectedRange[]; persistPins(): void };
+      inner.pins.push({ id: 'pin-0', kind: 'pin', firstMessageId: f.ids[2]!, lastMessageId: f.ids[2]!, created: 0 });
+      inner.persistPins();
       await f.reopen();
       await f.later();
       assert.deepEqual(f.spans(), [[2, 2]]);
+    });
+  });
+
+  it('follows only what the strategy is shown: a pin made before its messages are presented stays as named, with a log line', async (t) => {
+    const logged = warnings(t);
+    await using(ADAPTIVE, async (f) => {
+      f.add(text('start'));
+      f.cm.presentRows([]);
+      f.add(call('a'), result('a'));
+      f.pin(2);
+      assert.equal(logged.splice(0).filter((l) => UNSEEN.test(l)).length, 1, 'neither is presented');
+      f.cm.presentRows([f.ids[1]!]);
+      f.cm.markDocument(f.ids[2]!);
+      assert.equal(logged.splice(0).filter((l) => UNSEEN.test(l)).length, 1, 'the result isn\'t presented');
+      f.pin(1);
+      assert.equal(logged.splice(0).filter((l) => HALF.test(l)).length, 1, 'the call is, without its result');
+      f.cm.presentRows([f.ids[2]!]);
+      assert.deepEqual(f.spans(), [[2, 2], [2, 2], [1, 1]], 'presenting them widens no pin');
+      f.pin(2);
+      assert.deepEqual(f.spans().at(-1), [1, 2]);
+      assert.deepEqual(logged.filter((l) => HALF.test(l) || UNSEEN.test(l)), []);
     });
   });
 

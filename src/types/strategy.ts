@@ -1202,10 +1202,8 @@ export function isResettableStrategy(s: ContextStrategy): s is ResettableStrateg
  * AutobiographicalStrategy.
  */
 export interface PinnableStrategy extends ContextStrategy {
-  /** The manager passes its view of the messages as `store`, so the strategy
-   *  can store a wider range than the ids name. */
-  pinRange(firstMessageId: string, lastMessageId: string, opts?: PinLevelOptions, store?: MessageStoreView): string;
-  markDocument(messageId: string, opts?: PinLevelOptions, store?: MessageStoreView): string;
+  pinRange(firstMessageId: string, lastMessageId: string, opts?: PinLevelOptions): string;
+  markDocument(messageId: string, opts?: PinLevelOptions): string;
   unpin(pinId: string): boolean;
   listPins(): ReadonlyArray<ProtectedRange>;
 }
@@ -3468,9 +3466,10 @@ export function getSummaryParentId(s: SummaryEntry): string | undefined {
  *   information the agent wants to keep; semantically identical to a
  *   single-message pin, distinguished by metadata for tooling.
  *
- * With `AutobiographicalStrategy`, either kind made raw on one half of a tool
- * call and its result is stored with a wider first and last id, over both
- * (`toolPairSpan`), so a document mark can span several messages.
+ * `AutobiographicalStrategy` stores either kind, made raw on one half of a
+ * tool call and its result, with a wider first and last id, over both, so a
+ * document mark can span several messages. One with a bound above 0 keeps
+ * the ids it was made with.
  */
 export interface ProtectedRange {
   /** Stable id assigned at pin time. */

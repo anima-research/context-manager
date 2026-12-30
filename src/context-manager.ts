@@ -4233,11 +4233,15 @@ export class ContextManager {
    * `ProtectedRange` names holds it, which can compress a message a raw pin
    * covers.
    *
-   * With `AutobiographicalStrategy`, a raw pin that would cover only one half of a
-   * tool call and its result is stored as a wider range that covers both, and
-   * the messages between them, where the two are at most 7 messages apart.
-   * `KnowledgeStrategy` stores it as named. Returns the new pin id; `listPins`
-   * shows the range it was stored with.
+   * `AutobiographicalStrategy` widens a new raw pin that covers only one half
+   * of a tool call and its result, like a single range pin over both: it
+   * includes the messages between them, and follows the other pairs it meets,
+   * up to 7 messages per pair and 7 extra messages at each end. A pin with a
+   * bound above 0 is stored as named, under every solver, and so is any pin
+   * of `KnowledgeStrategy`. Pin once both messages are in the strategy's view
+   * (after `presentRows` where a host uses it): one that comes in later
+   * doesn't widen the pin. Returns the new pin id; `listPins` shows the range
+   * it was stored with.
    *
    * Throws if the active strategy doesn't support pins.
    */
@@ -4246,7 +4250,7 @@ export class ContextManager {
     if (!isPinnableStrategy(this.strategy)) {
       throw new Error('Active strategy does not support pins');
     }
-    return this.strategy.pinRange(firstMessageId, lastMessageId, opts, this.strategyMessageView());
+    return this.strategy.pinRange(firstMessageId, lastMessageId, opts);
   }
 
   /**
@@ -4281,15 +4285,15 @@ export class ContextManager {
    * Under `kv-stable`, a mark with `level` (not `maxLevel`) holds whole each
    * summary it reaches, so a locked part that shares a summary with a part
    * the mark covers renders at the level the mark holds that summary at.
-   * A mark on one half of a tool call and its result is stored as a range over
-   * both, as `pinRange` does. Returns the new pin id.
+   * `AutobiographicalStrategy` widens a raw mark on one half of a tool call
+   * and its result as `pinRange` does. Returns the new pin id.
    */
   markDocument(messageId: MessageId, opts?: PinLevelOptions): string {
     this.requireInitialized('markDocument');
     if (!isPinnableStrategy(this.strategy)) {
       throw new Error('Active strategy does not support documents');
     }
-    return this.strategy.markDocument(messageId, opts, this.strategyMessageView());
+    return this.strategy.markDocument(messageId, opts);
   }
 
   /** Remove a pin or document mark. Returns true if removed. */
