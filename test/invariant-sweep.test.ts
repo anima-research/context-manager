@@ -144,6 +144,20 @@ describe('the price check of the sweep', () => {
     assert.ok((await kindsIn(memories)).includes(UNEXPLAINED));
   });
 
+  for (const wrong of [1, 2]) {
+    it(`catches a wrong trace of a request that is sent twice, in its attempt ${wrong}`, async ({ mock }) => {
+      const store = inStore('autobiographical/kv-stable', [say(60, 'refused'), say(60), say(60), say(400)], { sourceOnlyFallback: true });
+      const { estimateCompressionRequestTokens: estimate } = strategy;
+      const asked: string[] = [];
+      mock.method(strategy, 'estimateCompressionRequestTokens', function (this: Pricing, request: unknown) {
+        return estimate.call(this, request) + (asked.push(JSON.stringify(request)) === wrong ? 500 : 0);
+      });
+      const found = await kindsIn(store);
+      assert.ok(asked.length === 2 && asked[0] === asked[1], 'premise: one request, sent twice');
+      assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+    });
+  }
+
   it('catches a document priced by its pages, as long as no adapter sends one', async ({ mock }) => {
     const store = MessageStore.prototype as unknown as { computeBlockTokensRaw(block: ContentBlock): number };
     const { computeBlockTokensRaw: price } = store;

@@ -278,17 +278,18 @@ const viewOf = (cm: ContextManager): MessageStoreView =>
 
 const LOG_SETTING = 'CONTEXT_MANAGER_COMPRESSION_LOG';
 
-/** Gives each call the estimate of the trace that names its request, and empties the log for the next turn. */
+/** Gives each call the estimate of its own trace, and empties the log for the next turn. A request sent again has a trace for each time, in order. */
 function takeTraces(log: string, calls: readonly WatchedCall[]): void {
   if (!existsSync(log)) return;
-  const stated = new Map<string, number>();
+  const stated = new Map<string, number[]>();
   for (const line of readFileSync(log, 'utf8').split('\n')) {
     if (!line.includes('"compression:attempt"')) continue;
-    const { requestHash, estimatedTokens } = (JSON.parse(line) as { metadata: { requestHash: string; estimatedTokens: number } }).metadata;
-    stated.set(requestHash, estimatedTokens);
+    const { requestHash, estimatedTokens, outcome } = (JSON.parse(line) as { metadata: { requestHash: string; estimatedTokens: number; outcome?: string } }).metadata;
+    if (outcome === 'admission_rejected') continue; // never sent
+    stated.set(requestHash, [...stated.get(requestHash) ?? [], estimatedTokens]);
   }
   rmSync(log);
-  for (const call of calls) call.statedTokens = stated.get(createHash('sha256').update(JSON.stringify(call.asked)).digest('hex')) ?? null;
+  for (const call of calls) call.statedTokens = stated.get(createHash('sha256').update(JSON.stringify(call.asked)).digest('hex'))?.shift() ?? null;
 }
 
 function windowsOf(strategy: ContextStrategy, view: MessageStoreView): Windows | null {
