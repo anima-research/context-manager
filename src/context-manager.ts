@@ -3699,11 +3699,11 @@ export class ContextManager {
    * across the upgrade), is read as counting store sequences, which it did;
    * a layout of any other version without it is refused, writing nothing.
    *
-   * Throws DurabilityLostError when the store can't make the record durable,
-   * and logs that once, and again only for a loss after a record was made
-   * durable: once for managers that share a store object or were derived from
-   * one another, and separately for one on another handle. An acceptance that
-   * needs no sync isn't refused.
+   * Throws DurabilityLostError when the store can't make the record durable.
+   * The first loss at acceptance is logged once per handle and its
+   * context-manager-created views. A successful journal sync rearms the
+   * warning; recovery outside the journal alone may go unnoticed. An
+   * acceptance that needs no sync isn't refused.
    */
   acceptRound(args: {
     provenance: CompileProvenance;

@@ -354,11 +354,14 @@ interface LatestLayout extends StoredLayout {
  * again, and durable writes resume when one succeeds; on 0.6 and 0.7 only
  * reopening the store resumes them. Reopening is the host's to do.
  *
- * The round's record may be in the log already, its receipt not announced. On
- * the same open store, accept it again with the same provenance once durable
- * writes resume. After a reopen, check first that the messages it names are
- * still there: what a failed fsync covered can be lost, and an acceptance
- * doesn't check them.
+ * The round's record may be in the log already, its receipt not announced.
+ * Once durable writes resume, retry on the original manager with the same
+ * provenance and original round arguments (acceptedAt, usage and
+ * presentation). After reopening, retry only if you can verify that the branch
+ * and state described by the compile survived, including message identities
+ * and contents, the window's ordinal-to-message mapping and any referenced
+ * summaries. A failed sync can lose that state; acceptance does not verify it.
+ * If unsure, don't replay the old provenance.
  */
 export class DurabilityLostError extends Error {
   readonly code = 'DurabilityLost';
@@ -379,7 +382,7 @@ function isDurabilityLost(err: unknown): boolean {
   }
 }
 
-/** Whether a store's lost durability has been logged; cleared once an acceptance or a query has made its record durable. */
+/** Whether a store's lost durability has been logged since the journal last synced it (syncStore). */
 const lossReports = new WeakMap<JsStore, { logged: boolean }>();
 
 function lossReport(store: JsStore): { logged: boolean } {
@@ -391,6 +394,12 @@ function lossReport(store: JsStore): { logged: boolean } {
 /** A view fails and recovers with the store it's of, so one line covers both. */
 export function shareLossReport(store: JsStore, view: JsStore): void {
   lossReports.set(view, lossReport(store));
+}
+
+/** Every sync the journal does: one that succeeds rearms the line for the next loss. */
+function syncStore(store: JsStore): void {
+  store.sync();
+  lossReport(store).logged = false;
 }
 
 /** Run an acceptance: lost durability is logged once, and thrown as DurabilityLostError. */
@@ -428,7 +437,7 @@ export function existingStoreIdentity(store: JsStore): string | null {
     if (parsed && typeof parsed.storeId === 'string' && parsed.storeId) {
       // It may be the record of a mint whose sync failed, durable or not:
       // make it durable before anyone is told it, as after a mint.
-      store.sync();
+      syncStore(store);
       storeIdentityCache.set(store, parsed.storeId);
       return parsed.storeId;
     }
@@ -448,7 +457,7 @@ export function storeIdentity(store: JsStore): string {
     console.error(`[fold-journal] the store's identity record${ids.length === 1 ? '' : 's'} ${ids.join(', ')} can't be read; receipts from now on name a new storeId, ${storeId}`);
   }
   store.appendJson(STORE_IDENTITY_RECORD, { v: 1, storeId, mintedAt: new Date().toISOString() });
-  store.sync();
+  syncStore(store);
   storeIdentityCache.set(store, storeId);
   return storeId;
 }
@@ -605,7 +614,7 @@ function storeIndex(store: JsStore): StoreIndex {
       // One sync makes everything present at open durable, so a compile can
       // carry any of it as its mark: a record a crash could still take might
       // have its id reissued.
-      store.sync();
+      syncStore(store);
       built.durable = built.ids.length;
       built.newest = readHead(store, built, built.ids[built.ids.length - 1]!);
       for (let i = built.ids.length - 1; i >= 0 && !built.mark; i--) {
@@ -946,9 +955,8 @@ export class FoldJournal {
   /** Sync, unless the record is known durable already. */
   private makeDurable(index: StoreIndex, id: string): void {
     if (positionAfter(index.ids, id) <= index.durable) return;
-    this.store.sync();
+    syncStore(this.store);
     markDurable(index);
-    lossReport(this.store).logged = false;
   }
 
   /** The branch as far as the records say, read back from the newest record. */
@@ -1266,13 +1274,13 @@ export class FoldJournal {
       // only by sync, and Chronicle 0.4 does not advance it from the log on
       // open, so a record synced alone could outlive the state it names
       // after an unclean stop: make that state durable first.
-      this.store.sync();
+      syncStore(this.store);
       markDurable(index);
       written = this.store.appendJson(ACCEPTED_LAYOUT_RECORD, record);
       // Then the record itself, before anyone hears of it: the caller marks
       // the round accepted and listeners project the receipt once this
       // returns.
-      this.store.sync();
+      syncStore(this.store);
     } catch (err) {
       this.latest.delete(key);
       index.stale = true;
@@ -1283,7 +1291,6 @@ export class FoldJournal {
     index.newest = head;
     noteRecord(index, head);
     markDurable(index);
-    lossReport(this.store).logged = false;
     this.latest.set(key, {
       recordId: written.id,
       format,
