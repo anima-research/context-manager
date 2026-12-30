@@ -11,26 +11,17 @@ import { AutobiographicalStrategy, type Chunk } from './autobiographical.js';
 import type { ConfigLayer } from '../config-provenance.js';
 import { systemChangePositions } from '../system-changes.js';
 
-/** The older tool names, which old stores still hold. */
-const COLON_NAMES = {
-  research: ['mcpl:', 'zulip:'],
-  subagent: ['subagent:'],
-  lesson: ['lessons:create', 'lessons:update'],
-};
-// agent-framework names a tool `<module>--<tool>`, and an MCPL server's
-// `mcpl--<server>--<tool>` unless its toolPrefix says otherwise.
-const DEFAULT_NAMES = {
-  research: ['mcpl--', 'zulip--', ...COLON_NAMES.research],
-  subagent: ['subagent--', ...COLON_NAMES.subagent],
-  lesson: ['lessons--create', 'lessons--update', ...COLON_NAMES.lesson],
-};
+const DEFAULT_RESEARCH_PREFIXES = ['mcpl:', 'zulip:'];
+const DEFAULT_SUBAGENT_PREFIXES = ['subagent:'];
+const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
 
-/**
- * The rules rebuildChunks cuts by, stored on each L1 (SummaryEntry.chunkRules).
- * An L1 without them was cut by the earlier rules: only the colon names were
- * defaults, and a phase could end before a call's result or after a thin run.
- */
-const CHUNK_RULES = 2;
+// The names agent-framework gives the same tools today. Where the host set no
+// list of its own they decide what a new chunk is summarized as (summaryPhase),
+// but not where chunks end: chunks are cut again on every open, and a store
+// whose chunks no longer match its summaries can fail to open (#566).
+const CURRENT_RESEARCH_PREFIXES = ['mcpl--', 'zulip--'];
+const CURRENT_SUBAGENT_PREFIXES = ['subagent--'];
+const CURRENT_LESSON_NAMES = ['lessons--create', 'lessons--update'];
 
 /**
  * Domain-aware compression strategy for knowledge extraction workflows.
@@ -98,16 +89,6 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     return live;
   }
 
-  /** The rules messages no L1 covers are cut by. */
-  protected get chunkRules(): number | undefined {
-    return CHUNK_RULES;
-  }
-
-  protected override pushSummary(entry: SummaryEntry): void {
-    if (entry.level === 1) entry.chunkRules = this.chunkRules;
-    super.pushSummary(entry);
-  }
-
   protected heldBackChunks(): Set<number> {
     return new Set();
   }
@@ -138,9 +119,9 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     // that already covers some of them. Where the chunks already match the
     // summaries, the walk closes there anyway. An L2's sources are summaries,
     // not messages.
-    const coveredBy = new Map<string, SummaryEntry>();
+    const coveredBy = new Map<string, string>();
     for (const s of this.summaries) {
-      if (s.level === 1) for (const id of s.sourceIds) coveredBy.set(id, s);
+      if (s.level === 1) for (const id of s.sourceIds) coveredBy.set(id, s.id);
     }
 
     this.resetChunks();
@@ -148,10 +129,8 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     let currentChunk: StoredMessage[] = [];
     let currentTokens = 0;
     let currentPhase: PhaseType | null = null;
-    let lastToolNames: string[] = [];
+    let lastToolPhase: PhaseType = 'synthesis';
     let chunkFilteredStart = 0;
-    /** The running chunk's calls whose results it doesn't hold yet. */
-    const unanswered = new Set<string>();
     const closeAt = (end: number): void => {
       const chunk = this.createChunk(
         this.chunks.length,
@@ -161,13 +140,12 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         currentTokens,
         existingCompressed
       );
-      chunk.phaseType = currentPhase!;
+      chunk.phaseType = this.summaryPhase(chunk, currentPhase!);
       this.chunks.push(chunk);
       if (!chunk.compressed) this.compressionQueue.push(chunk.index);
 
       currentChunk = [];
       currentTokens = 0;
-      unanswered.clear();
       chunkFilteredStart = end;
     };
 
@@ -186,7 +164,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // a call answered only later, the result joins the summary's chunk,
       // which the overlap guard then refuses, as on main.
       const summaryChanges = previous !== undefined
-        && coveredBy.get(previous.id)?.id !== coveredBy.get(msg.id)?.id
+        && coveredBy.get(previous.id) !== coveredBy.get(msg.id)
         && !(this.hasToolUse(previous) && this.hasToolResult(msg));
       if (previous && (changeBefore || summaryChanges)) {
         // The compressible stream skips a system change, which stays raw. A
@@ -199,16 +177,12 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         // parts a pair only in a shape that refusal leaves alone.
         closeAt(i);
       }
-      // A summary's messages are cut by the rules its chunk was cut by. Cut by
-      // others the chunk may no longer match it, and the load audit could
-      // refuse the store.
-      const summary = coveredBy.get(msg.id);
-      const earlierRules = (summary ? summary.chunkRules : this.chunkRules) !== CHUNK_RULES;
-      const phase = this.classifyMessage(msg, lastToolNames, earlierRules ? COLON_NAMES : DEFAULT_NAMES);
+      const phase = this.classifyMessage(msg, lastToolPhase);
 
-      // Track the last call's tools for tool_result inheritance
-      const toolNames = this.getToolNames(msg);
-      if (toolNames.length > 0) lastToolNames = toolNames;
+      // Track tool phase for tool_result inheritance
+      if (this.getToolNames(msg).length > 0) {
+        lastToolPhase = phase;
+      }
 
       let msgTokens = store.estimateTokens(msg);
       if (this.config.attachmentsIgnoreSize) {
@@ -218,16 +192,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // Semantic chunking uses a minimum of 2 messages (vs parent's 4) because
       // phase transitions are the primary chunk boundary signal. A tool_use + tool_result
       // pair is already a meaningful unit of work worth compressing independently.
-      // A phase doesn't end before the chunk's calls are answered, even where
-      // text stands between them (a long reply sharded at ingress has its calls
-      // on its first shard): the requests would drop a call and result cut
-      // apart. Nor does it end a chunk the thin-chunk guard would write off as
-      // a quiet stretch: a short exchange joins the work after it. Nor does it
-      // cut a summary's messages: an edit or another minChunkCharsForLLM can
-      // change what is thin.
-      const phaseChanged = currentPhase !== null && phase !== currentPhase
-        && (earlierRules || (!summary && unanswered.size === 0
-          && this.thinChunkChars({ messages: currentChunk }) === undefined));
+      const phaseChanged = currentPhase !== null && phase !== currentPhase;
       const maxTokens = this.getMaxChunkTokens(currentPhase ?? phase);
       const sizeExceeded = currentTokens >= maxTokens;
       // Same tool-pair boundary guard as the base chunker (rebuildChunks in
@@ -239,7 +204,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       // the Anthropic API rejects the request. Deferring the close by one
       // iteration pulls the tool_result into the same chunk. (Phase never
       // changes between a tool_use and its tool_result — the result inherits
-      // the call's phase — so this defers sizeExceeded closes in practice.)
+      // lastToolPhase — so this defers sizeExceeded closes in practice.)
       const shouldClose =
         currentChunk.length >= 2 &&
         (phaseChanged || sizeExceeded) &&
@@ -250,10 +215,6 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
       currentChunk.push(msg);
       currentTokens += msgTokens;
       currentPhase = phase;
-      for (const block of msg.content) {
-        if (block.type === 'tool_use') unanswered.add(block.id);
-        else if (block.type === 'tool_result') unanswered.delete(block.toolUseId);
-      }
     }
 
     // Final remaining chunk (minimum 1 message to avoid silent drops)
@@ -266,7 +227,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         currentTokens,
         existingCompressed
       );
-      chunk.phaseType = currentPhase;
+      chunk.phaseType = this.summaryPhase(chunk, currentPhase);
       this.chunks.push(chunk);
       if (!chunk.compressed) this.compressionQueue.push(chunk.index);
     }
@@ -418,18 +379,18 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   /**
    * Classify a single message by the phase it belongs to.
    * Uses tool_use block names for classification.
-   * Messages with only tool_result (no tool_use) inherit from the last call's tools.
+   * Messages with only tool_result (no tool_use) inherit from the last tool phase.
    */
-  private classifyMessage(msg: StoredMessage, lastToolNames: string[], defaults: typeof DEFAULT_NAMES): PhaseType {
+  private classifyMessage(msg: StoredMessage, lastToolPhase: PhaseType): PhaseType {
     const toolNames = this.getToolNames(msg);
 
     if (toolNames.length > 0) {
-      return this.classifyByToolNames(toolNames, defaults);
+      return this.classifyByToolNames(toolNames);
     }
 
     // tool_result without tool_use → inherit from preceding tool phase
     if (this.hasToolResult(msg)) {
-      return this.classifyByToolNames(lastToolNames, defaults);
+      return lastToolPhase;
     }
 
     // Pure dialogue
@@ -439,15 +400,58 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   /**
    * Classify by tool names with priority: lesson > subagent > research > synthesis.
    */
-  private classifyByToolNames(toolNames: string[], defaults: typeof DEFAULT_NAMES): PhaseType {
-    const lessonNames = this.knowledgeConfig.lessonToolNames ?? defaults.lesson;
-    const subagentPrefixes = this.knowledgeConfig.subagentToolPrefixes ?? defaults.subagent;
-    const researchPrefixes = this.knowledgeConfig.researchToolPrefixes ?? defaults.research;
+  private classifyByToolNames(toolNames: string[]): PhaseType {
+    const lessonNames = this.knowledgeConfig.lessonToolNames ?? DEFAULT_LESSON_NAMES;
+    const subagentPrefixes = this.knowledgeConfig.subagentToolPrefixes ?? DEFAULT_SUBAGENT_PREFIXES;
+    const researchPrefixes = this.knowledgeConfig.researchToolPrefixes ?? DEFAULT_RESEARCH_PREFIXES;
 
     if (toolNames.some(n => lessonNames.includes(n))) return 'lesson';
     if (toolNames.some(n => subagentPrefixes.some(p => n.startsWith(p)))) return 'subagent';
     if (toolNames.some(n => researchPrefixes.some(p => n.startsWith(p)))) return 'research';
 
+    return 'synthesis';
+  }
+
+  /**
+   * The phase a chunk is summarized as, given the one it was cut as. One cut
+   * as synthesis and not yet summarized gets another phase if all its tool
+   * work is of that one kind, by today's names too, and it holds no
+   * discussion, which the other phases' prompts could drop: a message without
+   * tool blocks, or text no call in its message follows. Text ahead of a call
+   * goes with the call, as it does in a chunk cut at the call's phase. A
+   * result whose call is in another chunk is work of unknown kind.
+   */
+  private summaryPhase({ messages, compressed }: Chunk, cutAs: PhaseType): PhaseType {
+    if (compressed || cutAs !== 'synthesis') return cutAs;
+    let kind: PhaseType | undefined;
+    const calls = new Set<string>();
+    for (const { content } of messages) {
+      const lastCall = content.map((b) => b.type).lastIndexOf('tool_use');
+      if (lastCall < 0 && !content.some((b) => b.type === 'tool_result')) return cutAs;
+      for (const [i, block] of content.entries()) {
+        if (block.type === 'tool_use') {
+          const called = this.currentKind(block.name);
+          if (kind !== undefined && called !== kind) return cutAs;
+          kind = called;
+          calls.add(block.id);
+        } else if (block.type === 'tool_result') {
+          if (!calls.has(block.toolUseId)) return cutAs;
+        } else if (block.type === 'text' && i > lastCall && block.text.trim()) {
+          return cutAs;
+        }
+      }
+    }
+    return kind ?? cutAs;
+  }
+
+  /** A tool's phase by the lists chunks are cut by, then by today's names for each list the host left unset. */
+  private currentKind(name: string): PhaseType {
+    const phase = this.classifyByToolNames([name]);
+    if (phase !== 'synthesis') return phase;
+    const { lessonToolNames, subagentToolPrefixes, researchToolPrefixes } = this.knowledgeConfig;
+    if (!lessonToolNames && CURRENT_LESSON_NAMES.includes(name)) return 'lesson';
+    if (!subagentToolPrefixes && CURRENT_SUBAGENT_PREFIXES.some(p => name.startsWith(p))) return 'subagent';
+    if (!researchToolPrefixes && CURRENT_RESEARCH_PREFIXES.some(p => name.startsWith(p))) return 'research';
     return 'synthesis';
   }
 

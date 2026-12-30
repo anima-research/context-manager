@@ -3256,12 +3256,6 @@ export interface SummaryEntry {
   /** Phase type tag (used by KnowledgeStrategy for asymmetric budget) */
   phaseType?: string;
   /**
-   * On an L1 KnowledgeStrategy wrote: the version of its chunking rules the
-   * chunk was cut by, which a rebuild cuts its messages by again. Absent on
-   * one written before the `--` tool names became defaults (#142).
-   */
-  chunkRules?: number;
-  /**
    * Verbatim summarizer response blocks in provider order (thinking /
    * redacted_thinking / text), captured when the compression response
    * carried reasoning blocks. Fable-5/Sonnet-5-class models require the
@@ -3545,16 +3539,22 @@ export type PhaseType = 'research' | 'synthesis' | 'lesson' | 'subagent';
 /**
  * Configuration for the Knowledge strategy.
  * Extends AutobiographicalConfig with phase-aware compression settings.
+ *
+ * The tool lists decide where a chunk ends and how it is summarized. While a
+ * list is unset, the names agent-framework gives those tools today (`mcpl--`,
+ * `zulip--`, `subagent--`, `lessons--create`, `lessons--update`) count too, but
+ * only for the prompt and `phaseType` of a new summary, where all its tool work
+ * is of one kind and it holds no discussion.
  */
 export interface KnowledgeConfig extends AutobiographicalConfig {
   /** Tool name prefixes that indicate research/retrieval activity.
-   *  Default: ['mcpl--', 'zulip--', 'mcpl:', 'zulip:'] */
+   *  Default: ['mcpl:', 'zulip:'] */
   researchToolPrefixes?: string[];
   /** Tool name prefixes that indicate subagent coordination.
-   *  Default: ['subagent--', 'subagent:'] */
+   *  Default: ['subagent:'] */
   subagentToolPrefixes?: string[];
   /** Exact tool names that indicate lesson capture.
-   *  Default: ['lessons--create', 'lessons--update', 'lessons:create', 'lessons:update'] */
+   *  Default: ['lessons:create', 'lessons:update'] */
   lessonToolNames?: string[];
 
   /** Max chunk tokens for research phases (default: 2x targetChunkTokens) */

@@ -17256,7 +17256,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * written without a model call: no non-text block, and less trimmed text
    * than minChunkCharsForLLM), or undefined for a chunk it doesn't.
    */
-  protected thinChunkChars(chunk: Pick<Chunk, 'messages'>): number | undefined {
+  protected thinChunkChars(chunk: Chunk): number | undefined {
     const minChunkChars = this.config.minChunkCharsForLLM ?? 200;
     if (minChunkChars <= 0) return undefined;
     let substantiveChars = 0;

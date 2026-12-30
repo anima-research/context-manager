@@ -1194,15 +1194,22 @@ describe('KnowledgeStrategy defaults and options', () => {
     cleanup();
     const membrane = recordingMembrane();
     const strategy = new KnowledgeStrategy({
-      targetChunkTokens: 100, recentWindowTokens: 0, compressionModel: 'test-model', l1HoldbackChunks: 0, mergeThreshold: 99,
+      targetChunkTokens: 100, recentWindowTokens: 50, compressionModel: 'test-model', l1HoldbackChunks: 0, mergeThreshold: 99,
     });
     const manager = await ContextManager.open({ path: TEST_STORE_PATH, strategy, membrane: membrane as any });
     manager.setToolDefinitions([{ name: 'mcpl:search', description: 'search', inputSchema: { type: 'object' } }] as never);
     try {
-      manager.addMessage('Claude', [{ type: 'tool_use', id: 'tu1', name: 'mcpl:search', input: { q: 'tu1' } }]);
-      manager.addMessage('User', [{ type: 'tool_result', toolUseId: 'tu1', content: 'Result tu1 ' + 'x'.repeat(200) }]);
+      const call = (id: string) => {
+        manager.addMessage('Claude', [{ type: 'tool_use', id, name: 'mcpl:search', input: { q: id } }]);
+        manager.addMessage('User', [{ type: 'tool_result', toolUseId: id, content: `Result ${id} ` + 'x'.repeat(200) }]);
+      };
+      call('tu1');
       manager.addMessage('Claude', [{ type: 'text', text: 'ok' }]);
       manager.addMessage('User', [{ type: 'text', text: '.' }]);
+      call('tu2');
+      for (let i = 0; i < 8; i++) {
+        manager.addMessage(i % 2 ? 'User' : 'Claude', [{ type: 'text', text: `Talk ${i} ${'y'.repeat(60)}` }]);
+      }
       await manager.compile();
       await settle(manager);
       const stubs = manager.getSummariesInRange({ level: 1 }).filter((s) => s.content.startsWith('(A quiet stretch'));
