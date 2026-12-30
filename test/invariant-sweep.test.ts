@@ -1,8 +1,8 @@
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 
-import type { ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager, type ContextEntry } from '../src/index.js';
+import { MockAdapter, type ContentBlock } from '@animalabs/membrane';
+import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry } from '../src/index.js';
 import type { RenderStats } from '../src/types/index.js';
 import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
@@ -94,11 +94,13 @@ interface Pricing {
   estimateTokens(content: ContentBlock[]): number;
   estimateCompressionRequestTokens(request: unknown): number;
   applyImageStripping(entries: ContextEntry[], ...more: unknown[]): unknown;
+  renderCombinedRecallAnswer(...args: unknown[]): { content: ContentBlock[] };
 }
 
 describe('the price check of the sweep', () => {
   const strategy = AutobiographicalStrategy.prototype as unknown as Pricing;
   const UNEXPLAINED = 'a request costs other than its price';
+  const CHANGED = 'a request goes out other than it was handed over';
   /** After the store's one message. */
   const INJECTED_AT = 1;
   const kindsIn = async (store: SweepStore): Promise<string[]> => (await runStore(store)).found.map((found) => found.kind);
@@ -182,6 +184,79 @@ describe('the price check of the sweep', () => {
       assert.ok(found.includes(UNEXPLAINED), found.join('; '));
     });
   }
+
+  /** 125 tokens. */
+  const extra = (): ContentBlock => ({ type: 'text', text: 'x'.repeat(362) });
+
+  function afterEachCompile({ mock }: TestContext, change: (result: CompileResult) => void): void {
+    const { compile } = ContextManager.prototype;
+    mock.method(ContextManager.prototype, 'compile', async function (this: ContextManager, ...args: Parameters<typeof compile>) {
+      const result = await compile.apply(this, args);
+      change(result);
+      return result;
+    });
+  }
+
+  for (const mode of ['passthrough', 'windowed-passthrough', 'autobiographical/kv-stable']) {
+    it(`${mode}: catches an injection whose content is doubled in place after the selection`, async (t) => {
+      afterEachCompile(t, ({ messages }) => {
+        const { content } = messages.at(-1)!;
+        if (content.length === 1) content.push(...content);
+      });
+      const found = await kindsIn(inStore(mode, [{ op: 'inject', tokens: 98 }, say(20)]));
+      assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+    });
+
+    it(`${mode}: catches a block added in place to a selected message`, async (t) => {
+      afterEachCompile(t, ({ messages }) => { if (messages[0]!.content.length === 1) messages[0]!.content.push(extra()); });
+      const found = await kindsIn(inStore(mode, [say(20)]));
+      assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+    });
+  }
+
+  it('catches a system prompt added to a summarizer request, whose stated price is known to be wrong', async ({ mock }) => {
+    const { complete } = MockAdapter.prototype;
+    mock.method(MockAdapter.prototype, 'complete', function (this: MockAdapter, ...args: Parameters<typeof complete>) {
+      args[0].system ??= ' extra'.repeat(100);
+      return complete.apply(this, args);
+    });
+    const found = await kindsIn(inStore('knowledge/hierarchical', [say(600)]));
+    assert.ok(found.includes(CHANGED), found.join('; '));
+  });
+
+  it('catches a block added to the question of a combined pair after the compile', async (t) => {
+    let changed = 0;
+    afterEachCompile(t, ({ messages, provenance }) => {
+      const at = provenance!.messages.findIndex(({ kind }) => kind === 'summary');
+      if (at >= 0) changed = messages[at]!.content.push(extra());
+    });
+    const found = await kindsIn(memories);
+    assert.ok(changed > 0, 'premise: a pair was sent');
+    assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+  });
+
+  it('catches a block the strategy adds to the answer of a combined pair', async ({ mock }) => {
+    const { renderCombinedRecallAnswer: render } = strategy;
+    mock.method(strategy, 'renderCombinedRecallAnswer', function (this: Pricing, ...args: unknown[]) {
+      const rendered = render.apply(this, args);
+      return { ...rendered, content: [...rendered.content, extra()] };
+    });
+    const found = await kindsIn(memories);
+    assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+  });
+
+  it('catches a plan that leaves out an image by URL, which only the Responses API is sent', async ({ mock }) => {
+    const { rsEnd } = strategy;
+    let planned = 0;
+    mock.method(strategy, 'rsEnd', function (this: Pricing) {
+      const stats = rsEnd.call(this);
+      if (stats?.planVsActual) planned = stats.planVsActual.planned -= 1_600;
+      return stats;
+    });
+    const found = await kindsIn(inStore('autobiographical/kv-stable', [{ op: 'image', tokens: 300, from: 'a URL' }]));
+    assert.ok(planned > 0, 'premise: the plan priced the image at 1,600');
+    assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+  });
 
   for (const type of ['document', 'audio', 'video', 'generated_image'] as const) {
     it(`accepts a price of 0 for media of type ${type}, with other media beside it that is not`, async ({ mock }) => {
