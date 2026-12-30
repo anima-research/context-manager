@@ -15,6 +15,7 @@ import assert from 'node:assert';
 import { rmSync, existsSync } from 'node:fs';
 import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
 import type { ContentBlock } from '@animalabs/membrane';
+import { call, image, open, result, text } from './body-parts-harness.js';
 
 const TEST_STORE_PATH = './test-image-stripping';
 
@@ -125,5 +126,38 @@ describe('Live image policy', () => {
     }
 
     manager.close();
+  });
+});
+
+describe('outside adaptive resolution, an image in a result pairing repair moved is judged by the message it is stored on', () => {
+  /** A call, a message between, then the call's result with an image, after an older image. */
+  async function sentWith(config: Record<string, unknown>) {
+    const o = await open({ config: { adaptiveResolution: false, headWindowTokens: 0, recentWindowTokens: 1_000_000, ...config } });
+    try {
+      o.add('u', [image('OLD1'), text('an older image')]);
+      o.add('a', [call('call-1')]);
+      o.add('u', [text('meanwhile')]);
+      o.add('u', [result('call-1', [image('NEW1'), text('shot')])]);
+      o.add('a', [text('ok')]);
+      const sent = (await o.manager.compile({ maxTokens: 1_000_000, reserveForResponse: 0 })).messages;
+      const at = sent.findIndex((m) => m.content.some((b) => b.type === 'tool_use'));
+      assert.deepEqual(sent.slice(at + 1, at + 3).map((m) => m.content[0]!.type), ['tool_result', 'text'],
+        'premise: the repair moved the result up, ahead of the message between');
+      return ['OLD1', 'NEW1'].filter((data) => JSON.stringify(sent).includes(`"data":"${data}"`));
+    } finally {
+      await o.close();
+    }
+  }
+
+  it('imageStripDepthTokens keeps it where its own message is within the depth', async () => {
+    assert.deepEqual(await sentWith({ maxLiveImages: 0, imageStripDepthTokens: 100_000 }), ['OLD1', 'NEW1']);
+  });
+
+  it('imageStripDepthTokens strips it where its own message is past the depth', async () => {
+    assert.deepEqual(await sentWith({ maxLiveImages: 0, imageStripDepthTokens: 1 }), []);
+  });
+
+  it('maxLiveImages counts it as newer than an image stored before it', async () => {
+    assert.deepEqual(await sentWith({ maxLiveImages: 1 }), ['NEW1']);
   });
 });
