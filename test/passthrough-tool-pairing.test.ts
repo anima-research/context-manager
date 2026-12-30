@@ -100,15 +100,17 @@ describe('a windowed request always holds the newest conversation message (#427)
     }
   });
 
-  it('the message the anchor was on is removed: the window holds the newest one left', async () => {
-    const strategy = new WindowedPassthroughStrategy();
+  it('the message a re-anchor started the window at is removed: the window holds the newest one left', async () => {
+    const strategy = priced(new WindowedPassthroughStrategy());
     const cm = await open(strategy);
     try {
       cm.addMessage('User', [text('hi')]);
       cm.addMessage('Claude', [text('ok')]);
       const last = cm.addMessage('User', [text('new')]);
       const anchor = cm.getMessage(last)!.sequence;
-      strategy.setAnchor(anchor);
+      await cm.compile(OPEN, undefined, { dryRun: true });
+      assert.deepEqual(shape((await cm.compile(budget(cost(strategy, last)))).messages), [NEW]);
+      assert.equal(strategy.getAnchor(), anchor, 'setup: the overflow moved the anchor to the newest message');
       cm.removeMessage(last);
       assert.deepEqual(shape((await cm.compile(OPEN)).messages), [OK]);
       assert.equal(strategy.getAnchor(), anchor);

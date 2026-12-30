@@ -53,8 +53,8 @@ export interface WindowedPassthroughOptions {
    * (ContextManager.editMessage), which changes the bytes at its place,
    * a tool result stored for a call before the window's start, which moves
    * the start back to that call or earlier (see Tool pairs in the class
-   * doc), the newest message sent from before the anchor, which leaves once
-   * a newer one is in the window (see The newest message there), and an
+   * doc), the newest message sent from before the anchor, which can leave once
+   * a newer one is stored (see The newest message there), and an
    * image the live-image
    * policy strips once it is past its limits (`maxLiveImages`,
    * `imageStripDepthTokens`, `maxLiveImageBytes`, below), which changes
@@ -201,10 +201,12 @@ const DEFAULT_MAX_LIVE_IMAGE_BYTES = 0;
  * removed), the window starts at that message, before the anchor, rather
  * than holding none, since a request needs one. The
  * anchor isn't moved, so once a conversation message is at it or after, the
- * window starts at the anchor again, which costs one prefix miss, and the
- * thinking of a reply minted meanwhile, as a start moved back does. A
- * sequence set further past the head than the next message costs that at
- * each new message, until one is stored at it.
+ * window starts at the anchor again, or at an earlier call a result in it
+ * answers. Where that takes the message sent meanwhile out, it costs a
+ * prefix miss, and the thinking of a reply minted meanwhile, as a start
+ * moved back does. While the window is the record, a sequence set further
+ * past the head than the next message can cost that at each new message,
+ * until one is stored at it or a reload resets it (see Branch scoping).
  *
  * **Branch scoping.** The anchor persists in a chronicle snapshot slot, so
  * it survives restarts and follows branches like every other piece of
