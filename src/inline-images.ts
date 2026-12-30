@@ -1,8 +1,8 @@
 /**
  * The images a block list carries, as a provider receives them, and their
- * inline size. The live window's image strip (both strategies) and the
- * compression prompt's image cap count and strip with these, so the two
- * never disagree about what an image is or how large it is.
+ * inline size. The live window's image strip (both strategies), passthrough's
+ * image ceilings and the compression prompt's image cap count and strip with
+ * these, so they never disagree about what an image is or how large it is.
  */
 import type { ContentBlock } from '@animalabs/membrane';
 import { releaseEditedRawForms } from './raw-forms.js';

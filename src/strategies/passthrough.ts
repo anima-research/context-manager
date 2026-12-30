@@ -1,5 +1,6 @@
 import type {
   ContextStrategy,
+  ImageCeilings,
   StrategyContext,
   ReadinessState,
   MessageStoreView,
@@ -9,15 +10,55 @@ import type {
   StoredMessage,
   SelectOptions,
 } from '../types/index.js';
+import type { ContentBlock } from '@animalabs/membrane';
 import { OverBudgetError } from '../adaptive/picker.js';
 import { roomUnderRequestLimit } from '../request-limit.js';
 import { holdsSystemChange, systemChangePositions } from '../system-changes.js';
 import { cleanStarts, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
+import { hasImage, inlineImageBytes, replaceImages } from '../inline-images.js';
+import { DEFAULT_IMAGE_BYTE_CEILING, DEFAULT_IMAGE_CEILING } from '../live-image-limits.js';
+import { IMAGE_PLACEHOLDER } from './windowed-passthrough.js';
+
+/**
+ * The messages with every image past the image ceilings replaced by the
+ * placeholder, decided as the other strategies' live windows decide it:
+ * newest message first, every image counted, nested in a tool_result or not,
+ * and an image that would pass a ceiling replaced. A message that loses no
+ * image is returned as it is, and one that does as a copy, so the store's
+ * own is untouched.
+ */
+function withinImageCeilings(messages: readonly StoredMessage[]): readonly StoredMessage[] {
+  let images = 0;
+  let bytes = 0;
+  const pastCeiling = (image: ContentBlock): boolean => {
+    const size = inlineImageBytes(image);
+    if (images >= DEFAULT_IMAGE_CEILING || bytes + size > DEFAULT_IMAGE_BYTE_CEILING) return true;
+    images++;
+    bytes += size;
+    return false;
+  };
+  const out = [...messages];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const msg = out[i]!;
+    if (!hasImage(msg.content)) continue;
+    const content = replaceImages(msg.content, pastCeiling, IMAGE_PLACEHOLDER);
+    if (content === msg.content) continue;
+    // Read by name, since a spread misses a field a class holds behind a getter.
+    const { id, sequence, participant, timestamp } = msg;
+    out[i] = { ...msg, id, sequence, participant, timestamp, content };
+  }
+  return out;
+}
 
 /**
  * Simple passthrough strategy that copies all messages to context, but for
  * a tool_result that answers no tool_use before it in the view, which it
- * leaves out (a message that held nothing else sends `[tool call omitted]`).
+ * leaves out (a message that held nothing else sends `[tool call omitted]`),
+ * and for the images past the image ceilings (500 images and 24 MiB of their
+ * inline base64, see live-image-limits.ts), counted newest message first,
+ * which it sends as the other strategies' text placeholder. It has no
+ * smaller live-image window of its own, and the ceilings aren't settings
+ * here. Messages are priced as they're sent, placeholders included.
  * When they don't all fit, the most recent that do, from a message where no
  * tool_result it sends has its tool_use left out (cleanStarts).
  * No compression, no background work. Always ready.
@@ -35,6 +76,11 @@ export class PassthroughStrategy implements ContextStrategy {
    * call: the messages between the call and its result count too.
    */
   readonly renderedForms = ['raw', 'omitted'] as const;
+
+  /** The image ceilings select keeps the images it sends within (see ContextStrategy.imageCeilings). */
+  imageCeilings(): ImageCeilings {
+    return { imageCeiling: DEFAULT_IMAGE_CEILING, imageByteCeiling: DEFAULT_IMAGE_BYTE_CEILING };
+  }
 
   checkReadiness(): ReadinessState {
     return { ready: true };
@@ -55,7 +101,8 @@ export class PassthroughStrategy implements ContextStrategy {
     budget: TokenBudget,
     opts?: SelectOptions,
   ): ContextEntry[] {
-    const messages = stripUnpairedToolBlocks(store.getAll(), { keepCalls: true });
+    // Before anything is priced, here or in selectFromEnd, so the budget counts what is sent.
+    const messages = withinImageCeilings(stripUnpairedToolBlocks(store.getAll(), { keepCalls: true }));
     const entries: ContextEntry[] = [];
     let totalTokens = 0;
     const maxTokens = roomUnderRequestLimit(store, budget.reserveForResponse, budget.maxTokens - budget.reserveForResponse, opts);

@@ -123,7 +123,7 @@ export interface WindowedPassthroughOptions {
 /** Text substituted for an image block once it leaves the live-image window
  *  (identical to the autobiographical strategy's placeholder, so a merged
  *  timeline reads the same in both agents' windows). */
-const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
+export const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
 
 /** The live-image policy's verdicts, by message position (see liveImagePolicy). */
 interface ImagePolicy {

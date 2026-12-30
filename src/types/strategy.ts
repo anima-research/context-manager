@@ -636,15 +636,16 @@ export interface ContextStrategy {
   takeSelectionCause?(): string | undefined;
 
   /**
-   * The image ceilings this strategy keeps its live window within and holds
-   * a compression prompt to (`imageCeiling` and `imageByteCeiling`, 0 for
+   * The image ceilings this strategy keeps its live window within, or, where
+   * it has no window of its own, the images it sends, and holds a
+   * compression prompt to (`imageCeiling` and `imageByteCeiling`, 0 for
    * none). They're configuration, not usage: they bound the images the
    * window counts (see `AutobiographicalConfig.maxLiveImages`), not every
    * image a request carries, and nothing here bounds what a caller injects
    * at compile time or appends to a compiled request. A caller that wants
    * its request within them counts that request's images itself, every
-   * shape included, and compares the counts with these. Absent on a strategy with no live-image
-   * window.
+   * shape included, and compares the counts with these. Absent on a strategy that applies no
+   * image ceilings.
    */
   imageCeilings?(): ImageCeilings;
 

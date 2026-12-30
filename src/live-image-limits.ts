@@ -13,6 +13,9 @@
  * request. A caller that wants a request within the ceilings counts that
  * request's images itself and compares them with the strategy's
  * `imageCeilings()`.
+ *
+ * `PassthroughStrategy` has no limits of its own: it keeps the images it sends
+ * within the default ceilings, counted the same way.
  */
 
 /**
