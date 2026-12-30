@@ -334,6 +334,37 @@ describe('messages whose content stays in the store', () => {
     const own = new Default().price(manager);
     assert.equal(priced(all(manager)[1]!), priced({ ...all(manager)[1]! }), 'another estimator has its own');
     assert.equal(new Default().price(manager), own);
+    class Twice extends MessageStore { override estimateTokens(message: StoredMessage): number { return 2 * super.estimateTokens(message); } }
+    const twice = (message: StoredMessage) => new Default().extra(mergeMessageStoreViews(new Twice(manager.getStore(), { namespace: 'other' }) as never, [inner(manager) as never]), message);
+    assert.equal(twice(all(manager)[1]!), twice({ ...all(manager)[1]! }), 'so does a store that prices its own way');
+    assert.equal(new Default().price(manager), own);
+    await manager.close();
+  });
+
+  it('a compile reads the content of what it sends, not of the history', async () => {
+    const seen = placeItems();
+    clean();
+    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text('a summary'), usage: { input_tokens: 1, output_tokens: 1 } }) };
+    const make = () => ContextManager.open({ path: PATH, membrane: membrane as never, strategy: new AutobiographicalStrategy({
+      hierarchical: true, adaptiveResolution: true, compressionModel: 'm', targetChunkTokens: 400, headWindowTokens: 0, recentWindowTokens: 600, maxMessageTokens: 100, mergeThreshold: 1000 } as never) });
+    let manager = await make();
+    // Every tenth is over the cap.
+    for (let i = 0; i < 300; i++) manager.addMessage(i % 2 ? 'agent' : 'user', text(`line ${i} `.repeat(i % 10 ? 5 : 90)));
+    for (let i = 0; i < 200 && !manager.isReady(); i++) await manager.tick();
+    const budget = { maxTokens: 4000, reserveForResponse: 100 };
+    await manager.compile(budget);
+    await manager.close();
+    manager = await make();
+    await manager.compile(budget);
+    const old = all(manager).slice(0, 200).map((message) => (factsOf(message) as unknown as { place: number }).place);
+    await manager.close();
+    manager = await make();
+    seen.read.length = 0;
+    const { messages } = await manager.compile(budget);
+    const again = new Set(seen.read);
+    const history = old.filter((place) => again.has(place)).length;
+    assert.ok(messages.length < 150, `premise: most of it is summarized (${messages.length} sent)`);
+    assert.ok(history <= 40, `${history} of 200 old messages were read`);
     await manager.close();
   });
 

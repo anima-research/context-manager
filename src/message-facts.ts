@@ -175,8 +175,11 @@ export function itemsAt(store: PlacedStore, places: number[]): unknown[] {
   return JSON.parse(store.getItemsAtPlaces(places).toString('utf8')) as unknown[];
 }
 
-/** Whether a handle can no longer read: it was closed, or its branch deleted. */
-const isGone = (error: unknown): boolean => ['StoreClosed', 'BranchNotFound'].includes((error as { code?: string }).code ?? '');
+/** Whether a handle can no longer read: it was closed, or its branch deleted. Older chronicles say that a handle is closed without a code. */
+const isGone = (error: unknown): boolean => {
+  const { code, message } = error as { code?: string; message?: string };
+  return code === 'StoreClosed' || code === 'BranchNotFound' || /has been closed|^Branch not found/i.test(message ?? '');
+};
 
 /**
  * The handle light messages are read through. A derived store shares its parent's messages, and either's

@@ -1661,6 +1661,7 @@ export function presentedMessageView(merged: MessageStoreView, index: WindowInde
     },
     length: () => (presented() ? all().length : merged.length()),
     estimateTokens: (msg) => merged.estimateTokens(msg),
+    pricesByFacts: merged.pricesByFacts,
     setTokenCalibration: merged.setTokenCalibration
       ? (f: number) => merged.setTokenCalibration!(f)
       : undefined,

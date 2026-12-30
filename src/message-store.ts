@@ -1341,14 +1341,16 @@ export class MessageStore {
   }
 
   /** Whether its prices are those facts hold, the default estimator's. */
-  get pricesByFacts(): boolean { return this.tokenEstimator === defaultTokenEstimator; }
+  get pricesByFacts(): boolean {
+    return this.tokenEstimator === defaultTokenEstimator && this.estimateTokens === MessageStore.prototype.estimateTokens;
+  }
 
   /**
    * Estimate tokens for a message.
    */
   estimateTokens(message: StoredMessage): number {
     // A merged view asks this store about others' messages.
-    const facts = this.pricesByFacts ? factsOf(message) : undefined;
+    const facts = this.tokenEstimator === defaultTokenEstimator ? factsOf(message) : undefined;
     if (facts) {
       if (typeof facts.tokens === 'number') return Math.round(facts.tokens * this.tokenCalibration);
       let tokens = 0;
@@ -1595,6 +1597,7 @@ export class MessageStore {
       setTokenCalibration: (f: number) => this.setTokenCalibration(f),
       getTokenCalibration: () => this.getTokenCalibration(),
       estimateTokens: (msg) => this.estimateTokens(msg),
+      pricesByFacts: this.pricesByFacts,
     };
   }
 
@@ -2451,12 +2454,15 @@ export class MessageStore {
     const end = internals.length - WHOLE_TAIL;
     const whole = Array.from({ length: end }, (_, i) => i).filter((i) => !(internals[i] instanceof LightMessage));
     // Measured as they'll be read from now on.
-    (itemsAlikeAt(store, whole.map((i) => places[i]!)) as Array<StoredMessageInternal | null>).forEach((internal, k) => {
-      const light = internal && this.lighten(internal, places[whole[k]!]!, builder);
-      if (!light) return;
-      internals[whole[k]!] = light as unknown as StoredMessageInternal;
-      fresh.push(light);
-    });
+    for (let a = 0; a < whole.length; a += 2000) {
+      const at = whole.slice(a, a + 2000);
+      (itemsAlikeAt(store, at.map((i) => places[i]!)) as Array<StoredMessageInternal | null>).forEach((internal, k) => {
+        const light = internal && this.lighten(internal, places[at[k]!]!, builder);
+        if (!light) return;
+        internals[at[k]!] = light as unknown as StoredMessageInternal;
+        fresh.push(light);
+      });
+    }
     this.light = internals.filter((m) => m instanceof LightMessage) as unknown as LightMessage[];
     this.lightUpTo = end;
     this.allStoredCache = null;
