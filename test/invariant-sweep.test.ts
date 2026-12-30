@@ -1,14 +1,14 @@
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { MockAdapter, type ContentBlock, type NormalizedRequest } from '@animalabs/membrane';
+import { MockAdapter, OpenAIResponsesFormatter, type ContentBlock, type NormalizedRequest } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry, type StoredMessage } from '../src/index.js';
 import type { RenderStats } from '../src/types/index.js';
 import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
 import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
 import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed, type SweepOp, type SweepStore } from './_harness/sweep.js';
-import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
+import { STUB, SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
 
@@ -247,6 +247,89 @@ describe('the price check of the sweep', () => {
     assert.ok(changed > 0, 'premise: the image was sent');
     assert.ok(found.includes(CHANGED), found.join('; '));
   });
+
+  interface Part { type: string; text?: string; image_url?: string }
+  /** Changes what goes to the Responses API alone: the parts of each message of the user's, in a copy. */
+  function onlyForResponses({ mock }: TestContext, change: (parts: Part[]) => Part[]): void {
+    const { buildMessages: build } = OpenAIResponsesFormatter.prototype;
+    mock.method(OpenAIResponsesFormatter.prototype, 'buildMessages', function (this: OpenAIResponsesFormatter, ...args: Parameters<typeof build>) {
+      const built = build.apply(this, args);
+      const items = built.messages as unknown as Array<{ type: string; role?: string; content: Part[] }>;
+      const messages = items.map((item) => (item.type === 'message' && item.role === 'user' ? { ...item, content: change(item.content) } : item));
+      return { ...built, messages: messages as unknown as typeof built.messages };
+    });
+  }
+
+  for (const name of ['User: ', 'Peer: ']) {
+    it(`catches "${name}" put before each message for the Responses API alone, which is sent no names`, async (t) => {
+      onlyForResponses(t, ([first, ...rest]) => [{ ...first!, text: name + first!.text }, ...rest]);
+      const found = await kindsIn(inStore('passthrough', Array.from({ length: 25 }, (): SweepOp[] => [say(10), say(10), { op: 'remove', back: 0 }]).flat()));
+      assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+    });
+  }
+
+  for (const mode of ['passthrough', 'autobiographical/kv-stable']) {
+    it(`${mode}: catches parts that hold only a name, added for the Responses API alone`, async (t) => {
+      onlyForResponses(t, (parts) => [...parts, ...Array.from({ length: 25 }, () => ({ type: 'input_text', text: 'system_context:sweep: ' }))]);
+      const found = await kindsIn(inStore(mode, [say(20)]));
+      assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+    });
+  }
+
+  it('catches short parts added for the Responses API alone, each no larger than the bound allows a block', async (t) => {
+    onlyForResponses(t, (parts) => [...parts, ...Array.from({ length: 60 }, () => ({ type: 'input_text', text: 'ok' }))]);
+    const found = await kindsIn(inStore('passthrough', [say(20)]));
+    assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+  });
+
+  it('catches parts that hold only a name, added by the native formatter beyond the one name each message has', async ({ mock }) => {
+    const { complete } = MockAdapter.prototype;
+    mock.method(MockAdapter.prototype, 'complete', function (this: MockAdapter, ...args: Parameters<typeof complete>) {
+      const messages = args[0].messages as Array<{ content: Part[] }>;
+      messages[0]!.content.push(...Array.from({ length: 25 }, () => ({ type: 'text', text: 'User: ' })));
+      return complete.apply(this, args);
+    });
+    const found = await kindsIn(inStore('passthrough', [say(20)]));
+    assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+  });
+
+  it('catches results replaced by a stub after the compile, though a stub of the pairing repair is known to be unpriced', async (t) => {
+    let changed = 0;
+    afterEachCompile(t, ({ messages }) => messages.forEach(({ participant, content }, i) => {
+      if (!content.some((b) => b.type === 'tool_result')) return;
+      changed++;
+      messages[i] = { participant, content: content.map((b) => (b.type === 'tool_result' ? { ...b, content: STUB } : b)) };
+    }));
+    const found = await kindsIn(inStore('autobiographical/kv-stable', [{ op: 'round', calls: 1, apart: false, tokens: 250, text: 10 }]));
+    assert.ok(changed > 0, 'premise: a result was sent');
+    assert.ok(found.includes(UNEXPLAINED) && found.includes(CHANGED), found.join('; '));
+  });
+
+  const withData = (change: (data: string) => string) => (parts: Part[]): Part[] => parts.map((part) => {
+    if (part.type !== 'input_image') return part;
+    const [head, data] = part.image_url!.split(',') as [string, string];
+    return { ...part, image_url: `${head},${change(data)}` };
+  });
+
+  it('accepts bytes appended to an image for the Responses API alone, which cost nothing', async (t) => {
+    let changed = 0;
+    onlyForResponses(t, withData((data) => { changed++; return `${data}AAAA`; }));
+    const found = await kindsIn(inStore('passthrough', [{ op: 'image', tokens: 300 }]));
+    assert.ok(changed > 0, 'premise: the image was sent');
+    assert.ok(!found.includes(UNEXPLAINED) && !found.includes(CHANGED), found.join('; '));
+  });
+
+  for (const height of [1_400, 1_600]) {
+    it(`catches an image of 300 tokens that goes to the Responses API with ${height}`, async (t) => {
+      onlyForResponses(t, withData((data) => {
+        const bytes = Buffer.from(data, 'base64');
+        bytes.writeUInt32BE(height, 20);
+        return bytes.toString('base64');
+      }));
+      const found = await kindsIn(inStore('passthrough', [{ op: 'image', tokens: 300 }]));
+      assert.ok(found.includes(CHANGED), found.join('; '));
+    });
+  }
 
   it('catches a stub longer than the one the pairing repair is known to leave unpriced', async ({ mock }) => {
     const { createToolResultStub: create } = strategy;

@@ -19,7 +19,7 @@ const CALL_OVERHEAD = 20;
 
 interface Block {
   type?: string; text?: string; id?: string; name?: string; input?: unknown; content?: unknown;
-  tool_use_id?: string; toolUseId?: string; source?: { data?: string; url?: string }; data?: string; tokenEstimate?: number; rawItem?: { result?: string }; isOpaque?: boolean;
+  tool_use_id?: string; toolUseId?: string; source?: { data?: string; url?: string }; data?: string; tokenEstimate?: number; rawItem?: { result?: string };
 }
 
 const count = (text: string, rate = PROSE): number => Math.ceil(text.length / rate);
@@ -83,7 +83,7 @@ function blocksOfItem(item: Item): Block[] {
     case 'function_call': return [{ type: 'tool_use', id: item.call_id!, name: item.name!, input: JSON.parse(item.arguments!) }];
     case 'function_call_output':
       return [{ type: 'tool_result', tool_use_id: item.call_id!, content: typeof item.output === 'string' ? item.output : item.output!.map(blockOfPart) }];
-    case 'image_generation_call': return [{ type: 'image', source: { data: item.result! }, isOpaque: true }];
+    case 'image_generation_call': return [{ type: 'image', source: { data: item.result! } }];
     default: throw new Error(`a Responses item of type ${item.type} has no measure`);
   }
 }
@@ -97,9 +97,11 @@ function bodyFrom<Body>(adapter: ProviderAdapter, request: ProviderRequest): Bod
   return body as Body;
 }
 
-/** What a request holds once its adapter has built the body, and how many tools it defines. Then, of the messages `given` to be sent, as they were
- *  before anything could change them: the images that go out, and what that route leaves out or changes. */
-interface Sent { blocks: Block[]; tokens: number; tools: number; images: Block[]; mediaCauses: Cause[] }
+type Handed = Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>;
+/** What the body an adapter built costs. The rest is worked out from what was handed over, as it was before anything could change it, and
+ *  from what is known of the route: the causes any request on it can have, what the body is due to cost, and by how much it may differ.
+ *  None of that may be read from the body, since a new cost in there would then excuse itself. */
+interface Sent { tokens: number; causes: Cause[]; due: number; slack: number }
 /** `excess` is what the cause alone puts between the price and the request: above 0, the price is too high. */
 interface Cause { kind: string; excess: number }
 
@@ -117,64 +119,63 @@ const responses = new OpenAIResponsesAPIAdapter({ apiKey: 'none' });
 const responsesFormatter = new OpenAIResponsesFormatter();
 const ASSISTANT = 'Claude';
 
-function sentToAnthropic(request: ProviderRequest, given: readonly NormalizedMessage[]): Sent {
-  const { messages, system, tools } = bodyFrom<{ messages: unknown[]; system?: string | Block[]; tools?: unknown }>(anthropic, request);
+/** An API wraps each tool it defines in about 15 tokens of its own. */
+const slackOf = (blocks: readonly Block[], tokens: number, tools: unknown): number => {
+  const all = flat(blocks);
+  return 8 + all.length + 6 * all.filter((b) => b.type === 'tool_use').length + 16 * toolsIn(tools) + 0.01 * tokens;
+};
+
+/** Images by URL stand apart from the rest, as each can be cured alone. */
+const sizeCauses = (images: readonly Block[]): Cause[] => [true, false].map((isInline) => ({
+  kind: 'an image is priced at 1,600 tokens, whatever its size',
+  excess: sum(images.filter((b) => (b.source!.data !== undefined) === isInline), (b) => storePrice(b) - imageTokens(b)),
+}));
+
+/** The native formatter puts the name before the first text of each message that isn't the agent's. */
+const nameTokens = ({ participant, content }: NormalizedMessage): number =>
+  (participant !== ASSISTANT && content.some((b) => b.type === 'text' && b.text !== '') ? `${participant}: `.length / PROSE : 0);
+
+/** `tokens` as sent, against what was handed over: at the store's price, less every cause of the route. Nothing here is the strategy's own figure. */
+function against({ system, tools, messages }: Handed, tokens: number, causes: Cause[]): Sent {
   const blocks = messages.flatMap(blocksOf);
-  const all = flat(given.flatMap(blocksOf));
-  const dropped = given.flatMap(blocksOf).filter((b) => isImage(b) && !b.source!.data);
-  return {
-    blocks, tokens: tokensIn(blocks) + besides(system, tools), tools: toolsIn(tools), images: all.filter((b) => isImage(b) && !dropped.includes(b)),
-    mediaCauses: [
-      ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', all.filter(isFile)),
-      { kind: 'an image given by URL in a message is priced, and the native formatter leaves it out', excess: sum(dropped, storePrice) },
-    ],
-  };
+  const due = besides(system as string, tools) + sum(blocks, storePrice) - sum(causes, ({ excess }) => excess);
+  return { tokens, causes, due, slack: slackOf(blocks, due, tools) };
 }
 
-function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'system' | 'tools' | 'maxTokens'>, sent: readonly NormalizedMessage[], given: readonly NormalizedMessage[]): Sent {
+function sentToAnthropic(request: ProviderRequest, handed: Handed): Sent {
+  const { messages, system, tools } = bodyFrom<{ messages: unknown[]; system?: string | Block[]; tools?: unknown }>(anthropic, request);
+  const given = handed.messages.flatMap(blocksOf);
+  const all = flat(given);
+  const dropped = given.filter((b) => isImage(b) && !b.source!.data);
+  return against(handed, tokensIn(messages.flatMap(blocksOf)) + besides(system, tools), [
+    ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', all.filter(isFile)),
+    { kind: 'an image given by URL in a message is priced, and the native formatter leaves it out', excess: sum(dropped, storePrice) },
+    ...sizeCauses(all.filter((b) => isImage(b) && !dropped.includes(b))),
+    { kind: 'the name before a message is not priced', excess: -sum(handed.messages, nameTokens) },
+  ]);
+}
+
+function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'system' | 'tools' | 'maxTokens'>, sent: readonly NormalizedMessage[], handed: Handed): Sent {
   const { messages } = responsesFormatter.buildMessages([...sent], { participantMode: 'multiuser', assistantParticipant: ASSISTANT });
   const body = bodyFrom<{ input: Item[]; instructions?: string; tools?: unknown }>(responses, { model: 'gpt-5.6', messages, system, tools, maxTokens });
-  const blocks = body.input.flatMap(blocksOfItem);
-  const unsent = given.flatMap((m) => blocksOf(m).filter((b) => isFile(b) || (isImage(b) && m.participant === ASSISTANT)));
-  const results = given.flatMap(blocksOf).filter(isInBlocks);
+  const given = handed.messages.flatMap(blocksOf);
+  const unsent = handed.messages.flatMap((m) => blocksOf(m).filter((b) => isFile(b) || (isImage(b) && m.participant === ASSISTANT)));
+  const results = given.filter(isInBlocks);
   const files = results.flatMap(inner).filter(isFile);
   const asJson = (result: Block): number => (inner(result).some(isImage) ? -sum(inner(result).filter(isFile), (b) => count(JSON.stringify(b)))
     : sum(inner(result).filter((b) => !isFile(b)), storePrice) - count(JSON.stringify(result.content), DENSE));
   const inJson = 'a tool result given in blocks goes to the Responses API as JSON, its base64 included';
-  return {
-    blocks, tokens: tokensIn(blocks) + besides(body.instructions, body.tools), tools: toolsIn(body.tools), images: flat(given.flatMap(blocksOf)).filter((b) => isImage(b) && !unsent.includes(b)),
-    mediaCauses: [
-      ...pricesByType('media in a message is priced, and nothing of it reaches the Responses API', unsent),
-      ...pricesByType(inJson, files), { kind: inJson, excess: sum(results, asJson) },
-      { kind: 'an image in an opaque Responses item is not priced', excess: -sum(given.flatMap(blocksOf), ({ rawItem }) => (rawItem?.result ? imageTokens({ source: { data: rawItem.result } }) : 0)) },
-    ],
-  };
+  return against(handed, tokensIn(body.input.flatMap(blocksOfItem)) + besides(body.instructions, body.tools), [
+    ...pricesByType('media in a message is priced, and nothing of it reaches the Responses API', unsent),
+    ...pricesByType(inJson, files), { kind: inJson, excess: sum(results, asJson) },
+    { kind: 'an image in an opaque Responses item is not priced', excess: -sum(given, ({ rawItem }) => (rawItem?.result ? imageTokens({ source: { data: rawItem.result } }) : 0)) },
+    ...sizeCauses(flat(given).filter((b) => isImage(b) && !unsent.includes(b))),
+  ]);
 }
 
 /** Each way of pricing the strategy may use has its own causes: what one way leaves out can't excuse another.
- *  No cause may be measured as the rest of what was sent, since it would then excuse whatever else is wrong with the request. */
+ *  No cause may be measured on the body, or as the rest of it, since it would then excuse whatever else is wrong with the request. */
 interface Priced { by: string; price: number | null; sent: number; slack: number; ways: Cause[][] }
-
-const NAME = /^(User|Context Manager|system_context:sweep): /;
-const sizeCauses = (images: Block[]): Cause[] => [true, false].map((isInline) => ({
-  kind: 'an image is priced at 1,600 tokens, whatever its size',
-  excess: sum(images.filter((b) => (b.source!.data !== undefined) === isInline), (b) => storePrice(b) - imageTokens(b)),
-}));
-/** The causes any request can have. Images by URL and documents stand apart from the rest of their kind, as each can be cured alone. */
-const formCauses = ({ blocks, images, mediaCauses }: Sent): Cause[] => {
-  const all = flat(blocks);
-  const onWire = new Set(all.filter((b) => isImage(b) && !b.isOpaque).map(dataOf));
-  return [
-    ...mediaCauses, ...sizeCauses(images.filter((b) => onWire.has(dataOf(b)))),
-    { kind: 'the name before a message is not priced', excess: -sum(all, (b) => (b.type === 'text' ? b.text!.match(NAME)?.[0].length ?? 0 : 0) / PROSE) },
-  ];
-};
-
-/** An API wraps each tool it defines in about 15 tokens of its own. */
-const slackOf = ({ blocks, tokens, tools }: Pick<Sent, 'blocks' | 'tokens' | 'tools'>): number => {
-  const all = flat(blocks);
-  return 8 + all.length + 6 * all.filter((b) => b.type === 'tool_use').length + 16 * tools + 0.01 * tokens;
-};
 
 const REPAIR_NOTE = /\[tool call omitted\]$|\[tool result moved during context repair\]$/;
 const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
@@ -192,11 +193,19 @@ function wholePair(summaries: readonly SummarySnapshot[], isEnveloped: boolean):
   return [RECALL_QUESTION, ...answers.flatMap((answer, i) => (i === 0 ? [answer] : [COMBINED_RECALL_SEPARATOR_TEXT, answer]))];
 }
 
-/** Whether what was handed over is what goes out: at the store's price, less every cause of its route. Nothing here is the strategy's own figure. */
-function goesOutAsHandedOver(by: string, sent: Sent, { system, tools, messages }: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>): Violation[] {
-  const due = besides(system as string, tools) + sum(messages.flatMap(blocksOf), storePrice) - sum(formCauses(sent), ({ excess }) => excess);
-  return Math.abs(due - sent.tokens) <= slackOf(sent) ? []
-    : [{ tracker: '#459', kind: 'a request goes out other than it was handed over', detail: `${by}: ${Math.round(due)} handed over, sent as ${Math.round(sent.tokens)}` }];
+/** Whether what was handed over is what goes out. */
+const goesOutAsHandedOver = (by: string, { tokens, due, slack }: Sent): Violation[] => (Math.abs(due - tokens) <= slack ? []
+  : [{ tracker: '#459', kind: 'a request goes out other than it was handed over', detail: `${by}: ${Math.round(due)} handed over, sent as ${Math.round(tokens)}` }]);
+
+/** The messages as `read` takes them: each run of one role together, and a result naming its call as Anthropic's API has it. */
+function inTurns(messages: readonly NormalizedMessage[]): Array<{ content: Block[] }> {
+  const turns: Array<{ content: Block[]; isAgent: boolean }> = [];
+  for (const message of messages) {
+    const isAgent = message.participant === ASSISTANT;
+    if (turns.at(-1)?.isAgent !== isAgent) turns.push({ content: [], isAgent });
+    turns.at(-1)!.content.push(...blocksOf(message).map((b) => (b.type === 'tool_result' ? { ...b, tool_use_id: b.toolUseId } : b)));
+  }
+  return turns;
 }
 
 interface Checked { priced: Priced[]; changed: Violation[] }
@@ -205,10 +214,9 @@ function compiledRequest(view: StoreView): Checked {
   const { compiled, compileError, rawRequest, pricedTokens, handedOver, stored, snapshot } = view.now.turn;
   if (!compiled) return { priced: [], changed: [] };
   const summaries = new Map(snapshot.summaries.map((s) => [s.id, s]));
-  const recalled = compiled.messages.flatMap((message, i) => {
-    const source = compiled.provenance!.messages[i]!;
-    return source.kind === 'summary' ? [{ blocks: blocksOf(message), ids: source.summaries.map(({ id }) => id) }] : [];
-  });
+  // The injections come last in what was handed over, and the generator makes no message that the compile splits.
+  const recalled = compiled.provenance!.messages.filter(({ kind }) => kind !== 'injection').flatMap((source, i) => (
+    source.kind === 'summary' ? [{ blocks: blocksOf(handedOver.messages[i]), ids: source.summaries.map(({ id }) => id) }] : []));
   const isEnveloped = view.store.envelope === true;
   const uncut = ({ blocks, ids }: (typeof recalled)[number]): number => sum(blocks.filter((b) => CUT.test(b.text!)), ({ text }) => {
     const [before, after] = text!.split(CUT) as [string, string];
@@ -223,8 +231,7 @@ function compiledRequest(view: StoreView): Checked {
   };
 
   const given = flat(handedOver.messages.flatMap(blocksOf));
-  const { messages } = rawRequest as { messages: unknown[] };
-  const reading = read(messages);
+  const reading = read(inTurns(handedOver.messages));
   const raw = new Set(compiled.provenance!.messages.flatMap((s) => (s.kind === 'raw' ? s.bodies.map((b) => b.messageId) : [])));
   const lost = stored.filter((row) => raw.has(row.id)).flatMap((row) => partsOf(row).flatMap((p): Block[] =>
     (p.type === 'text' || (shownRaw(p, reading) === 'raw' && !reading.stubbed.has(p.id)) ? []
@@ -255,8 +262,8 @@ function compiledRequest(view: StoreView): Checked {
 
   const asked = rawRequest as ProviderRequest;
   const routes: Array<[name: string, sent: Sent]> = [
-    ...(compileError === undefined ? [['', sentToAnthropic(asked, handedOver.messages)] as [string, Sent]] : []),
-    [', sent to the Responses API', sentToResponses(asked, compiled.messages, handedOver.messages)],
+    ...(compileError === undefined ? [['', sentToAnthropic(asked, handedOver)] as [string, Sent]] : []),
+    [', sent to the Responses API', sentToResponses(asked, compiled.messages, handedOver)],
   ];
   const { planVsActual: plan, request } = compiled.renderStats ?? {};
   const prices: Array<[by: string, price: number]> = [
@@ -265,8 +272,8 @@ function compiledRequest(view: StoreView): Checked {
   ];
   return {
     priced: routes.flatMap(([route, sent]) => prices.map(([by, price]): Priced => (
-      { by: by + route, price, sent: sent.tokens, slack: slackOf(sent), ways: [[...formCauses(sent), ...causes]] }))),
-    changed: routes.flatMap(([route, sent]) => goesOutAsHandedOver(`compile${route}`, sent, handedOver)),
+      { by: by + route, price, sent: sent.tokens, slack: sent.slack, ways: [[...sent.causes, ...causes]] }))),
+    changed: routes.flatMap(([route, sent]) => goesOutAsHandedOver(`compile${route}`, sent)),
   };
 }
 
@@ -280,7 +287,7 @@ function summarizerRequest({ record: { callIndex, statedTokens, request, asked }
   const media = sum(images, imageTokens);
   const words = besides(asked.system as string, asked.tools) + sum(blocks, storePrice) - sum([...images, ...files], storePrice);
   const priced: Priced = {
-    by, price: statedTokens, sent: words + media, slack: slackOf({ blocks, tokens: words + media, tools: toolsIn(asked.tools) }),
+    by, price: statedTokens, sent: words + media, slack: slackOf(blocks, words + media, asked.tools),
     ways: [
       [...sizeCauses(images), ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', files)],
       [
@@ -292,8 +299,8 @@ function summarizerRequest({ record: { callIndex, statedTokens, request, asked }
   return {
     priced: [priced],
     changed: [
-      ...goesOutAsHandedOver(by, sentToAnthropic(request, asked.messages), asked),
-      ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, request.extra!.normalizedMessages as NormalizedMessage[], asked.messages), asked),
+      ...goesOutAsHandedOver(by, sentToAnthropic(request, asked)),
+      ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, request.extra!.normalizedMessages as NormalizedMessage[], asked)),
     ],
   };
 }
