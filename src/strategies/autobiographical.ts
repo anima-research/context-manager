@@ -4814,6 +4814,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       );
       entry.sourceRange = { first: ids[0]!, last: ids[ids.length - 1]! };
     }
+    keepAsStored(entry);
     this.summaries.push(entry);
     this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
   }
@@ -7815,14 +7816,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const store = this.store;
     const named = this.summaries.filter((summary) => summary.id === entry.id);
     const held = named.length === 1 && named[0] === entry && this.heldList(this.summariesStateId, this.summaries);
-    const stored = held ? this.summaries : this.storedSummaries();
-    if (!Array.isArray(stored)) {
-      this.heldAsStoredAt.delete(this.summariesStateId);
-      return;
-    }
-    // Memory wasn't trusted for the place, so these edits don't make it the store's list again.
+    // Memory has the change already, and the store may never take it: the read below can throw, or not hold
+    // the summary. Nor do edits at a place memory wasn't trusted for make it the store's list again.
     if (!held) this.heldAsStoredAt.delete(this.summariesStateId);
+    const stored = held ? this.summaries : this.storedSummaries();
+    if (!Array.isArray(stored)) return;
     let found = false;
+    keepAsStored(entry);
     const payload = storedJson(entry);
     for (let i = 0; i < stored.length; i++) {
       const item = stored[i] as SummaryEntry | null;
@@ -7832,7 +7832,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       }
     }
     if (!found) {
-      this.heldAsStoredAt.delete(this.summariesStateId);
       this.diag.warn(
         `[autobiographical] ${operation}: ${entry.id} not found in persisted summary log — ${what} not persisted`,
       );
@@ -9726,9 +9725,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   /** Whether `mirror` is the stored list, place for place. The lengths count too:
-   *  a load leaves an unreadable chunk record in the store and out of memory. */
+   *  a load leaves an unreadable chunk record in the store and out of memory.
+   *  Where the store can't count its list, it isn't known to be. */
   private heldList(stateId: string, mirror: readonly unknown[]): boolean {
-    return this.stillHeldAsStored(stateId) && this.store!.getStateLen(stateId) === mirror.length;
+    if (!this.stillHeldAsStored(stateId)) return false;
+    try {
+      return (this.store!.getStateLen(stateId) ?? 0) === mirror.length; // null: never written
+    } catch {
+      return false;
+    }
   }
 
   /** The stored summaries, to read only: this instance's own list while it is the store's.
@@ -25808,6 +25813,16 @@ function withoutTexts(item: unknown, read: () => Record<string, unknown>): unkno
     else out[key] = (item as Record<string, unknown>)[key];
   }
   return out;
+}
+
+/**
+ * Give a summary about to be written the texts the store will keep: U+FFFD for each lone surrogate half
+ * (storedJson). Memory is read as the stored list from then on, so a recall variant built from it must be
+ * the one the store's copy gives.
+ */
+function keepAsStored(entry: SummaryEntry): void {
+  const stored = storedJson(entry).toString('utf8');
+  if (stored !== JSON.stringify(entry)) Object.assign(entry, JSON.parse(stored));
 }
 
 /**

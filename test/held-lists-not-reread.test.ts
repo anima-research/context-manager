@@ -16,12 +16,12 @@ const FOREIGN = { id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 
 
 /** Answers in a later job, as a real call does. While `refuse` is set, every request is kept as text and refused. */
 function model() {
-  const state = { refuse: false, refused: [] as string[] };
+  const state = { refuse: false, refused: [] as string[], text: 'A summary of what happened.' };
   const complete = async (request: { messages: unknown }) => {
     if (state.refuse) state.refused.push(JSON.stringify(request.messages));
     await new Promise(setImmediate);
     return {
-      content: state.refuse ? [] : [{ type: 'text', text: 'A summary of what happened.' }],
+      content: state.refuse ? [] : [{ type: 'text', text: state.text }],
       stopReason: state.refuse ? 'refusal' : 'end_turn', usage: { inputTokens: 80, outputTokens: 20 },
     };
   };
@@ -181,6 +181,56 @@ describe('summaries held as the store holds them', () => {
     assert.ok(named[0]!.includes(`[${newest!.id}]`), named[0]);
   });
 
+  // A model can answer with half of a surrogate pair, and the store keeps U+FFFD for it. Were memory to keep
+  // the half, the variants built from it would be dropped, and the next attempt would be another family's.
+  it('a refused chunk pays for each request once where a summary was answered with half a surrogate pair', async (t) => {
+    const calls = model();
+    calls.text = 'A summary cut in half \ud83d';
+    const { manager, store, strategy } = await open(t, 3, calls);
+    await take(manager, 60);
+    assert.ok(stored(store).some((row) => row.level > 1 && row.content.endsWith('\ufffd')), 'premise: the store replaced a half');
+    assert.deepEqual(strategy.held().map((summary) => summary.content), stored(store).map((row) => row.content));
+    const { variants } = await refused(manager, strategy, calls);
+    assert.ok(variants.length > 0, 'the recall variants were sent');
+    for (let i = 0; i < 4; i++) {
+      await manager.compile({ maxTokens: 100_000, reserveForResponse: 0 }); // queues the refused chunks again
+      await manager.tick();
+    }
+    assert.equal(new Set(calls.refused).size, calls.refused.length, 'no request was sent twice');
+  });
+
+  it('an edited text is held as the store keeps it', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const id = strategy.held()[0]!.id;
+    strategy.editSummaryText(id, 'edited \ud83d', { by: 'test' }, { apply: true });
+    assert.equal(strategy.held()[0]!.content, 'edited \ufffd');
+    assert.deepEqual(stored(store), JSON.parse(JSON.stringify(strategy.held())));
+  });
+
+  it('a mark that the store refused to look up leaves memory not trusted as its list', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const before = stored(store);
+    const [first, second] = strategy.held();
+    const marking = strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void };
+    const own = store as unknown as Record<string, unknown>;
+    const read = own.getStateJson;
+    own.getStateLen = () => { throw new Error('zz no count'); };
+    own.getStateJson = () => { throw new Error('zz no read'); };
+    try {
+      assert.throws(() => marking.setMergedInto(first!, 'L2-900'), /zz no read/);
+    } finally {
+      delete own.getStateLen;
+      own.getStateJson = read;
+    }
+    assert.deepEqual(stored(store), before, 'premise: only memory has the mark');
+    strategy.reads = 0;
+    marking.setMergedInto(second!, 'L2-900');
+    assert.ok(strategy.reads > 0, 'the stored list was read');
+    assert.deepEqual(stored(store), before.map((row, i) => (i === 1 ? { ...row, mergedInto: 'L2-900' } : row)));
+  });
+
   it('the shared copy of one store is not another store\'s', async (t) => {
     const { manager, store, strategy } = await open(t, 1000);
     await take(manager, 8);
@@ -215,6 +265,77 @@ describe('summaries held as the store holds them', () => {
   }
 });
 
+/** The one way a held list could do harm is to differ from the store's while the strategy takes it for that list. */
+describe("the strategy never takes its list for the store's where the two differ", () => {
+  const inside = (strategy: Counted) => strategy as unknown as {
+    heldList(stateId: string, mirror: readonly unknown[]): boolean;
+    pushSummary(entry: SummaryEntry): void;
+    setMergedInto(entry: SummaryEntry, id: string): void;
+  };
+  /** Whether the strategy takes its list for the store's, having checked that it then is. */
+  const trusts = (store: JsStore, strategy: Counted, when: string): boolean => {
+    const trusted = inside(strategy).heldList(SUMMARIES, strategy.held());
+    if (trusted) assert.deepEqual(JSON.parse(JSON.stringify(strategy.held())), stored(store), when);
+    return trusted;
+  };
+  const another = (summary: SummaryEntry, n: number): SummaryEntry => ({ ...summary, id: `L1-${900 + n}`, content: `another ${n}` });
+
+  it('a second manager on the store, writing in turn', async (t) => {
+    const { manager, store, strategy } = await open(t, 3);
+    await take(manager, 20);
+    const other = new Counted(strategy['config']);
+    const second = await ContextManager.open({ store, strategy: other, membrane: model().membrane });
+    t.after(() => second.close());
+    assert.ok(trusts(store, strategy, 'before') && trusts(store, other, 'before'), 'premise: both hold the list');
+    inside(other).setMergedInto(other.held()[0]!, 'L2-900');
+    assert.equal(trusts(store, strategy, 'after the other marked'), false);
+    assert.equal(trusts(store, other, 'after its own mark'), true);
+    // Its own write over the other's doesn't make its list the store's again.
+    inside(strategy).pushSummary(another(strategy.held()[1]!, 1));
+    assert.equal(trusts(store, strategy, 'after its own append'), false);
+    assert.equal(trusts(store, other, "after the first's append"), false);
+  });
+
+  for (const landed of [false, true]) {
+    it(`a write that ${landed ? 'lands and then throws' : 'the store refuses'}`, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      await take(manager, 20);
+      const own = store as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const writes: Array<[string, () => void]> = [
+        ['appendToStateJson', () => inside(strategy).pushSummary(another(strategy.held()[1]!, 1))],
+        ['editStateItem', () => inside(strategy).setMergedInto(strategy.held()[0]!, 'L2-900')],
+      ];
+      for (const [name, write] of writes) {
+        await manager.setStrategy(strategy);
+        assert.ok(trusts(store, strategy, name), 'premise: the list is held');
+        const real = own[name]!;
+        own[name] = (...args) => {
+          if (landed) real.apply(store, args);
+          throw new Error('zz');
+        };
+        try { assert.throws(write, /zz/); } finally { delete own[name]; }
+        assert.equal(trusts(store, strategy, `after ${name} threw`), false);
+      }
+    });
+  }
+
+  it('a branch forked, written and left again', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const main = store.currentBranch().name;
+    const before = stored(store);
+    await manager.fork('side');
+    inside(strategy).setMergedInto(strategy.held()[0]!, 'L2-900');
+    assert.equal(trusts(store, strategy, 'on the fork'), true);
+    // A host that moves the store itself, before the strategy loads again.
+    store.switchBranch(main);
+    assert.equal(trusts(store, strategy, 'the store moved under it'), false);
+    await manager.switchBranch(main);
+    assert.equal(trusts(store, strategy, 'loaded again'), true);
+    assert.deepEqual(stored(store), before);
+  });
+});
+
 describe('summaries held as the store holds them, on a store that says where it keeps each item', () => {
   /** As `open`, without counting the reads the harness makes to work out the places. */
   async function openPlaced(t: TestContext, mergeThreshold: number): ReturnType<typeof open> {
@@ -242,11 +363,12 @@ describe('summaries held as the store holds them, on a store that says where it 
     }
   });
 
-  it("after another writer's summary moves the list, each mark still lands on its own row", async (t) => {
-    const { manager, store } = await openPlaced(t, 3);
+  it("after another writer's summary moves the list, each mark still lands on its own row, and none reads the whole list", async (t) => {
+    const { manager, store, strategy } = await openPlaced(t, 3);
     await take(manager, 8);
     store.setStateJson(SUMMARIES, [FOREIGN, ...stored(store)]);
     await take(manager, 60);
+    assert.deepEqual(strategy.readsPerMark.filter((reads) => reads > 0), []);
     const rows = stored(store);
     assert.equal(new Set(rows.map((row) => row.id)).size, rows.length, 'no row was written over another');
     const merges = rows.filter((row) => row.level > 1 && row.id !== FOREIGN.id);
