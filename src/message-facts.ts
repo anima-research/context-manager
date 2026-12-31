@@ -247,34 +247,21 @@ export class LightReader {
 
   constructor(readonly handles: Handles, private readonly contentOf: (internal: StoredMessageInternal) => ContentBlock[]) {}
 
-  private fetch(light: LightMessage): [Loaded, number] {
+  /** The content stays while anyone holds it or a block of it. */
+  read(light: LightMessage): Loaded {
     const text = this.handles.use((store) => (store as JsStore & PlacedStore).getItemsAtPlaces([light.place])).toString('utf8');
     const internal = (JSON.parse(text) as StoredMessageInternal[])[0]!;
-    return [{ internal, content: this.contentOf(internal) }, text.length];
-  }
-
-  /** The content for one reader alone. */
-  own(light: LightMessage): Loaded { return this.fetch(light)[0]; }
-
-  /** The content, which stays while anyone holds it or a block of it. */
-  read(light: LightMessage): Loaded {
-    const [loaded, length] = this.fetch(light);
+    const loaded: Loaded = { internal, content: this.contentOf(internal) };
     light.loaded = new WeakRef(loaded);
     heldBy.set(loaded.content, loaded);
     for (const block of loaded.content) heldBy.set(block, loaded);
     // The latest ones stay too: one pass of a compile often comes back to what another read.
-    const size = length + mediaSize(loaded.content);
+    const size = text.length + mediaSize(loaded.content);
     this.recent.push([loaded, size]);
     this.recentBytes += size;
     while (this.recentBytes > RECENT_BYTES) this.recentBytes -= this.recent.shift()![1];
     return loaded;
   }
-}
-
-/** A property that is read when it's first asked for, and is the object's own from then on. */
-function whenAsked(object: object, key: string, read: () => unknown): void {
-  const own = (value: unknown): void => { Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true }); };
-  Object.defineProperty(object, key, { enumerable: true, configurable: true, get() { const value = read(); own(value); return value; }, set: own });
 }
 
 const CONTENT: PropertyDescriptor = {
@@ -320,31 +307,11 @@ export class LightMessage implements MessageFacts {
   get currentResolution(): number | undefined { return this.rest?.currentResolution; }
   get lockedByAgent(): boolean | undefined { return this.rest?.lockedByAgent; }
 
-  /** The message every reader of the listing shares. */
   toStored(): StoredMessage {
     if (this.view) return this.view;
-    this.view = this.make((view) => {
-      Object.defineProperty(view, 'content', CONTENT);
-      view.metadata = this.table.make(this);
-    });
-    new Mark(this.view, this);
-    return this.view;
-  }
-
-  /** A message of its own, as a lookup gives: changing it changes nothing here. */
-  toOwn(): StoredMessage {
-    let loaded: Loaded | undefined;
-    const load = (): Loaded => (loaded ??= this.reader.own(this));
-    return this.make((message) => {
-      whenAsked(message, 'content', () => load().content);
-      if (this.shape < 0) message.metadata = undefined;
-      else whenAsked(message, 'metadata', () => load().internal.metadata);
-    });
-  }
-
-  private make(fill: (view: StoredMessage) => void): StoredMessage {
     const view = { id: this.id, sequence: this.sequence, participant: this.participant } as StoredMessage;
-    fill(view);
+    Object.defineProperty(view, 'content', CONTENT);
+    view.metadata = this.table.make(this);
     view.timestamp = new Date(this.timestamp);
     view.causedBy = this.rest?.causedBy;
     if (this.rest) {
@@ -355,7 +322,8 @@ export class LightMessage implements MessageFacts {
       if (currentResolution !== undefined) view.currentResolution = currentResolution;
       if (lockedByAgent !== undefined) view.lockedByAgent = lockedByAgent;
     }
-    return view;
+    new Mark(view, this);
+    return (this.view = view);
   }
 }
 
