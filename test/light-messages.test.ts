@@ -400,4 +400,49 @@ describe('messages whose content stays in the store', () => {
     assert.ok(Math.max(...counts) <= 1, `reads per tick: ${counts}`);
     await manager.close();
   });
+
+  it('a compression reads the summaries written since the last one, not the list', async () => {
+    const seen = placeItems();
+    clean();
+    const membrane = { complete: async () => ({ stopReason: 'end_turn', content: text('a summary '.repeat(9)), usage: { input_tokens: 1, output_tokens: 1 } }) };
+    const make = async () => {
+      const strategy = new AutobiographicalStrategy({ hierarchical: true, compressionModel: 'm', targetChunkTokens: 60, headWindowTokens: 0, recentWindowTokens: 0, mergeThreshold: 1000 } as never);
+      return { strategy, manager: await ContextManager.open({ path: PATH, strategy, membrane: membrane as never }) };
+    };
+    type Inside = { summaries: Array<{ id: string; content: string }>; summariesStateId: string; persistedCanonicalSummariesById(): Map<string, unknown> };
+    let { manager, strategy } = await make();
+    for (let i = 0; i < 160; i++) manager.addMessage(i % 2 ? 'agent' : 'user', text(`line ${i} `.repeat(20)));
+    for (let i = 0; i < 8; i++) await manager.tick();
+    await manager.close();
+    ({ manager, strategy } = await make());
+    const inside = strategy as unknown as Inside;
+    assert.ok(inside.summaries.length >= 6, 'premise: it compressed');
+    const store = manager.getStore();
+    const places = () => new Set(Array.from(new BigUint64Array(new Uint8Array((store as unknown as { getStateItemPlaces(id: string): Buffer }).getStateItemPlaces(inside.summariesStateId)).buffer), Number));
+    const before = places();
+    await manager.tick();
+    const written = places().size;
+    assert.ok(written > before.size, 'premise: one more was written');
+    const read = store.getStateJson.bind(store);
+    // The stand-in reads the list to say where its items are; the new store doesn't.
+    let whole = 0, placing = false;
+    store.getStateJson = ((id: string) => { if (id === inside.summariesStateId && !placing) whole++; return read(id); }) as never;
+    const placed = store as unknown as { getStateItemPlaces(id: string): Buffer };
+    const where = placed.getStateItemPlaces.bind(store);
+    placed.getStateItemPlaces = (id) => { placing = true; try { return where(id); } finally { placing = false; } };
+    seen.read.length = 0;
+    await manager.tick();
+    assert.ok(places().size > written, 'premise: and another');
+    assert.deepEqual([whole, seen.read.filter((place) => before.has(place)).length], [0, 0]);
+    // It is still the text that is compared.
+    const all = inside.persistedCanonicalSummariesById();
+    assert.equal(all.size, inside.summaries.length);
+    const one = inside.summaries[0]!;
+    const was = one.content;
+    one.content += ' and more';
+    assert.equal(inside.persistedCanonicalSummariesById().has(one.id), false, 'one that says something else is not the stored one');
+    one.content = was;
+    assert.equal(inside.persistedCanonicalSummariesById().has(one.id), true);
+    await manager.close();
+  });
 });

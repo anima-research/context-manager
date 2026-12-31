@@ -4881,9 +4881,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!places) return read();
     const had = this._storedSummaries?.store === store ? this._storedSummaries.byPlace : new Map<number, unknown>();
     const missing = places.filter((place) => !had.has(place));
+    const held = new Map(missing.length > 0 ? this.summaries.map((summary) => [summary?.id, summary]) : []);
     for (let i = 0; i < missing.length; i += 200) {
       const part = missing.slice(i, i + 200);
-      itemsAt(store, part).forEach((item, k) => had.set(part[k]!, withoutTexts(item, () => itemsAt(store, [part[k]!])[0] as Record<string, unknown>)));
+      itemsAt(store, part).forEach((item, k) => {
+        const light = withoutTexts(item, () => itemsAt(store, [part[k]!])[0] as Record<string, unknown>);
+        const { id, content } = (item ?? {}) as Partial<SummaryEntry>;
+        if (id !== undefined && content !== undefined && held.get(id)?.content === content) TEXT_HELD.set(light as object, held.get(id)!.content);
+        had.set(part[k]!, light);
+      });
     }
     // What is no longer in the list isn't kept, so that branches and edits don't pile up.
     const byPlace = had.size > places.length + 1000 ? new Map(places.map((place) => [place, had.get(place)])) : had;
@@ -5071,8 +5077,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return placed;
   }
 
-  private sameAuthoredSummary(a: SummaryEntry, b: SummaryEntry): boolean {
-    return a.id === b.id &&
+  /** Whether `stored`, an entry of the persisted list, says the same as `summary`. */
+  private sameAuthoredSummary(summary: SummaryEntry, stored: SummaryEntry): boolean {
+    const [a, b] = [summary, stored];
+    const same = a.id === b.id &&
       a.level === b.level &&
       a.sourceLevel === b.sourceLevel &&
       a.content === b.content &&
@@ -5081,6 +5089,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       Array.isArray(a.sourceIds) && Array.isArray(b.sourceIds) &&
       a.sourceIds.length === b.sourceIds.length &&
       a.sourceIds.every((id, index) => id === b.sourceIds[index]);
+    if (same && TEXTS_LEFT.has(b) && !TEXT_HELD.has(b)) TEXT_HELD.set(b, a.content);
+    return same;
   }
 
   /**
@@ -5092,7 +5102,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * authored node identity.
    */
   private persistedCanonicalSummariesById(): Map<string, SummaryEntry> {
-    const stored = this.readPersistedSummariesShared();
+    const stored = this.storedSummaries(() => this.readPersistedSummariesShared());
     if (!Array.isArray(stored)) return new Map();
     const copiesById = new Map<string, SummaryEntry[]>();
     for (const alternate of stored as Array<SummaryEntry | null>) {
@@ -25790,12 +25800,18 @@ function windowOrdered(ids: readonly MessageId[], place: ReadonlyMap<MessageId, 
 }
 
 
+/** Stored summaries whose texts were left in the store (withoutTexts). */
+const TEXTS_LEFT = new WeakSet<object>();
+/** The content of such a one, where a summary in memory has the same: that one's string, so it isn't read again and takes no room. */
+const TEXT_HELD = new WeakMap<object, string>();
+
 /** A stored summary with its two long texts, which `read` gives when they're asked for, left in the store. */
 function withoutTexts(item: unknown, read: () => Record<string, unknown>): unknown {
   if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
   const out: Record<string, unknown> = {};
+  TEXTS_LEFT.add(out);
   for (const key of Object.keys(item)) {
-    if (key === 'content' || key === 'responseContent') Object.defineProperty(out, key, { enumerable: true, configurable: true, get: () => read()[key] });
+    if (key === 'content' || key === 'responseContent') Object.defineProperty(out, key, { enumerable: true, configurable: true, get: () => (key === 'content' ? TEXT_HELD.get(out) : undefined) ?? read()[key] });
     else out[key] = (item as Record<string, unknown>)[key];
   }
   return out;
