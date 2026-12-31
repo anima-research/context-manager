@@ -198,6 +198,20 @@ describe('the price check of the sweep', () => {
     assert.ok(found.includes(CHANGED), found.join('; '));
   });
 
+  it('catches a longer tool definition in a summarizer request that the Responses formatter alone makes', async ({ mock }) => {
+    const { buildMessages: build } = OpenAIResponsesFormatter.prototype;
+    let changed = 0;
+    mock.method(OpenAIResponsesFormatter.prototype, 'buildMessages', function (this: OpenAIResponsesFormatter, ...args: Parameters<typeof build>) {
+      const built = build.apply(this, args);
+      const nativeTools = built.nativeTools?.map((tool) => ({ ...tool as object, description: 'more '.repeat(100) }));
+      changed += nativeTools?.length ?? 0;
+      return { ...built, nativeTools };
+    });
+    const found = await kindsIn(inStore('knowledge/hierarchical', [say(600)]));
+    assert.ok(changed > 0, 'premise: a request defines a tool');
+    assert.ok(found.includes(CHANGED), found.join('; '));
+  });
+
   it('catches a block added to the question of a combined pair after the compile', async (t) => {
     let changed = 0;
     afterEachCompile(t, ({ messages, provenance }) => {

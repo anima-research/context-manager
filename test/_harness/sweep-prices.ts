@@ -153,9 +153,12 @@ function sentToAnthropic(request: ProviderRequest, handed: Handed): Sent {
   ]);
 }
 
-function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'system' | 'tools' | 'maxTokens'>, sent: readonly NormalizedMessage[], handed: Handed): Sent {
-  const { messages } = responsesFormatter.buildMessages([...sent], { participantMode: 'multiuser', assistantParticipant: ASSISTANT });
-  const body = bodyFrom<{ input: Item[]; instructions?: string; tools?: unknown }>(responses, { model: 'gpt-5.6', messages, system, tools, maxTokens });
+/** The formatter's own system and tools go to the adapter, as membrane passes them. */
+function sentToResponses(sent: readonly NormalizedMessage[], handed: Handed): Sent {
+  const { messages, systemContent, nativeTools } = responsesFormatter.buildMessages([...sent],
+    { participantMode: 'multiuser', assistantParticipant: ASSISTANT, systemPrompt: handed.system, tools: handed.tools });
+  const body = bodyFrom<{ input: Item[]; instructions?: string; tools?: unknown }>(responses,
+    { model: 'gpt-5.6', messages, system: systemContent as ProviderRequest['system'], tools: nativeTools, maxTokens: 1_000 });
   const given = handed.messages.flatMap(blocksOf);
   const unsent = handed.messages.flatMap((m) => blocksOf(m).filter((b) => isFile(b) || (isImage(b) && m.participant === ASSISTANT)));
   const results = given.filter(isInBlocks);
@@ -253,10 +256,9 @@ function compiledRequest(view: StoreView): Violation[] {
     pairCause,
   ];
 
-  const asked = rawRequest as ProviderRequest;
   const routes: Array<[name: string, sent: Sent]> = [
-    ...(compileError === undefined ? [['', sentToAnthropic(asked, handedOver)] as [string, Sent]] : []),
-    [', sent to the Responses API', sentToResponses(asked, compiled.messages, handedOver)],
+    ...(compileError === undefined ? [['', sentToAnthropic(rawRequest as ProviderRequest, handedOver)] as [string, Sent]] : []),
+    [', sent to the Responses API', sentToResponses(compiled.messages, handedOver)],
   ];
   const { planVsActual: plan, request } = compiled.renderStats ?? {};
   const prices: Array<[by: string, price: number]> = [
@@ -273,7 +275,7 @@ const summarizerRequest = ({ record: { callIndex, request, asked }, asked: isChu
   const by = `${isChunk ? 'call' : 'merge call'} ${callIndex}`;
   return [
     ...goesOutAsHandedOver(by, sentToAnthropic(request, asked)),
-    ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, request.extra!.normalizedMessages as NormalizedMessage[], asked)),
+    ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request.extra!.normalizedMessages as NormalizedMessage[], asked)),
   ];
 };
 
