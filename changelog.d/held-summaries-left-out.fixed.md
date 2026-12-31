@@ -17,22 +17,18 @@
     chunk's or merge's call names the summaries (`excluded_summary_ids`).
   - The request for the summaries alone still carries the system prompt, the
     tools and the merge instruction, so a trigger there, or a spell of
-    refusals, marks healthy groups too. The mark is therefore provisional: a
-    group is tried alone again after a later merge lands on
-    `compressionModel` or, the first time, when that model or those parts
-    change. The group tried least goes first. If its try lands, the group has
-    merged and its record goes. If it is refused, the mark stands. A group
-    gets at most three such tries on a model, whatever keeps changing, and one
-    refusal ends a try. Once a try that followed a landing is refused, later
-    landings don't bring another until that model or those parts change; if
-    none does, the group stays out until its record is cleared.
-    `compressionFallbackModel` isn't asked in these tries.
+    refusals, marks healthy groups too. The mark is therefore provisional: the
+    group is tried alone again later, at most three times on a model; the
+    entry for #557 says when. If a try lands, the group has merged and its
+    record goes. If it is refused, the mark stands, and one refusal ends a
+    try. After the third, the group stays out until that model changes or its
+    record is cleared. `compressionFallbackModel` isn't asked in these tries.
   - Refused means a refusal by the model, or a policy block or safety error
     of its provider. The summaries of a merge that failed otherwise, or was
     refused only with history in its request, stay in the requests, and so
-    does one held with `mergeHoldSummaryIds`. A model that a policy block
-    came from isn't sent the merge again, so a merge blocked with no
-    `compressionFallbackModel` to go to stays in them too.
+    does one held with `mergeHoldSummaryIds`. A policy block ends the attempts
+    on the model it came from. If it comes before the summaries are tried
+    alone and there is no `compressionFallbackModel`, they stay in too.
   - A summary is left out until it merges, is gone, or the record is cleared,
     also where its group can no longer merge as it stands, as after a host
     deletes a message under it. So such a record now stays until none of its

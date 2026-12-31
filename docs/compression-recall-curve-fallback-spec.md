@@ -469,11 +469,17 @@ prompt, the tool list, the merge instruction and the identity reminder. A
 trigger there, or a spell in which the model refuses everything, gets healthy
 groups marked too. So the mark is provisional, and a marked group is tried
 alone again (`queueRefusedRetry`). For each model it was asked on, the record
-keeps in `triedAlone` a hash of those parts as they were last sent, how many
-tries it had there, and whether the last one followed a landing. A try is due:
+keeps in `triedAlone` a hash of those parts as a try of the group last sent
+them (`mergeParts`), how many tries it had there, whether the last one followed
+a landing, and how many summaries had been written by then (`at`). A try is
+due:
 
-- **after a merge lands on `compressionModel`**, unless the group's last try on
-  that model followed a landing too and carried the same parts;
+- **after a merge lands on `compressionModel`**. If the group had a try on that
+  model already and it carried the same parts, more summaries must have been
+  written since, of any level: 50 for the second try, 400 for the third
+  (`RETRY_AFTER_SUMMARIES`). At the default `mergeThreshold` that is about 8
+  and 64 merges. It makes no difference whether that last try followed a
+  landing or a change;
 - **without a landing**, if the group hasn't been tried again on the current
   model yet, and wasn't refused there with the current parts. So a change of
   the model or the parts makes one try due for each such group. After a
@@ -489,12 +495,35 @@ without a landing follow one another, refused or not.
 (`CHUNK_QUARANTINE_SHAPE_CAP`), only the first of them without a merge having
 landed before it, and one refusal ends a try. That holds however often the
 tools, the prompt or the model change. A spell in which no merge lands uses up
-the first at most, which leaves two for after it. If a second spell meets a try
-that followed a landing, later landings bring no other while the parts stay the
-same, and a healthy group stays out until something changes or the record is
-cleared. Past the three, another model
-or `clearMergeQuarantine` tries the group again. Two managers that send the
+the first at most, which leaves two for after it. While the parts stay the same,
+the waits keep one spell from using up all three. A healthy group is out for
+good only if each of its three tries is refused; then another model or
+`clearMergeQuarantine` tries it again. Two managers that send the
 same try at the same moment both make the call.
+
+Due isn't sent: with several groups due, a try can come a few landings later.
+
+The count is the summary-id counter, which only rises. It is kept per branch and
+namespace of the store (`<namespace>/autobio:counter`), and every manager on
+the same branch and namespace reads and writes it, so the waits need no state of
+their own and hold over restarts.
+
+The hash covers the instruction as it goes out, rendered for the group's level
+and summaries, with its templates, a subclass's `getSourceMergeInstruction` and
+the reminder. So a release that rewords the built-in text, or a strategy that
+gets its own, counts as a change, and a template the group doesn't use doesn't.
+Where a pair cut from a group of three is refused, the group's record keeps the
+hash for all three: the pair's instruction can be another, as when only its two
+summaries are witnessed.
+A line added only after an unusable answer isn't covered, nor is what
+`prepareCompressionRequest` does to a request. While a group refused alone is on
+record, a tick hashes the prompt and tools once, and renders the instruction of
+each group not tried again on the model yet; the others are looked at after a
+landing.
+
+An earlier version hashed the templates instead and kept no `at`. Its records
+count as changed, so each group in them that has tries left gets its next one,
+at once or at the next landing.
 
 A try is an entry of the merge queue that names its record (`refusedRun`). The
 record stands until the try lands, so the group stays out of later requests and
