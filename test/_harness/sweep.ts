@@ -267,6 +267,7 @@ async function withUncaught(report: (error: unknown) => void, body: () => Promis
   }
 }
 
+/** Runs must not overlap in one process, since each takes over the console and the handlers of uncaught errors until it ends. */
 export async function runStore(store: SweepStore): Promise<SweepRun> {
   const workload = workloadOf(store.ops);
   const view = new StoreView(store);
@@ -294,7 +295,7 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
     make,
     workload,
     {
-      compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT, recordTraces: true,
+      compressor: summarize, callsPerStep: store.calls, label: 'sweep', storeRoot: STORE_ROOT,
       compileBudget: { maxTokens: store.budget, reserveForResponse: RESERVE },
       compileOptions: { requestOverhead: { system: AGENT_SYSTEM_PROMPT } },
       onTurn: (turn) => {

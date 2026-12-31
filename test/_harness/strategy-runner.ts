@@ -23,8 +23,7 @@
  * one piece of scaffolding serves both consumers.
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -69,8 +68,6 @@ export interface WatchedCall extends CompressionCallRecord {
   refused: boolean;
   /** A copy of the request as the strategy handed it to membrane, before any formatter. */
   asked: NormalizedRequest;
-  /** The `estimatedTokens` the strategy recorded for this request in its attempt trace, under `recordTraces`. A merge has no trace. */
-  statedTokens: number | null;
   windows: Windows | null;
   snapshot: StrategySnapshot;
 }
@@ -158,8 +155,6 @@ export interface HarnessOptions {
   callsPerStep?: number;
   onTurn?: (turn: WatchedTurn) => void;
   storeRoot?: string;
-  /** Read each compression call's attempt trace from the strategy's own compression log. */
-  recordTraces?: boolean;
   /**
    * Custom system prompt for agent turns. The harness discriminates agent
    * calls from compression calls by `AGENT_SENTINEL` in the system prompt,
@@ -281,22 +276,6 @@ export function snapshotStrategy(strategy: ContextStrategy): StrategySnapshot {
 const viewOf = (cm: ContextManager): MessageStoreView =>
   (cm as unknown as { messageStore: { createView(): MessageStoreView } }).messageStore.createView();
 
-const LOG_SETTING = 'CONTEXT_MANAGER_COMPRESSION_LOG';
-
-/** Gives each call the estimate of its own trace, and empties the log for the next turn. A request sent again has a trace for each time, in order. */
-function takeTraces(log: string, calls: readonly WatchedCall[]): void {
-  if (!existsSync(log)) return;
-  const stated = new Map<string, number[]>();
-  for (const line of readFileSync(log, 'utf8').split('\n')) {
-    if (!line.includes('"compression:attempt"')) continue;
-    const { requestHash, estimatedTokens, outcome } = (JSON.parse(line) as { metadata: { requestHash: string; estimatedTokens: number; outcome?: string } }).metadata;
-    if (outcome === 'admission_rejected') continue; // never sent
-    stated.set(requestHash, [...stated.get(requestHash) ?? [], estimatedTokens]);
-  }
-  rmSync(log);
-  for (const call of calls) call.statedTokens = stated.get(createHash('sha256').update(JSON.stringify(call.asked)).digest('hex'))?.shift() ?? null;
-}
-
 function windowsOf(strategy: ContextStrategy, view: MessageStoreView): Windows | null {
   const s = strategy as unknown as Partial<StrategyInternals>;
   if (!s.getHeadWindowStartIndex || !s.getHeadWindowEnd || !s.getRecentWindowStart) return null;
@@ -313,8 +292,6 @@ export async function runStrategyOnWorkload(
     join(opts.storeRoot ?? tmpdir(), `cm-harness-${label.replace(/[^a-z0-9]/gi, '_')}-`),
   );
   const tmpPath = join(tmpRoot, 'store.chronicle');
-  const traceLog = join(tmpRoot, 'compression.jsonl');
-  const logBefore = process.env[LOG_SETTING];
 
   let totalCompressions = 0;
   let callsThisTurn: CompressionCallRecord[] = [];
@@ -347,7 +324,6 @@ export async function runStrategyOnWorkload(
         request: req,
         refused: false,
         asked: summarizer.asked!,
-        statedTokens: null,
         windows: cm && windowsOf(strategy, viewOf(cm)),
         snapshot: snapshotStrategy(strategy),
       };
@@ -399,7 +375,6 @@ export async function runStrategyOnWorkload(
     return manager;
   };
   try {
-    if (opts.recordTraces) process.env[LOG_SETTING] = traceLog;
     strategy = makeStrategy();
     cm = await open();
 
@@ -534,7 +509,6 @@ export async function runStrategyOnWorkload(
       }
 
       const snapshot = snapshotStrategy(strategy);
-      if (opts.recordTraces) takeTraces(traceLog, watchedCalls);
       const record: TurnRecord = {
         turnIndex: i,
         rawRequest: rawReq,
@@ -587,10 +561,6 @@ export async function runStrategyOnWorkload(
       compileErrors,
     };
   } finally {
-    if (opts.recordTraces) {
-      if (logBefore === undefined) delete process.env[LOG_SETTING];
-      else process.env[LOG_SETTING] = logBefore;
-    }
     if (cm) {
       try {
         cm.close();

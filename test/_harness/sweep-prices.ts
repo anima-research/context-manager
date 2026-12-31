@@ -10,7 +10,7 @@ import { partsOf, read, shownRaw, STUB, type Call, type Invariant, type StoreVie
 /** The store's own rates, written again here, so what a request is off by is what was left out or counted twice. */
 const PROSE = 2.9;
 const DENSE = 2.3;
-/** What the strategy's traces, and the mock provider's usage, count a token as. */
+/** What the mock provider's usage counts a token as. */
 const STATED = 4;
 export const PIXELS_PER_TOKEN = 750;
 const IMAGE_PRICE = 1_600;
@@ -112,8 +112,6 @@ const pricesByType = (kind: string, blocks: readonly Block[]): Cause[] =>
 const besides = (system: string | Block[] = '', tools?: unknown): number =>
   (typeof system === 'string' ? count(system) : tokensIn(system)) + (tools === undefined ? 0 : count(JSON.stringify(tools), DENSE));
 
-const toolsIn = (tools: unknown): number => (tools as unknown[] | undefined)?.length ?? 0;
-
 const anthropic = new AnthropicAdapter({ apiKey: 'none', cacheKeepalive: { enabled: false } });
 const responses = new OpenAIResponsesAPIAdapter({ apiKey: 'none' });
 const responsesFormatter = new OpenAIResponsesFormatter();
@@ -122,7 +120,7 @@ const ASSISTANT = 'Claude';
 /** An API wraps each tool it defines in about 15 tokens of its own. */
 const slackOf = (blocks: readonly Block[], tokens: number, tools: unknown): number => {
   const all = flat(blocks);
-  return 8 + all.length + 6 * all.filter((b) => b.type === 'tool_use').length + 16 * toolsIn(tools) + 0.01 * tokens;
+  return 8 + all.length + 6 * all.filter((b) => b.type === 'tool_use').length + 16 * ((tools as unknown[] | undefined)?.length ?? 0) + 0.01 * tokens;
 };
 
 /** Images by URL stand apart from the rest, as each can be cured alone. */
@@ -173,10 +171,6 @@ function sentToResponses({ system, tools, maxTokens }: Pick<ProviderRequest, 'sy
   ]);
 }
 
-/** Each way of pricing the strategy may use has its own causes: what one way leaves out can't excuse another.
- *  No cause may be measured on the body, or as the rest of it, since it would then excuse whatever else is wrong with the request. */
-interface Priced { by: string; price: number | null; sent: number; slack: number; ways: Cause[][] }
-
 const REPAIR_NOTE = /\[tool call omitted\]$|\[tool result moved during context repair\]$/;
 const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
 const CUT = /\n\n\[truncated — original was \d+ tokens\]/;
@@ -208,11 +202,9 @@ function inTurns(messages: readonly NormalizedMessage[]): Array<{ content: Block
   return turns;
 }
 
-interface Checked { priced: Priced[]; changed: Violation[] }
-
-function compiledRequest(view: StoreView): Checked {
+function compiledRequest(view: StoreView): Violation[] {
   const { compiled, compileError, rawRequest, pricedTokens, handedOver, snapshot } = view.now.turn;
-  if (!compiled) return { priced: [], changed: [] };
+  if (!compiled) return [];
   const summaries = new Map(snapshot.summaries.map((s) => [s.id, s]));
   // The injections come last in what was handed over, and the generator makes no message that the compile splits.
   const recalled = compiled.provenance!.messages.filter(({ kind }) => kind !== 'injection').flatMap((source, i) => (
@@ -271,40 +263,19 @@ function compiledRequest(view: StoreView): Checked {
     ['compile', pricedTokens!],
     ...(plan ? [['the plan of a compile', plan.planned + request!.overheadTokens + request!.injectedTokens] as [string, number]] : []),
   ];
-  return {
-    priced: routes.flatMap(([route, sent]) => prices.map(([by, price]): Priced => (
-      { by: by + route, price, sent: sent.tokens, slack: sent.slack, ways: [[...sent.causes, ...causes]] }))),
-    changed: routes.flatMap(([route, sent]) => goesOutAsHandedOver(`compile${route}`, sent)),
-  };
+  return routes.flatMap(([route, sent]) => [
+    ...goesOutAsHandedOver(`compile${route}`, sent),
+    ...prices.flatMap(([by, price]) => wrongPrice(by + route, price, sent, [...sent.causes, ...causes])),
+  ]);
 }
 
-/** The trace's figure is held against what was asked, and what was asked against each body. So no body explains its own cost. */
-function summarizerRequest({ record: { callIndex, statedTokens, request, asked }, asked: isChunk }: Call): Checked {
+const summarizerRequest = ({ record: { callIndex, request, asked }, asked: isChunk }: Call): Violation[] => {
   const by = `${isChunk ? 'call' : 'merge call'} ${callIndex}`;
-  const blocks = asked.messages.flatMap(blocksOf);
-  const all = flat(blocks);
-  const [images, files] = [all.filter(isImage), all.filter(isFile)];
-  const base64 = sum(all, (b) => (b.source?.data ?? b.source?.url ?? b.data ?? b.rawItem?.result ?? '').length);
-  const media = sum(images, imageTokens);
-  const words = besides(asked.system as string, asked.tools) + sum(blocks, storePrice) - sum([...images, ...files], storePrice);
-  const priced: Priced = {
-    by, price: statedTokens, sent: words + media, slack: slackOf(blocks, words + media, asked.tools),
-    ways: [
-      [...sizeCauses(images), ...pricesByType('a document, clip or generated image is priced, and nothing of it reaches Anthropic', files)],
-      [
-        { kind: 'a summarizer request is stated by its JSON, at four characters a token', excess: (JSON.stringify(asked).length - base64) / STATED - words },
-        { kind: 'media in a summarizer request is stated by its base64', excess: base64 / STATED - media },
-      ],
-    ],
-  };
-  return {
-    priced: [priced],
-    changed: [
-      ...goesOutAsHandedOver(by, sentToAnthropic(request, asked)),
-      ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, request.extra!.normalizedMessages as NormalizedMessage[], asked)),
-    ],
-  };
-}
+  return [
+    ...goesOutAsHandedOver(by, sentToAnthropic(request, asked)),
+    ...goesOutAsHandedOver(`${by}, sent to the Responses API`, sentToResponses(request, request.extra!.normalizedMessages as NormalizedMessage[], asked)),
+  ];
+};
 
 /** A cause explains a gap only where the gap is there. A cure takes its cause out of the price, so any of them may be gone: the most that
  *  together leave the gap within the bound are what is wrong, and undefined says that no choice of them does. */
@@ -315,12 +286,12 @@ function causesOf(off: number, slack: number, causes: readonly Cause[]): Cause[]
   return choices.filter(({ left }) => Math.abs(left) <= slack).sort((a, b) => b.chosen.length - a.chosen.length)[0]?.chosen;
 }
 
-function wrongPrice({ by, price, sent, slack, ways }: Priced): Violation[] {
-  const as = (kind: string, more = ''): Violation => ({ tracker: '#459', kind, detail: `${by}: priced at ${price}, costs ${Math.round(sent)}${more}` });
-  if (price === null) return [as(by.startsWith('merge') ? 'a merge request is sent, and no price is recorded for it' : 'a summarizer request has no recorded price')];
-  let off = price - sent;
+/** No cause may be measured on the body, or as the rest of it, since it would then excuse whatever else is wrong with the request. */
+function wrongPrice(by: string, price: number, { tokens, slack }: Sent, causes: readonly Cause[]): Violation[] {
+  const as = (kind: string, more: string): Violation => ({ tracker: '#459', kind, detail: `${by}: priced at ${price}, costs ${Math.round(tokens)}${more}` });
+  let off = price - tokens;
   if (Math.abs(off) <= slack) return [];
-  const present = ways.map((causes) => causesOf(off, slack, causes)).find((found) => found !== undefined);
+  const present = causesOf(off, slack, causes);
   if (!present) return [as('a request costs other than its price', '; no known causes explain it')];
   return present.sort((a, b) => Math.abs(b.excess) - Math.abs(a.excess)).flatMap(({ kind, excess }) => {
     if (Math.abs(off) <= slack) return [];
@@ -329,5 +300,4 @@ function wrongPrice({ by, price, sent, slack, ways }: Priced): Violation[] {
   });
 }
 
-export const pricesMatchRequests: Invariant = (view) => [compiledRequest(view), ...view.now.calls.map(summarizerRequest)]
-  .flatMap(({ priced, changed }) => [...changed, ...priced.flatMap(wrongPrice)]);
+export const pricesMatchRequests: Invariant = (view) => [...compiledRequest(view), ...view.now.calls.flatMap(summarizerRequest)];

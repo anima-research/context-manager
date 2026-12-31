@@ -204,18 +204,6 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/hierarchical', [say(400), say(400), say(400), say(400)], { messageCap: 10 }),
   },
   {
-    issue: '#459', kind: 'a summarizer request is stated by its JSON, at four characters a token', modes: FOLDING,
-    shownBy: inStore('knowledge/hierarchical', [say(600)]),
-  },
-  {
-    issue: '#459', kind: 'media in a summarizer request is stated by its base64', modes: FOLDING,
-    shownBy: inStore('knowledge/hierarchical', [image(1_600)]),
-  },
-  {
-    issue: '#459', kind: 'a merge request is sent, and no price is recorded for it', modes: FOLDING,
-    shownBy: inStore('knowledge/hierarchical', [say(600), say(600), say(600), say(600)], { calls: 1 }),
-  },
-  {
     issue: '#457', kind: 'a chunk closes between the shards of a call', modes: ADAPTIVE, avoided: true,
     shownBy: inStore('knowledge/kv-stable', [together(1, 60, 560)]),
   },

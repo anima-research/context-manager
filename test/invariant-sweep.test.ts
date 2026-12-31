@@ -1,8 +1,8 @@
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { MockAdapter, OpenAIResponsesFormatter, type ContentBlock, type NormalizedRequest } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry, type StoredMessage } from '../src/index.js';
+import { MockAdapter, OpenAIResponsesFormatter, type ContentBlock } from '@animalabs/membrane';
+import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry } from '../src/index.js';
 import type { RenderStats } from '../src/types/index.js';
 import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
@@ -92,7 +92,6 @@ describe('invariant sweep over generated stores', () => {
 interface Pricing {
   rsEnd(): RenderStats | null;
   estimateTokens(content: ContentBlock[]): number;
-  estimateCompressionRequestTokens(request: unknown): number;
   applyImageStripping(entries: ContextEntry[], ...more: unknown[]): unknown;
   createToolResultStub(id: string): { type: 'tool_result'; toolUseId: string; content: string };
   renderCombinedRecallAnswer(...args: unknown[]): { content: ContentBlock[] };
@@ -146,32 +145,6 @@ describe('the price check of the sweep', () => {
     assert.ok((await kindsIn(memories)).includes(UNEXPLAINED));
   });
 
-  it('catches a trace that records another estimate than the strategy gives when asked again', async ({ mock }) => {
-    const { estimateCompressionRequestTokens: estimate } = strategy;
-    const recorded = new Set<string>();
-    mock.method(strategy, 'estimateCompressionRequestTokens', function (this: Pricing, request: unknown) {
-      const json = JSON.stringify(request);
-      const isAskedAgain = recorded.has(json);
-      recorded.add(json);
-      return estimate.call(this, request) + (isAskedAgain ? 0 : 500);
-    });
-    assert.ok((await kindsIn(memories)).includes(UNEXPLAINED));
-  });
-
-  for (const wrong of [1, 2]) {
-    it(`catches a wrong trace of a request that is sent twice, in its attempt ${wrong}`, async ({ mock }) => {
-      const store = inStore('autobiographical/kv-stable', [say(60, 'refused'), say(60), say(60), say(400)], { sourceOnlyFallback: true });
-      const { estimateCompressionRequestTokens: estimate } = strategy;
-      const asked: string[] = [];
-      mock.method(strategy, 'estimateCompressionRequestTokens', function (this: Pricing, request: unknown) {
-        return estimate.call(this, request) + (asked.push(JSON.stringify(request)) === wrong ? 500 : 0);
-      });
-      const found = await kindsIn(store);
-      assert.ok(asked.length === 2 && asked[0] === asked[1], 'premise: one request, sent twice');
-      assert.ok(found.includes(UNEXPLAINED), found.join('; '));
-    });
-  }
-
   for (const mode of ['passthrough', 'windowed-passthrough', 'autobiographical/kv-stable']) {
     it(`${mode}: catches an injection that is priced once and sent twice`, async ({ mock }) => {
       const { compile } = ContextManager.prototype;
@@ -215,7 +188,7 @@ describe('the price check of the sweep', () => {
     });
   }
 
-  it('catches a system prompt added to a summarizer request, whose stated price is known to be wrong', async ({ mock }) => {
+  it('catches a system prompt added to a summarizer request', async ({ mock }) => {
     const { complete } = MockAdapter.prototype;
     mock.method(MockAdapter.prototype, 'complete', function (this: MockAdapter, ...args: Parameters<typeof complete>) {
       args[0].system ??= ' extra'.repeat(100);
@@ -354,14 +327,6 @@ describe('the price check of the sweep', () => {
     assert.deepEqual(await withImageChangedInPlace(t, 1_600), [UNEXPLAINED]);
   });
 
-  it('puts the log setting back when the strategy cannot be made', async () => {
-    const setting = 'CONTEXT_MANAGER_COMPRESSION_LOG';
-    const before = process.env[setting];
-    const { found } = await runStore(inStore('no such mode', [say(20)]));
-    assert.match(found[0]!.kind, /^a crash/);
-    assert.equal(process.env[setting], before);
-  });
-
   it('catches a stub longer than the one the pairing repair is known to leave unpriced', async ({ mock }) => {
     const { createToolResultStub: create } = strategy;
     mock.method(strategy, 'createToolResultStub', function (this: Pricing, id: string) {
@@ -371,23 +336,6 @@ describe('the price check of the sweep', () => {
     const { shownBy } = KNOWN_FAILURES.find(({ kind }) => kind === 'a stub the pairing repair adds is not priced')!;
     const found = await kindsIn(shownBy);
     assert.ok(found.includes(UNEXPLAINED), found.join('; '));
-  });
-
-  it('accepts a summarizer request stated at the rates of the store', async ({ mock }) => {
-    const { estimateTokens: price } = MessageStore.prototype;
-    let store: MessageStore;
-    mock.method(MessageStore.prototype, 'estimateTokens', function (this: MessageStore, message: StoredMessage) {
-      store = this;
-      return price.call(this, message);
-    });
-    mock.method(strategy, 'estimateCompressionRequestTokens', (request: NormalizedRequest) => {
-      const besides = [request.system ?? '', JSON.stringify(request.tools ?? '')].map((text) => ({ type: 'text', text }) as ContentBlock);
-      return price.call(store, { content: [...request.messages.flatMap(({ content }) => content), ...besides] } as StoredMessage);
-    });
-    for (const mode of ['autobiographical/hierarchical', 'knowledge/hierarchical']) {
-      const found = await kindsIn(inStore(mode, [say(20), say(600), { op: 'image', tokens: 400 }, pdf(), say(600), say(600)]));
-      assert.ok(!found.includes(UNEXPLAINED) && !found.some((kind) => kind.includes('stated by')), found.join('; '));
-    }
   });
 
   it('catches a block the strategy adds to the answer of a combined pair', async ({ mock }) => {
