@@ -8,8 +8,10 @@
 //
 // `trees` runs each history on this checkout and on another one, such as a
 // built `git worktree` of the merge base, each in its own process. It compares
-// every model request, every compiled context, and after every step the bytes
-// of every stored state. It also counts the whole reads of the summary list.
+// every model request, every compiled context, the message of every error, and
+// after every step the bytes of every stored state on the current branch. It
+// also counts the whole reads of the summary list. `compiles` are the attempts,
+// `compiled` those that returned a context.
 //
 // `managers` runs two managers on one store and branch, on this checkout, in
 // turn and during each other's model calls, with edits, removals, forks,
@@ -17,12 +19,13 @@
 // and failed reads. Each time a strategy takes its own list for the store's
 // (heldList), the two are compared. While a summary is being written, memory
 // has the change and the store not yet, so of that one only the id is compared.
+// `compares` includes one for each manager after each step.
 //
 // In `trees` a seed gives the same history each time. In `managers` about one in
 // twenty varies a little, since calls overlap. The exit code is 1 on a difference.
 // Not covered: a real model or store, and a chronicle that reports item places.
-// `trees` leaves out the two cases where #595 differs on purpose: texts with
-// half a surrogate pair, and another manager's write during a model call.
+// `trees` leaves out texts with half a surrogate pair, where #595 differs on
+// purpose, and a reload or another manager's write during a model call.
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -40,7 +43,7 @@ const MODES = [{}, { adaptiveResolution: true, foldingStrategy: 'oldest-first' }
 const { values, positionals: [what, other] } = parseArgs({ allowPositionals: true, options: { seeds: { type: 'string' }, from: { type: 'string', default: '1' } } });
 const seeds = Number(values.seeds ?? (what === 'managers' ? 400 : 200));
 const from = Number(values.from);
-if (!['trees', 'managers', 'run'].includes(what) || (what !== 'managers' && !other) || !(seeds > 0) || !Number.isInteger(from)) {
+if (!['trees', 'managers', 'run'].includes(what) || (what !== 'managers' && !other) || ![seeds, from, from + seeds].every(Number.isSafeInteger) || seeds < 1) {
   console.error('usage: held-lists-bench.mjs trees <other built tree> | managers  [--seeds n] [--from n]');
   process.exit(2);
 }
@@ -49,7 +52,7 @@ const say = console.log.bind(console);
 const sha = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16);
 
 /** Leaves out what differs between two runs on one tree: a compile's duration and id, and when its branch was made. */
-const sameEachRun = (key, value) => (['compileMs', 'compileId', 'branch'].includes(key) ? undefined : value);
+const sameEachRun = (key, value) => (['compileMs', 'compileId'].includes(key) ? undefined : key === 'branch' ? { id: value?.id, name: value?.name } : value);
 
 function random(seed) { // mulberry32
   let a = seed * 0x9e3779b9 | 0;
@@ -80,7 +83,7 @@ function scripted(events, counts, halves) {
 async function history(cm, seed, dir, managersOnOneStore) {
   const r = random(seed);
   const events = [];
-  const counts = { calls: 0, refused: 0, removals: 0, edits: 0, compiles: 0, wholeReads: 0, compares: 0, faults: 0, foreign: 0, threw: 0 };
+  const counts = { calls: 0, refused: 0, removals: 0, edits: 0, compiles: 0, compiled: 0, wholeReads: 0, compares: 0, faults: 0, foreign: 0, threw: 0 };
   const config = {
     compressionModel: 'scripted', hierarchical: true, mergeThreshold: 2 + r.below(2), targetChunkTokens: 100, compressionRefusalCurveFallbacks: 1 + r.below(3),
     headWindowTokens: 0, recentWindowTokens: r.pick([0, 150]), l1HoldbackChunks: 0, minChunkCharsForLLM: 0, autoTickOnNewMessage: false, ...MODES[seed % MODES.length],
@@ -154,7 +157,7 @@ async function history(cm, seed, dir, managersOnOneStore) {
     if (at < 35 || messages.length < 8) {
       for (let i = 2 + r.below(8); i > 0; i--) manager.addMessage(i % 2 ? 'Claude' : 'User', [{ type: 'text', text: `step ${step}, message ${i}: ${'a considered sentence. '.repeat(3 + r.below(14))}` }]);
     }
-    else if (at < 47) { counts.compiles++; events.push(['compile', sha(JSON.stringify(await manager.compile({ maxTokens: r.pick([1_500, 20_000]), reserveForResponse: 200 }), sameEachRun))]); }
+    else if (at < 47) { counts.compiles++; events.push(['compile', sha(JSON.stringify(await manager.compile({ maxTokens: r.pick([1_500, 20_000]), reserveForResponse: 200 }), sameEachRun))]); counts.compiled++; }
     else if (at < 62) {
       counts.removals++;
       const row = r.below(messages.length);

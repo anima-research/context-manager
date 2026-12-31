@@ -4847,12 +4847,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   private readPersistedSummariesShared(): unknown {
     const store = this.store;
     if (!store) return undefined;
-    const heads = store as { stateHeadOffset?: (id: string) => number | null };
-    if (typeof heads.stateHeadOffset !== 'function') {
-      return store.getStateJson(this.summariesStateId);
-    }
+    const revision = this.stateRevision(this.summariesStateId);
+    if (revision === undefined) return store.getStateJson(this.summariesStateId); // the store can't say: no copy is shared
     const branch = store.currentBranch().id;
-    const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
+    const head = revision ?? -1;
     const memo = this._persistedSummariesMemo;
     if (memo?.store === store && memo.branch === branch && memo.head === head) return memo.value;
     this._persistedSummariesMemo = null; // before the read, so the old copy can go
@@ -5108,10 +5106,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * The recall variants whose parent, and every summary under it, the store itself holds as the variant was built from.
-   * One read for all of them, before the first is sent: the shared copy doesn't outlast a real model call.
-   * On this read a write by another manager during the first call counts too: a variant it made old isn't sent.
+   * They were built before the first call, from the held list where it was the store's as of the revision `heldAt`. While
+   * the store is still there, one read now says what it would have said then, and only a refused compression pays for it.
+   * Where they were built from the store itself, or something has written the list since, they stand as decided before the
+   * call: the canonical request's other recall pairs are as old as they are, so leaving one out could send older text.
    */
-  private storedRecallVariants(variants: RecallCurveVariant[], position: ReadonlyMap<string, number>): RecallCurveVariant[] {
+  private storedRecallVariants(variants: RecallCurveVariant[], position: ReadonlyMap<string, number>, heldAt: number | null | undefined): RecallCurveVariant[] {
+    if (heldAt === undefined || this.stateRevision(this.summariesStateId) !== heldAt) return variants;
     const stored = this.persistedCanonicalSummariesById();
     const isStored = ({ parent, children }: RecallCurveVariant) => [parent, ...children].every((node) => {
       const held = stored.get(node.id);
@@ -13375,6 +13376,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const sourceOnlyFallbackRequestHash = sourceOnlyFallbackRequest
       ? sha256Json(sourceOnlyFallbackRequest)
       : undefined;
+    const summariesHeldAt = this.heldAsStoredAt.get(this.summariesStateId);
     const variants = this.buildRecallCurveVariants(
       authoredRequest,
       keptSummaries,
@@ -14366,7 +14368,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         // A rejection sends none. The family below keeps every variant, so its progress is still found.
         fallbackPlan = this.compressionRefusalPlan(
           request,
-          canonicalRejection || fallbackPlan.length === 0 ? variants : this.storedRecallVariants(variants, messagePosition),
+          canonicalRejection || fallbackPlan.length === 0 ? variants : this.storedRecallVariants(variants, messagePosition, summariesHeldAt),
           canonicalProviderInputTokens,
         );
         quarantineRecord = this.compressionRefusalQuarantineRecord(
@@ -17293,9 +17295,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       parents,
     };
     if (!options.apply) return edit;
-    // Made whole before memory takes any of it: reading `by`, or making it JSON, can throw.
-    const external = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
-    storedJson(external);
+    // Made plain data before memory takes any of it: reading `by`, or making it or the rest of the entry JSON, can throw.
+    const author = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
+    const { external } = JSON.parse(storedJson({ ...entry, responseContent: undefined, provenance: undefined, external: author }).toString('utf8')) as SummaryEntry;
     entry.content = body;
     entry.tokens = edit.tokens;
     delete entry.responseContent;

@@ -182,30 +182,43 @@ describe('summaries held as the store holds them', () => {
     assert.ok(named[0]!.includes(`[${newest!.id}]`), named[0]);
   });
 
-  // On main the variant prepared before the first call is sent all the same, with the text the other manager replaced.
-  it('a recall variant whose child another manager edits during the first call is not sent, and leaves its turn to the next one', async (t) => {
-    const calls = model();
-    const { manager, store, strategy } = await open(t, 3, calls, 1);
-    await take(manager, 60);
-    const at = new Map(manager.getAllMessages().map((message, i) => [message.id, i]));
-    const [newest, next] = strategy.held().filter((summary) => summary.level > 1 && !summary.mergedInto)
-      .sort((a, b) => at.get(b.sourceRange.last)! - at.get(a.sourceRange.last)!);
-    assert.ok(newest && next, 'premise: two parents a variant can open');
-    const second = await ContextManager.open({ store, strategy: new Counted(strategy['config']), membrane: model().membrane });
-    t.after(() => second.close());
-    const child = newest.sourceIds[0]!;
-    let edits = 0;
-    calls.during = () => {
-      if (calls.refuse && edits++ === 0) second.editSummaryText(child, 'edited meanwhile', { by: 'another manager' }, { apply: true });
-    };
-    const lines: string[] = [];
-    t.mock.method(console, 'warn', (...args: unknown[]) => { lines.push(args.join(' ')); });
-    const { variants } = await refused(manager, strategy, calls);
-    assert.ok(edits > 0 && !calls.refused[0]!.includes(`Recall memory ${child}.`), 'premise: the edit came during a canonical call');
-    assert.ok(!variants.some((sent) => sent.includes(`Recall memory ${child}.`)), 'no variant over the edited child was sent');
-    assert.ok(variants[0] === calls.refused[1] && next.sourceIds.some((id) => variants[0]!.includes(`Recall memory ${id}.`)), "the next parent's variant had its turn");
-    assert.ok(lines.some((line) => line.includes(`recall variants of [${newest.id}] not sent`)), lines.join('\n'));
-  });
+  // The variants are decided before the first call, and all of them stand: the ones left would show the parent's old text beside another's children.
+  for (const [what, write] of [
+    ['another manager edits its parent', (parent, other) => other.editSummaryText(parent.id, 'edited meanwhile', { by: 'another manager' }, { apply: true })],
+    ['another manager edits a child of its parent', (parent, other) => other.editSummaryText(parent.sourceIds[0]!, 'edited meanwhile', { by: 'another manager' }, { apply: true })],
+    ['another manager takes out a row under its parent', (parent, other) => other.retractRows([parent.sourceRange.first], { undone: true })],
+    ['the same manager takes out a row under its parent', (parent, _other, own) => own.retractRows([parent.sourceRange.first], { undone: true })],
+  ] as Array<[string, (parent: SummaryEntry, other: ContextManager, own: ContextManager) => void]>) {
+    it(`the newest parent's recall variant is sent as built before the first call where ${what} during it`, async (t) => {
+      const calls = model();
+      const { manager, store, strategy } = await open(t, 3, calls, 1);
+      await take(manager, 60);
+      const at = new Map(manager.getAllMessages().map((message, i) => [message.id, i]));
+      const [newest, next] = strategy.held().filter((summary) => summary.level > 1 && !summary.mergedInto)
+        .sort((a, b) => at.get(b.sourceRange.last)! - at.get(a.sourceRange.last)!);
+      assert.ok(newest && next, 'premise: two parents a variant can open');
+      manager.editSummaryText(newest.id, 'the old text of the newest parent', { by: 'test' }, { apply: true });
+      const parent = structuredClone(newest);
+      const children = parent.sourceIds.map((id) => structuredClone(strategy.held().find((summary) => summary.id === id)!));
+      const second = await ContextManager.open({ store, strategy: new Counted(strategy['config']), membrane: model().membrane });
+      t.after(() => second.close());
+      let writes = 0;
+      calls.during = () => { if (calls.refuse && writes++ === 0) write(parent, second, manager); };
+      await refused(manager, strategy, calls);
+      assert.ok(writes > 0, 'premise: the write came during the canonical call');
+      // The whole request: the canonical one, with the parent's pair replaced by its children's.
+      const expected = JSON.parse(calls.refused[0]!) as Array<{ participant: string; content: unknown }>;
+      const pair = expected.findIndex((message) => JSON.stringify(message.content).includes(`Recall memory ${parent.id}.`));
+      assert.ok(JSON.stringify(expected[pair + 1]!.content).includes(parent.content), 'premise: the canonical request shows the parent');
+      const { participant } = expected[pair + 1]!;
+      expected.splice(pair, 2, ...children.flatMap((child) => [
+        { participant: 'Context Manager', content: [{ type: 'text', text: `[CM] Recall memory ${child.id}.` }] },
+        { participant, content: [{ type: 'text', text: child.content }] },
+      ]));
+      assert.deepEqual(JSON.parse(calls.refused[1]!), expected);
+      assert.ok(!calls.refused[1]!.includes(parent.content), "the parent's old text is not sent again");
+    });
+  }
 
   // A model can answer with half of a surrogate pair, and the store keeps U+FFFD for it. Were memory to keep
   // the half, the variants built from it would be dropped, and the next attempt would be another family's.
@@ -266,6 +279,32 @@ describe('summaries held as the store holds them', () => {
       assert.deepEqual(stored(store), before);
     });
   }
+
+  it('an edit of an entry that cannot be made JSON changes nothing, and an author is read once', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const before = stored(store);
+    const [first, second] = strategy.held() as Array<SummaryEntry & { extra?: bigint }>;
+    first!.extra = 1n; // as a load gives a very large integer
+    assert.throws(() => strategy.editSummaryText(first!.id, 'edited', { by: 'test' }, { apply: true }), TypeError);
+    delete first!.extra;
+    assert.deepEqual(JSON.parse(JSON.stringify(strategy.held())), before);
+    let read = 0;
+    const by = { toJSON: () => { if (read++ > 0) throw new Error('zz again'); return 'an author'; } } as unknown as string;
+    strategy.editSummaryText(second!.id, 'edited', { by }, { apply: true });
+    assert.equal(stored(store)[1]!.external?.by, 'an author');
+    assert.deepEqual(stored(store), JSON.parse(JSON.stringify(strategy.held())));
+  });
+
+  it("an edit is written where the store can't give the list's revision", async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const before = stored(store);
+    const own = store as unknown as Record<string, unknown>;
+    own.stateHeadOffset = () => { throw new Error('zz no revision'); };
+    try { manager.editSummaryText(before[1]!.id, 'edited', { by: 'test' }, { apply: true }); } finally { delete own.stateHeadOffset; }
+    assert.deepEqual(stored(store).map((row) => row.content), before.map((row, i) => (i === 1 ? 'edited' : row.content)));
+  });
 
   it('an edited text is held as the store keeps it', async (t) => {
     const { manager, store, strategy } = await open(t, 1000);
