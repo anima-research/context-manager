@@ -1836,6 +1836,14 @@ export class ContextManager {
   }
 
   /**
+   * Whether getMessage would find a message. While the slot's listing is
+   * current this reads nothing from the store.
+   */
+  hasMessage(messageId: MessageId): boolean {
+    return this.messageStore.sequenceOf(messageId) !== undefined;
+  }
+
+  /**
    * Get a message as it was at a specific sequence (time travel).
    */
   getMessageAt(messageId: MessageId, atSequence: Sequence): StoredMessage | null {
