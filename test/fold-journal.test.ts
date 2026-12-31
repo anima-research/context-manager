@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { inspect } from 'node:util';
 import type { ContentBlock } from '@animalabs/membrane';
 import { JsStore } from '@animalabs/chronicle';
-import { ContextManager, DurabilityLostError, PassthroughStrategy } from '../src/index.js';
+import { ContextManager, PassthroughStrategy } from '../src/index.js';
 import { FoldJournal, applyLayoutChain, applyLayoutDelta, decodeMembers, encodeMembers, layoutDelta } from '../src/fold-journal.js';
 import type { StoredLayout } from '../src/fold-journal.js';
 import type {
@@ -685,110 +685,6 @@ describe('fold journal', () => {
     assert.deepEqual(kinds, ['change', 'change', 'baseline'], 'one receipt per committed change, none duplicated');
     cm.close();
   });
-
-  /** Runs `body` with the lines that say durable writes stopped collected. */
-  async function collectingLosses(body: (lines: string[]) => Promise<void>): Promise<void> {
-    const lines: string[] = [];
-    const original = console.error;
-    console.error = (...args: unknown[]) => {
-      const line = args.map(String).join(' ');
-      if (line.includes('durable writes have stopped')) lines.push(line);
-      else original(...args);
-    };
-    try {
-      await body(lines);
-    } finally {
-      console.error = original;
-    }
-  }
-
-  /** acceptRound fails with DurabilityLostError over `cause`. */
-  function refusesAsLost(cm: ContextManager, provenance: CompileProvenance, cause: Error): void {
-    assert.throws(() => cm.acceptRound({ provenance }), (err: unknown) => {
-      assert.ok(err instanceof DurabilityLostError, String(err));
-      assert.equal(err.cause, cause);
-      assert.equal(err.message, cause.message);
-      assert.equal(err.code, 'DurabilityLost');
-      return true;
-    });
-  }
-
-  // A failed fsync is simulated here: sync() throws what chronicle throws. The
-  // first is 0.6's error; the second keeps 0.7's code but not its message, so
-  // each is recognised by one of the two alone.
-  for (const [by, lost] of [
-    ['message', Object.assign(new Error('Durability lost: fsync of the record log failed'), { code: 'GenericFailure' })],
-    ['code', Object.assign(new Error('fsync failed'), { code: 'DurabilityLost' })],
-  ] as const) {
-    it(`acceptRound throws DurabilityLostError, known by its ${by}, and a retry finds the record that landed`, () => collectingLosses(async (lines) => {
-      const real = JsStore.openOrCreate({ path: STORE });
-      let thrown: unknown = null;
-      let syncsBeforeLoss = 0;
-      const store = wrapStore(real, {
-        sync: () => {
-          if (thrown !== null && syncsBeforeLoss-- <= 0) throw thrown;
-          real.sync();
-        },
-      });
-      const strategy = new ScriptedStrategy();
-      const cm = await ContextManager.open({ store, strategy, namespace: 'agents/tester' });
-      const announced: string[] = [];
-      cm.onFoldReceipt((r) => announced.push(r.id));
-      const [first] = add(cm, 3);
-
-      thrown = lost;
-      for (let round = 0; round < 3; round++) {
-        add(cm, 1);
-        refusesAsLost(cm, (await cm.compile(BUDGET)).provenance!, lost);
-      }
-      assert.equal(lines.length, 1, 'logged by the first failure alone, not at each round');
-      assert.match(lines[0]!, /^\[context-manager\] .*0\.8 or later each sync, .* tries again; on 0\.6 and 0\.7 only reopening the store resumes/);
-      assert.ok(lines[0]!.includes(lost.message));
-
-      thrown = null;
-      const baseline = await acceptCompile(cm);
-      assert.equal(baseline?.kind, 'baseline', 'accepted once syncs succeed');
-
-      // Lost at the sync after the append: the record is in the log, and the
-      // retry finds it, answers with it once it's durable, and adds none.
-      strategy.plan.set(first!, 'omit');
-      const provenance = (await cm.compile(BUDGET)).provenance!;
-      thrown = lost;
-      syncsBeforeLoss = 1;
-      refusesAsLost(cm, provenance, lost);
-      assert.equal(real.getRecordIdsByType('context-manager/accepted-layout').length, 2, 'the record landed');
-      refusesAsLost(cm, provenance, lost);
-      assert.deepEqual(announced, [baseline!.id]);
-      thrown = null;
-      const change = cm.acceptRound({ provenance });
-      assert.equal(change?.kind, 'change');
-      assert.equal(real.getRecordIdsByType('context-manager/accepted-layout').length, 2);
-      assert.deepEqual(announced, [baseline!.id, change!.id]);
-
-      // An answer that needs no sync comes while a loss stands.
-      strategy.plan.delete(first!);
-      const next = (await cm.compile(BUDGET)).provenance!;
-      thrown = lost;
-      refusesAsLost(cm, next, lost);
-      assert.equal(cm.acceptRound({ provenance })?.id, change!.id);
-      thrown = null;
-      assert.equal(cm.acceptRound({ provenance: next })?.kind, 'change');
-
-      // Anything else thrown passes as it is, one that can't be read included.
-      const unreadable = Proxy.revocable({}, {});
-      unreadable.revoke();
-      const last = (await cm.compile(BUDGET)).provenance!;
-      for (const other of [new Error('disk full'), unreadable.proxy]) {
-        thrown = other;
-        let caught: unknown;
-        try { cm.acceptRound({ provenance: last }); } catch (err) { caught = err; }
-        assert.ok(caught === other);
-      }
-      assert.equal(lines.length, 1);
-      cm.close();
-      real.close();
-    }));
-  }
 
   it('announces the branch\'s newest receipt to a journal that missed it, across later records without a receipt', async () => {
     const { cm, strategy } = await open();

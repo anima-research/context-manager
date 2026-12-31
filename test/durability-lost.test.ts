@@ -1,7 +1,8 @@
 /**
  * Chronicle's lost durability as a host meets it: each write a host makes in
- * a round, and sync(), throws DurabilityLostError for it and logs it, at most
- * one line in five minutes for a store. Everything else passes as it is.
+ * a round, and sync(), throws DurabilityLostError for it and logs a line, at
+ * most one in five minutes for a manager. The error is looked at only as it
+ * leaves the outermost call, so nothing it runs can change the call's outcome.
  *
  * The failed fsync is simulated: a store handle throws what chronicle throws.
  * From 0.8 every write but a blob's tries the lost fsync again, and is refused
@@ -18,7 +19,7 @@ import { JsStore } from '@animalabs/chronicle';
 import {
   ContextManager, DurabilityLostError, PassthroughStrategy, WindowWriteOutcomeUnknownError, WriteLandedError, WriteOutcomeUnknownError,
 } from '../src/index.js';
-import type { ContextStrategy } from '../src/index.js';
+import type { CompileProvenance, ContextStrategy } from '../src/index.js';
 
 const text = (t: string) => [{ type: 'text' as const, text: t }];
 const coded = (message: string, code?: string): Error => Object.assign(new Error(message), code === undefined ? {} : { code });
@@ -36,39 +37,20 @@ const sharding = (): ContextStrategy => Object.assign(new PassthroughStrategy(),
   chunkIngressMessage: () => ({ bodyGroupId: 'body', shards: [0, 1].map((shardIndex) => ({ shardIndex, content: text(`shard ${shardIndex}`) })) }),
 });
 
-/** What the disk does now: null while it works, else what the calls in `on` throw. */
-interface Disk { fails: { on: readonly string[]; error: () => unknown } | null }
-
-function onDisk(real: JsStore, disk: Disk): JsStore {
-  return new Proxy(real, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop, target) as unknown;
-      if (typeof value !== 'function') return value;
-      return (...args: unknown[]) => {
-        if (disk.fails?.on.includes(String(prop))) throw disk.fails.error();
-        const result = (value as (...a: unknown[]) => unknown).apply(target, args);
-        return prop === 'view' ? onDisk(result as JsStore, disk) : result;
-      };
-    },
-  });
-}
-
 describe('lost durability', () => {
   let dir: string;
-  let opened: JsStore[];
-  let disk: Disk;
+  let real: JsStore;
+  /** The store, whose calls `failing` picks throw what it gives. */
   let store: JsStore;
+  let failing: ((call: string) => unknown) | null;
   let lines: string[];
+  /** Host code the logger runs on the line. */
+  let onLine: () => void;
   let now: number;
 
-  const openStore = (name: string, on = disk): JsStore => {
-    const real = JsStore.openOrCreate({ path: join(dir, name) });
-    opened.push(real);
-    return onDisk(real, on);
-  };
-  const open = (strategy: ContextStrategy = new PassthroughStrategy()) => ContextManager.open({ store, strategy, namespace: 'agents/a' });
-  const outage = (error: () => unknown = lost, on: readonly string[] = WRITES) => { disk.fails = { on, error }; };
-  const heal = () => { disk.fails = null; };
+  const open = (strategy: ContextStrategy = new PassthroughStrategy(), namespace = 'agents/a') => ContextManager.open({ store, strategy, namespace });
+  const outage = (error: unknown = lost(), on = WRITES) => { failing = (call) => (on.includes(call) ? error : undefined); };
+  const heal = () => { failing = null; };
   function thrownBy(call: () => unknown): unknown {
     try {
       call();
@@ -77,35 +59,49 @@ describe('lost durability', () => {
     }
     return assert.fail('it should have thrown');
   }
-  const loses = (call: () => unknown) => {
+  const loses = (call: () => unknown, what?: string) => {
     const error = thrownBy(call);
-    assert.ok(error instanceof DurabilityLostError, String(error));
+    assert.ok(error instanceof DurabilityLostError, `${what}: ${String(error)}`);
+    return error;
   };
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'durability-lost-'));
-    opened = [];
-    disk = { fails: null };
-    store = openStore('store');
+    real = JsStore.openOrCreate({ path: join(dir, 'store') });
+    failing = null;
+    store = new Proxy(real, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const error = failing?.(String(prop));
+          if (error !== undefined) throw error;
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
     lines = [];
+    onLine = () => {};
     now = 1;
     mock.method(performance, 'now', () => now);
     mock.method(console, 'error', (...args: unknown[]) => {
       const line = args.map(String).join(' ');
-      if (line.includes('durable writes have stopped')) lines.push(line);
+      if (!line.includes("chronicle's lost-durability error")) return;
+      onLine();
+      lines.push(line);
     });
   });
   afterEach(() => {
     mock.restoreAll();
-    for (const real of opened) if (!real.isClosed()) real.close();
+    if (!real.isClosed()) real.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('each write a host makes in a round, and sync(), names the loss, with one line between them; any other error is the same object', async () => {
+  it('each write a host makes in a round, and sync(), names the loss and logs it; any other error is the same object', async () => {
     const cm = await open();
     const ids = ['a', 'b', 'c', 'd', 'gone'].map((t) => cm.addMessage('user', text(t)));
     // Another namespace on the same messages, whose window keeps a row removed here.
-    const second = await ContextManager.open({ store, strategy: new PassthroughStrategy(), namespace: 'agents/second' });
+    const second = await open(new PassthroughStrategy(), 'agents/second');
     second.presentRows([ids[4]!]);
     cm.removeMessage(ids[4]!);
     const provenance = (await cm.compile()).provenance!;
@@ -121,227 +117,164 @@ describe('lost durability', () => {
       retractAbsentRows: () => second.retractAbsentRows(),
       acceptRound: () => cm.acceptRound({ provenance }),
     };
-    // Chronicle's message with a code of its own, and its prefix without its
-    // text, are other errors.
+    // Chronicle's message with a code of its own, its prefix without its
+    // text, and an error already named are passed as they are.
     for (const other of [
-      coded('disk full'), coded(RETRIES, 'ProviderError'), coded('Durability lost: another service'),
-      coded('Durability lost: fsync of another log failed'), { message: [RETRIES] }, NaN,
+      coded('disk full'), coded(RETRIES, 'ProviderError'), coded('Durability lost: another service'), { message: [RETRIES] }, NaN,
+      new DurabilityLostError(lost()),
     ]) {
-      outage(() => other);
+      outage(other);
       for (const [name, call] of Object.entries(calls)) assert.ok(Object.is(thrownBy(call), other), name);
     }
     assert.equal(lines.length, 0);
 
-    for (const [name, call] of Object.entries(calls)) {
-      const error = lost();
-      outage(() => error);
-      const named = thrownBy(call);
-      assert.ok(named instanceof DurabilityLostError, `${name}: ${String(named)}`);
-      assert.deepEqual([named.cause, named.message, named.code], [error, RETRIES, 'DurabilityLost'], name);
-      assert.equal(lines.length, 1, name);
+    // By its code from 0.7, by its message on 0.6.
+    for (const loss of [coded('fsync failed', 'DurabilityLost'), coded(STANDS, 'GenericFailure'), coded(RETRIES)]) {
+      outage(loss);
+      for (const [name, call] of Object.entries(calls)) {
+        now += 5 * MINUTE;
+        lines = [];
+        const named = loses(call, name);
+        assert.deepEqual([named.cause, named.message, named.code], [loss, loss.message, 'DurabilityLost'], name);
+        assert.equal(lines.length, 1, name);
+        assert.match(lines[0]!, /^\[context-manager\] .*0\.8 or later each sync, .* tries the fsync again.*0\.6 and 0\.7 only reopening .* ns=agents\/(a|second)$/, name);
+        assert.ok(lines[0]!.includes(loss.message), name);
+      }
     }
 
     // The manager's other calls pass chronicle's error on.
     const raw = lost();
-    outage(() => raw);
+    outage(raw);
+    now += 5 * MINUTE;
+    lines = [];
     await assert.rejects(cm.fork('fork'), (error) => error === raw);
-    assert.equal(lines.length, 1);
+    assert.equal(lines.length, 0);
   });
 
-  it('logs an outage the host\'s sync() met first, and a later one that an add ended the first of', async () => {
+  it('logs again once five minutes have passed since the last line, whatever happened between, and not before', async () => {
     const cm = await open();
-    const round = async () => {
-      cm.addMessage('user', text('hello'));
-      cm.acceptRound({ provenance: (await cm.compile()).provenance! });
-    };
-    await round();
     outage();
     loses(() => cm.sync());
-    for (let i = 0; i < 3; i++) {
-      now += MINUTE;
-      loses(() => cm.addMessage('user', text('refused')));
-    }
-    assert.equal(lines.length, 1, 'not at every round');
-
     heal();
     cm.addMessage('user', text('stored'));
-    const provenance = (await cm.compile()).provenance!;
-    now += 2 * MINUTE;
     outage();
-    loses(() => cm.acceptRound({ provenance }));
-    assert.equal(lines.length, 2);
-    heal();
-    await round();
-  });
-
-  it('logs a loss that stands every five minutes at most, while messages are still stored (chronicle 0.6)', async () => {
-    const cm = await open();
-    outage(() => coded(STANDS, 'GenericFailure'), SYNCS);
-    for (let minute = 0; minute < 10; minute++) {
-      cm.addMessage('user', text('stored'));
-      loses(() => cm.sync());
-      now += MINUTE;
-    }
-    assert.equal(lines.length, 2);
-  });
-
-  it('logs again once five minutes have passed since the last line, and not before', async () => {
-    const cm = await open();
-    outage();
-    loses(() => cm.sync());
     now += 5 * MINUTE - 1;
-    loses(() => cm.sync());
+    loses(() => cm.addMessage('user', text('refused')));
     assert.equal(lines.length, 1);
     now += 1;
-    loses(() => cm.sync());
+    loses(() => cm.addMessage('user', text('refused')));
     assert.equal(lines.length, 2);
   });
 
   it('a logger or a clock that throws changes no error, and the line it lost doesn\'t count', async () => {
-    const cm = await open(sharding());
-    const { error } = console;
-    const { now: clock } = performance;
-    const broken: [string, () => void][] = [
-      ['logger', () => {
-        console.error = (...args: unknown[]) => {
-          if (String(args[0]).includes('durable writes have stopped')) throw new Error('the logger failed');
-          error(...args);
-        };
-      }],
-      ['clock', () => { performance.now = () => { throw new Error('the clock failed'); }; }],
-    ];
-    for (const [name, breakIt] of broken) {
-      heal();
-      lines = [];
-      now += 5 * MINUTE;
-      // The first shard is stored; the second, and the removal of the first, are refused.
-      const off = cm.onMessage(() => outage());
-      breakIt();
-      try {
-        const landed = thrownBy(() => cm.addMessage('user', text('long')));
-        assert.ok(landed instanceof WriteLandedError, `${name}: ${String(landed)}`);
-        assert.ok(landed.cause instanceof DurabilityLostError, name);
-        assert.deepEqual(landed.landed, [cm.getAllMessages().at(-1)!.id], name);
-        loses(() => cm.sync());
-      } finally {
-        off();
-        console.error = error;
-        performance.now = clock;
-      }
-      assert.equal(lines.length, 0, name);
-      loses(() => cm.sync());
-      assert.equal(lines.length, 1, `${name}: the next loss is logged`);
-    }
-  });
-
-  it('an error a strategy\'s ingress hook throws is the same object, and doesn\'t use up this store\'s line', async () => {
-    const otherDisk: Disk = { fails: null };
-    const other = await ContextManager.open({ store: openStore('other', otherDisk), strategy: sharding(), namespace: 'agents/other' });
-    const off = other.onMessage(() => { otherDisk.fails = { on: WRITES, error: lost }; });
-    const thrown: Record<string, () => unknown> = {
-      'another store\'s own error': () => thrownBy(() => other.getStore().sync()),
-      'another manager\'s sync': () => thrownBy(() => other.sync()),
-      'another manager\'s add': () => {
-        otherDisk.fails = null;
-        const landed = thrownBy(() => other.addMessage('user', text('long')));
-        assert.ok(landed instanceof WriteLandedError && landed.cause instanceof DurabilityLostError, String(landed));
-        return landed;
-      },
-      'a provider\'s error with the loss as its cause': () => new Error('the provider failed', { cause: new DurabilityLostError(lost()) }),
-      'a lookalike': () => ({ message: RETRIES }),
-      NaN: () => NaN,
-    };
-    let error: unknown;
-    let make: () => unknown = () => null;
-    const cm = await open(Object.assign(new PassthroughStrategy(), { chunkIngressMessage: () => { throw (error = make()); } }));
-    const id = cm.getStoreId();
-    otherDisk.fails = { on: WRITES, error: lost };
-    for (const [name, made] of Object.entries(thrown)) {
-      now += 5 * MINUTE;
-      make = made;
-      assert.ok(Object.is(thrownBy(() => cm.addMessage('user', text('hello'))), error), name);
-      assert.ok(!lines.some((line) => line.includes(id)), `${name}: ${lines.join('\n')}`);
-      outage();
-      lines = [];
-      loses(() => cm.sync());
-      assert.equal(lines.length, 1, name);
-      assert.ok(lines[0]!.includes(`(met in namespace agents/a, store ${id})`), name);
-      lines = [];
-      heal();
-    }
-    off();
-  });
-
-  it('the line is one line, whatever the namespace holds', async () => {
-    const cm = await ContextManager.open({ store, strategy: new PassthroughStrategy(), namespace: 'agents\r\na' });
+    const cm = await open();
+    const fail = () => { throw new Error('broken'); };
     outage();
+    onLine = fail;
+    loses(() => cm.sync());
+    onLine = () => {};
+    const clock = mock.method(performance, 'now', fail);
+    loses(() => cm.sync());
+    clock.mock.mockImplementation(() => now);
+    assert.equal(lines.length, 0);
     loses(() => cm.sync());
     assert.equal(lines.length, 1);
-    assert.match(lines[0]!, /^[^\r\n]*\(met in namespace agents\\r\\na\)[^\r\n]*$/);
   });
 
-  it('a store and the managers derived from it share the line, which gives the namespace and, once known, the store id; another store logs its own', async () => {
-    const parent = await open();
-    parent.addMessage('user', text('a'));
-    const child = await parent.derive({ branch: 'child', strategy: new PassthroughStrategy() });
-    const reopened = await ContextManager.reopenDerived({ store, derivation: child.getDerivation()!, strategy: new PassthroughStrategy() });
-    const family = [parent, child, reopened];
+  it('a message the logger adds isn\'t taken for the refused one', async () => {
+    const cm = await open();
+    onLine = () => { heal(); cm.addMessage('audit', text('log')); };
     outage();
-    for (const cm of family) loses(() => cm.sync());
-    assert.equal(lines.length, 1);
-    assert.match(lines[0]!, /^\[context-manager\] .*\(met in namespace agents\/a\)/);
-    assert.ok(lines[0]!.endsWith(RETRIES));
-
-    heal();
-    const id = child.getStoreId();
-    now += 5 * MINUTE;
-    outage();
-    for (const cm of family) loses(() => cm.sync());
-    assert.equal(lines.length, 2);
-    assert.ok(lines[1]!.includes(`(met in namespace agents/a, store ${id})`), lines[1]);
-
-    heal();
-    const other = await ContextManager.open({ store: openStore('other'), namespace: 'agents/b' });
-    outage();
-    loses(() => other.sync());
-    assert.equal(lines.length, 3);
-    assert.match(lines[2]!, /\(met in namespace agents\/b\)/);
+    loses(() => cm.addMessage('user', text('refused')));
+    assert.deepEqual(cm.getAllMessages().map((m) => m.participant), ['audit']);
   });
 
-  it('the errors that say what a failed write left stay themselves, name the loss as their cause, and are logged', async () => {
+  it('nor is one that reading the thrown error adds', async () => {
+    const cm = await open();
+    const problem = { get code() { heal(); cm.addMessage('audit', text('log')); return 'Unrelated'; } };
+    outage(problem);
+    assert.ok(thrownBy(() => cm.addMessage('user', text('refused'))) === problem);
+    assert.deepEqual(cm.getAllMessages().map((m) => m.participant), ['audit']);
+  });
+
+  it('a logger that closes the manager and throws doesn\'t hide a partial add', async () => {
     const cm = await open(sharding());
-    const off = cm.onMessage(() => outage());
+    Object.assign(cm, { ownsStore: true }); // so close() closes the failing handle
+    cm.onMessage(() => outage(lost(), [...WRITES, 'close']));
+    mock.method(console, 'error', (line: unknown) => {
+      if (String(line).includes("chronicle's lost-durability error")) cm.close();
+      throw new Error('the logger failed');
+    });
+    const landed = thrownBy(() => cm.addMessage('user', text('long')));
+    assert.ok(landed instanceof WriteLandedError, String(landed));
+    assert.deepEqual(landed.landed, cm.getAllMessages().map((m) => m.id));
+    assert.equal(landed.landed.length, 1);
+    assert.ok(cm.isClosed());
+  });
+
+  it('the errors that say what a failed write left are thrown as they are, over chronicle\'s own error, and logged', async () => {
+    const error = lost();
+    const cm = await open(sharding());
+    const off = cm.onMessage(() => outage(error));
     const landed = thrownBy(() => cm.addMessage('user', text('long')));
     off();
     assert.ok(landed instanceof WriteLandedError, String(landed));
-    assert.ok(landed.cause instanceof DurabilityLostError);
-    assert.ok(landed.message.endsWith(RETRIES));
-    assert.equal(landed.landed.length, 1);
+    assert.equal(landed.cause, error);
     assert.equal(lines.length, 1);
 
     heal();
     cm.presentRows([]);
     now += 5 * MINUTE;
-    outage(lost, [...WRITES, 'getStateJson']);
+    outage(error, [...WRITES, 'getStateJson']);
     const window = thrownBy(() => cm.retractRows([landed.landed[0]!]));
     assert.ok(window instanceof WindowWriteOutcomeUnknownError, String(window));
-    assert.ok(window.cause instanceof DurabilityLostError);
+    assert.equal(window.cause, error);
     assert.equal(lines.length, 2);
+    // As a host that builds one itself reads it.
+    assert.equal(new WindowWriteOutcomeUnknownError('presentRows', { entering: ['1'], leaving: [] }, error, null).cause, error);
 
     // The append fails, and the store then can't say its branch.
     heal();
     await cm.setStrategy(new PassthroughStrategy());
     now += 5 * MINUTE;
     let appended = false;
-    const error = lost();
-    disk.fails = {
-      on: { includes: (call: string) => (appended ||= call.startsWith('append')) && (call.startsWith('append') || call === 'currentBranch') } as unknown as string[],
-      error: () => error,
+    failing = (call) => {
+      if (call.startsWith('append')) appended = true;
+      return appended && (call.startsWith('append') || call === 'currentBranch') ? error : undefined;
     };
     const unknown = thrownBy(() => cm.addMessage('user', text('one row')));
     assert.ok(unknown instanceof WriteOutcomeUnknownError, String(unknown));
-    assert.ok(unknown.cause instanceof DurabilityLostError);
-    assert.equal(unknown.cause.cause, error);
+    assert.equal(unknown.cause, error);
     assert.equal(lines.length, 3);
+  });
+
+  it('only the outermost call names and logs: a call a listener makes inside it throws chronicle\'s own error', async () => {
+    const cm = await open();
+    const error = lost();
+    let inner: unknown;
+    cm.onMessage(() => {
+      outage(error);
+      inner = thrownBy(() => cm.sync());
+      heal();
+    });
+    cm.addMessage('user', text('stored'));
+    assert.equal(inner, error);
+    assert.equal(lines.length, 0);
+  });
+
+  it('a loss that host code inside the call throws, another store\'s included, is named and logged too', async () => {
+    const error = lost();
+    const cm = await open(Object.assign(new PassthroughStrategy(), { chunkIngressMessage: () => { throw error; } }));
+    assert.equal(loses(() => cm.addMessage('user', text('hello'))).cause, error);
+    assert.equal(lines.length, 1);
+  });
+
+  it('acceptRound reads the clock before the usage', async () => {
+    const cm = await open();
+    cm.addMessage('user', text('hello'));
+    const provenance = (await cm.compile()).provenance as CompileProvenance;
+    const clock = new Error('the clock failed');
+    mock.method(Date, 'now', () => { throw clock; });
+    assert.equal(thrownBy(() => cm.acceptRound({ provenance, get usage(): never { throw new Error('the usage failed'); } })), clock);
   });
 });

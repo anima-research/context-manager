@@ -70,8 +70,9 @@ import { MINT_PREIMAGE_ENVELOPE_INDEX_STATE_ID } from './mint-preimage.js';
 import type { StoreBranchGeneration } from './branch-generation.js';
 import { randomUUID } from 'node:crypto';
 import { attributeEntries, buildRenderedLayout, rawBodiesOf } from './compile-provenance.js';
-import { DurabilityLostError, FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity, logLoss, namedLoss, shareLossReport } from './fold-journal.js';
+import { FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity } from './fold-journal.js';
 import { describeThrown, logThrown } from './describe-thrown.js';
+import { DurabilityLostError, isDurabilityLost } from './durability-lost.js';
 import {
   IDENTITY_KEYS, UNVOUCHED, bindThinking, continueRecord, isThinkingBlock, markThinkingLeftOut, messageDigest, readBindingRecord,
   recordedThrough,
@@ -92,6 +93,9 @@ import type {
 type InitializationStamp = StoreBranchGeneration & { id: string; attempt: number };
 /** A store branch as ContextManager.branchStamp reads it. */
 type BranchStamp = StoreBranchGeneration & { id: string };
+
+/** The least time between two lines of one manager about lost durability (ContextManager.nameLoss). */
+const LOSS_LINE_INTERVAL_MS = 5 * 60_000;
 
 /**
  * A compiled message as `firstChanged` compares it. An injection's content
@@ -614,6 +618,8 @@ export class ContextManager {
   private writeDepth = 0;
   /** A close() came from inside a write: the owned store closes when that write returns. */
   private storeCloseAfterWrite = false;
+  /** When this manager last logged lost durability, by performance.now() (nameLoss). */
+  private lossLoggedAt = -Infinity;
   private debugLogContext: boolean;
   /** Namespace passed to strategies for scoping their persistent state slots. */
   private strategyNamespace: string;
@@ -1006,8 +1012,7 @@ export class ContextManager {
    *   throws its own error, and so does a sharded write that fails partway,
    *   once it has removed what it stored.
    *
-   * The first two carry the write's own error as their `cause`: for
-   * chronicle's lost durability, a DurabilityLostError.
+   * The first two carry the write's own error as their `cause`.
    *
    * A sharded body's shards land together, as one body: a chunking whose
    * `bodyGroupId` is empty or not a string is refused before any shard is
@@ -1167,7 +1172,7 @@ export class ContextManager {
               );
             }
             appending = true;
-            const message = this.storeCall(() => this.messageStore.append(
+            const message = this.messageStore.append(
               participant,
               shard.content,
               metadata,
@@ -1177,7 +1182,7 @@ export class ContextManager {
                 shardIndex: shard.shardIndex,
                 shardCount,
               }
-            ));
+            );
             appending = false;
             stored.push(message.id);
           }
@@ -1420,7 +1425,7 @@ export class ContextManager {
       startedOn = null;
     }
     try {
-      return this.storeCall(() => this.messageStore.append(participant, content, metadata, causedBy)).id;
+      return this.messageStore.append(participant, content, metadata, causedBy).id;
     } catch (err) {
       // The append can throw after its row landed: the manager's own
       // listener runs inside it, and its failure fails the write (see
@@ -1521,7 +1526,7 @@ export class ContextManager {
    */
   editMessage(messageId: MessageId, content: ContentBlock[]): void {
     this.requireInitialized('editMessage');
-    this.write(() => this.storeCall(() => this.messageStore.edit(messageId, content)));
+    this.write(() => this.messageStore.edit(messageId, content));
     // Propagation handled by event listener
   }
 
@@ -1726,7 +1731,7 @@ export class ContextManager {
         return row ? [row] : [];
       });
       try {
-        this.storeCall(() => this.messageStore.remove(messageId));
+        this.messageStore.remove(messageId);
       } finally {
         this.removing = null;
       }
@@ -1751,7 +1756,7 @@ export class ContextManager {
       // (handleMessageStoreEvent).
       this.removing = this.rowsBeforeRemoval(`messages ${fromId} to ${toId}`, null, () => this.slotRowsBetween(fromId, toId));
       try {
-        this.storeCall(() => this.messageStore.removeRange(fromId, toId));
+        this.messageStore.removeRange(fromId, toId);
       } finally {
         this.removing = null;
       }
@@ -2127,7 +2132,7 @@ export class ContextManager {
     return this.write(() => {
       let presented: ReturnType<WindowIndex['present']>;
       try {
-        presented = this.storeCall(() => this.windowIndex.present(ids, record, positionOf, this.cutShortPresentation(asFound)));
+        presented = this.windowIndex.present(ids, record, positionOf, this.cutShortPresentation(asFound));
       } catch (error) {
         if (error instanceof WindowWriteOutcomeUnknownError) asFound.keep([...error.entering, ...error.leaving]);
         throw error;
@@ -2273,7 +2278,7 @@ export class ContextManager {
     this.write(() => {
       let left: LeftRow[];
       try {
-        left = this.storeCall(() => this.windowIndex.retract(ids, record, positionOf, info.undone, this.cutShortRetraction(asFound, info)));
+        left = this.windowIndex.retract(ids, record, positionOf, info.undone, this.cutShortRetraction(asFound, info));
       } catch (error) {
         if (error instanceof WindowWriteOutcomeUnknownError) asFound.keep([...error.entering, ...error.leaving]);
         throw error;
@@ -2438,7 +2443,7 @@ export class ContextManager {
    */
   private retractGone(operation: string, take: (cutShort: (left: LeftRow[]) => void) => LeftRow[]): MessageId[] {
     return this.write(() => {
-      const left = this.storeCall(() => take(this.cutShortGone(operation)));
+      const left = take(this.cutShortGone(operation));
       // The rows are out of the window: as retractRows, a failure of the
       // manager's own work around the call is logged, and the call waits.
       try {
@@ -2992,7 +2997,6 @@ export class ContextManager {
     let derived: ContextManager | undefined;
     try {
       const view = source.view(branch);
-      shareLossReport(this.store, view);
 
       const coldStore = (namespace: string | undefined) =>
         new MessageStore(view, { estimator: this.slots.tokenEstimator, namespace, plansFromFacts: options.strategy?.plansFromFacts });
@@ -3093,7 +3097,6 @@ export class ContextManager {
     }
     const { derivation } = options;
     const view = (options.store as unknown as DerivableStore).view(derivation.branch);
-    shareLossReport(options.store, view);
     const namespace = derivation.slots.contextNamespace ?? undefined;
     const manager = await ContextManager.open({
       store: view,
@@ -3700,9 +3703,7 @@ export class ContextManager {
    * across the upgrade), is read as counting store sequences, which it did;
    * a layout of any other version without it is refused, writing nothing.
    *
-   * Throws DurabilityLostError when it meets a failed fsync of chronicle's log
-   * that still stands: see it for how to retry. An acceptance that needs no
-   * sync isn't refused.
+   * See DurabilityLostError for how to retry when it throws that.
    */
   acceptRound(args: {
     provenance: CompileProvenance;
@@ -3711,10 +3712,7 @@ export class ContextManager {
     presentation?: Presentation;
   }): FoldReceipt | null {
     this.requireOpen('acceptRound');
-    return this.write(() => {
-      const { provenance, acceptedAt, usage, presentation } = args;
-      return this.storeCall(() => this.foldJournal.accept(provenance, acceptedAt ?? Date.now(), usage, presentation));
-    });
+    return this.write(() => this.foldJournal.accept(args.provenance, args.acceptedAt ?? Date.now(), args.usage, args.presentation));
   }
 
   /**
@@ -5710,7 +5708,11 @@ export class ContextManager {
    * chronicle's log stands.
    */
   sync(): void {
-    this.storeCall(() => this.store.sync());
+    try {
+      this.store.sync();
+    } catch (err) {
+      throw this.nameLoss(err);
+    }
   }
 
   /**
@@ -5769,42 +5771,66 @@ export class ContextManager {
    * stays whole in, and a store the manager owns closes when the outermost
    * write returns, so the listeners after the one that closed still find it
    * open. A failure of that close is logged: the close() that asked for it
-   * has returned, and the write it followed stands.
+   * has returned, and the write it followed stands. Only then is the error
+   * it throws looked at for lost durability (nameLoss).
    */
   private write<T>(run: () => T): T {
-    this.writeDepth++;
     try {
-      return run();
-    } finally {
-      this.writeDepth--;
-      if (this.writeDepth === 0 && this.storeCloseAfterWrite) {
-        this.storeCloseAfterWrite = false;
-        try {
-          this.store.close();
-        } catch (error) {
-          logThrown('[context-manager] closing the store after a close() from a listener failed; the store is closed all the same:', error, this.diag);
+      this.writeDepth++;
+      try {
+        return run();
+      } finally {
+        this.writeDepth--;
+        if (this.writeDepth === 0 && this.storeCloseAfterWrite) {
+          this.storeCloseAfterWrite = false;
+          try {
+            this.store.close();
+          } catch (error) {
+            logThrown('[context-manager] closing the store after a close() from a listener failed; the store is closed all the same:', error, this.diag);
+          }
         }
       }
+    } catch (err) {
+      throw this.nameLoss(err);
     }
   }
 
   /**
-   * Run one call on this manager's own store: chronicle's lost durability is
-   * logged, and thrown as DurabilityLostError; any other error passes as it
-   * is. Only the store call goes in here, not the write around it, so a loss
-   * chunkIngressMessage throws, which may be another store's, isn't taken
-   * for this one's. What the hooks and listeners inside a store call throw is
-   * caught and logged there.
+   * What a call throws for `err`, which is about to leave it: for chronicle's
+   * lost durability a DurabilityLostError, else `err` itself. A loss, or an
+   * error that says what a write left and has one as its cause, is logged,
+   * at most once in LOSS_LINE_INTERVAL_MS. Time decides rather than a
+   * recovery, which the manager can't always see.
+   *
+   * Reading the error, the clock and the logger can each run a host's code,
+   * so this comes last, once the call's outcome is settled and its store
+   * closed if a listener asked, and only in the outermost call. None of them
+   * can change what is thrown, and a line that couldn't be written doesn't
+   * count: the next loss tries again.
    */
-  private storeCall<T>(run: () => T): T {
+  private nameLoss(err: unknown): unknown {
+    if (this.writeDepth > 0) return err;
+    let loss = err;
     try {
-      return run();
-    } catch (err) {
-      const named = namedLoss(err);
-      const loss = named ?? lossBehind(err);
-      if (loss !== null) logLoss(this.store, this.strategyNamespace, loss);
-      throw named ?? err;
+      if (err instanceof WriteLandedError || err instanceof WriteOutcomeUnknownError || err instanceof WindowWriteOutcomeUnknownError) loss = err.cause;
+    } catch {
+      return err; // a thrown value that can't be read
     }
+    if (!isDurabilityLost(loss)) return err;
+    const thrown = loss === err ? new DurabilityLostError(err) : err;
+    try {
+      const now = performance.now();
+      if (now - this.lossLoggedAt < LOSS_LINE_INTERVAL_MS) return thrown;
+      this.lossLoggedAt = now; // before the line, in case the logger itself meets the loss
+      this.diag.error(
+        `[context-manager] a call failed with chronicle's lost-durability error: ${describeThrown(loss).replace(/\s+/g, ' ')}. ` +
+          `On chronicle 0.8 or later each sync, and each write but a blob's, tries the fsync again, and durable writes ` +
+          `resume when one succeeds; on 0.6 and 0.7 only reopening the store resumes them.`,
+      );
+    } catch {
+      this.lossLoggedAt = -Infinity;
+    }
+    return thrown;
   }
 
   /**
@@ -5840,15 +5866,6 @@ export class ContextManager {
         presentationScopeFailing: this.presentationObservationFailing,
       },
     };
-  }
-}
-
-/** The lost durability a window write whose outcome is unknown names as its cause. */
-function lossBehind(err: unknown): DurabilityLostError | null {
-  try {
-    return err instanceof WindowWriteOutcomeUnknownError && err.cause instanceof DurabilityLostError ? err.cause : null;
-  } catch {
-    return null; // a thrown value that can't be read isn't one
   }
 }
 

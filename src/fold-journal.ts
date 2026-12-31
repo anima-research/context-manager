@@ -344,112 +344,6 @@ interface LatestLayout extends StoredLayout {
   deltaBytes: number;
 }
 
-/**
- * A write or a sync met chronicle's lost durability: an fsync of its log
- * failed, and the failure stands. `cause` is chronicle's error, whose message
- * this one has; `code` is the one chronicle gives it from 0.7.
- *
- * Thrown by ContextManager's addMessage, editMessage, removeMessage(s),
- * presentRows, the retractions, acceptRound and sync, which log it too
- * (logLoss). WriteLandedError, WriteOutcomeUnknownError and
- * WindowWriteOutcomeUnknownError are still thrown as themselves, with this as
- * their `cause`. The manager's other calls (compile, tick, branch changes,
- * derive, queries, pins, close and the rest) have no check of their own, and
- * pass chronicle's error on, but the listed calls they make do have it
- * (resetHeadWindow's add and presentation). An error a strategy's hook throws
- * passes as it is, whichever store it came from, and a loss that a listed
- * call catches, as a removal does its tombstone's, is only logged as before.
- *
- * On chronicle 0.8 or later each sync, and each write but a blob's, tries
- * again, and durable writes resume when one succeeds; on 0.6 and 0.7 only
- * reopening the store resumes them. Reopening is the host's to do.
- *
- * From acceptRound:
- * The round's record may be in the log already, its receipt not announced.
- * Once durable writes resume, retry on the original manager with the same
- * provenance and original round arguments (acceptedAt, usage and
- * presentation). After reopening, retry only if you can verify that the branch
- * and state described by the compile survived, including message identities
- * and contents, the window's ordinal-to-message mapping and any referenced
- * summaries. A failed sync can lose that state; acceptance does not verify it.
- * If unsure, don't replay the old provenance.
- */
-export class DurabilityLostError extends Error {
-  readonly code = 'DurabilityLost';
-
-  constructor(cause: unknown) {
-    super(describeThrown(cause), { cause });
-    this.name = 'DurabilityLostError';
-  }
-}
-
-/**
- * Whether chronicle threw this for a failed fsync of its log: by its code, or
- * by its message for 0.6, which gives napi's GenericFailure. The same message
- * with another code is another error.
- */
-function isDurabilityLost(err: unknown): boolean {
-  try {
-    const { code } = err as { code?: unknown };
-    if (code === 'DurabilityLost') return !(err instanceof DurabilityLostError);
-    if (code !== undefined && code !== 'GenericFailure') return false;
-    const { message } = err as { message?: unknown };
-    return typeof message === 'string' && message.startsWith('Durability lost: fsync of the record log failed');
-  } catch {
-    return false; // a thrown value that can't be read isn't chronicle's
-  }
-}
-
-/** Chronicle's lost durability as DurabilityLostError; null for anything else, one already named included. */
-export function namedLoss(err: unknown): DurabilityLostError | null {
-  return isDurabilityLost(err) ? new DurabilityLostError(err) : null;
-}
-
-/** The least time between two lines about one store's lost durability. */
-const LOSS_LINE_INTERVAL_MS = 5 * 60_000;
-
-/** When a store's lost durability was last logged, and the store's id once a handle on it has read or minted it. */
-interface LossReport { loggedAt: number | null; storeId: string | null }
-
-const lossReports = new WeakMap<JsStore, LossReport>();
-
-function lossReport(store: JsStore): LossReport {
-  let report = lossReports.get(store);
-  if (!report) lossReports.set(store, (report = { loggedAt: null, storeId: null }));
-  return report;
-}
-
-/** A view fails and recovers with the store it's of, so their lines are shared. */
-export function shareLossReport(store: JsStore, view: JsStore): void {
-  lossReports.set(view, lossReport(store));
-}
-
-/**
- * Log that a call met the store's lost durability, unless a line in the last
- * LOSS_LINE_INTERVAL_MS said so. Time decides rather than a recovery, which
- * the manager can't always see: a strategy's or the host's own sync can end
- * an outage. So one that lasts is logged again while calls meet it.
- *
- * It never throws, so the caller's error is the one the host gets. A line
- * that couldn't be written doesn't count: the next loss tries again.
- */
-export function logLoss(store: JsStore, namespace: string, loss: unknown): void {
-  const report = lossReport(store);
-  const { loggedAt } = report;
-  try {
-    const now = performance.now();
-    if (loggedAt !== null && now - loggedAt < LOSS_LINE_INTERVAL_MS) return;
-    report.loggedAt = now; // before the line, in case the logger itself meets the loss
-    const line =
-      `[context-manager] a write to the store failed: durable writes have stopped (met in namespace ${namespace}` +
-      `${report.storeId ? `, store ${report.storeId}` : ''}). On chronicle 0.8 or later each sync, and each write but a ` +
-      `blob's, tries again; on 0.6 and 0.7 only reopening the store resumes them. Chronicle's error: ${describeThrown(loss)}`;
-    console.error(line.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
-  } catch {
-    report.loggedAt = loggedAt;
-  }
-}
-
 const storeIdentityCache = new WeakMap<JsStore, string>();
 
 /** The store's id if this process has read or minted it, or null: the store isn't read. */
@@ -468,7 +362,6 @@ export function existingStoreIdentity(store: JsStore): string | null {
       // make it durable before anyone is told it, as after a mint.
       store.sync();
       storeIdentityCache.set(store, parsed.storeId);
-      lossReport(store).storeId = parsed.storeId;
       return parsed.storeId;
     }
   }
@@ -489,7 +382,6 @@ export function storeIdentity(store: JsStore): string {
   store.appendJson(STORE_IDENTITY_RECORD, { v: 1, storeId, mintedAt: new Date().toISOString() });
   store.sync();
   storeIdentityCache.set(store, storeId);
-  lossReport(store).storeId = storeId;
   return storeId;
 }
 

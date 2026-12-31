@@ -135,9 +135,10 @@ export type {
   RequestIdentity,
 } from './types/index.js';
 
+export { DurabilityLostError } from './durability-lost.js';
+
 // Accepted rounds and fold receipts
 export {
-  DurabilityLostError,
   FOLD_QUERY_DEFAULT_LIMIT,
   FOLD_QUERY_MAX_LIMIT,
   ACCEPTED_LAYOUT_RECORD,

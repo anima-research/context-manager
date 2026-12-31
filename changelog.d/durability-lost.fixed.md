@@ -1,12 +1,11 @@
-- When chronicle's lost durability (an fsync of its log failed) escapes a write a
-  host makes in a round (`addMessage`, `editMessage`, the removals, `presentRows`,
-  the retractions, `acceptRound`) or `sync()`, it is now the new exported
-  `DurabilityLostError`, with chronicle's error as its `cause`, that error's
-  message, and the code `DurabilityLost` (#384). `WriteLandedError`,
-  `WriteOutcomeUnknownError` and `WindowWriteOutcomeUnknownError` are thrown as
-  before, with it as their `cause`. A `[context-manager]` line on stderr, at most
-  one in five minutes for a store and the views context-manager makes of it, says
-  that durable writes have stopped, in which namespace and, when known, which
-  store, and how they resume. Other calls have no new check of their own, and
-  existing best-effort handling stays in place. Reopening the store stays with
-  the host.
+- When `addMessage`, `editMessage`, a removal, `presentRows`, a retraction,
+  `acceptRound` or `sync()` fails with chronicle's lost durability (an fsync of
+  its log failed), it now throws the new exported `DurabilityLostError`, with
+  chronicle's error as its `cause`, that error's message, and the code
+  `DurabilityLost` (#384). `WriteLandedError`, `WriteOutcomeUnknownError` and
+  `WindowWriteOutcomeUnknownError` are thrown as before, over chronicle's own
+  error. Either way the manager logs a `[context-manager]` line on stderr, at
+  most one in five minutes, with chronicle's text and how durable writes
+  resume. The call may have made earlier writes, which stand. The manager can't
+  tell whose store failed: another store's loss, thrown by host code the write
+  runs, is named and logged too. Reopening the store stays with the host.

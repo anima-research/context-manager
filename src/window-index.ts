@@ -135,7 +135,6 @@ import type { JsStore } from '@animalabs/chronicle';
 import { bodyBoundsIn, continuesBody } from './body-runs.js';
 import { describeThrown, logThrown } from './describe-thrown.js';
 import type { Diagnostics } from './diagnostics.js';
-import { namedLoss } from './fold-journal.js';
 import { registerStateIfAbsent } from './state-registration.js';
 import type { MessageId, MessageStoreView, StoredMessage } from './types/index.js';
 
@@ -258,7 +257,7 @@ export class WindowWriteOutcomeUnknownError extends Error {
     this.entering = Object.freeze([...rows.entering]);
     this.leaving = Object.freeze([...rows.leaving]);
     this.readError = readError;
-    this.cause = namedLoss(cause) ?? cause;
+    this.cause = cause;
   }
 }
 
