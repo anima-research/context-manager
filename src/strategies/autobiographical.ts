@@ -4885,9 +4885,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (let i = 0; i < missing.length; i += 200) {
       const part = missing.slice(i, i + 200);
       itemsAt(store, part).forEach((item, k) => {
-        const light = withoutTexts(item, () => itemsAt(store, [part[k]!])[0] as Record<string, unknown>);
+        const light = leftAt(store, part[k]!, item);
         const { id, content } = (item ?? {}) as Partial<SummaryEntry>;
-        if (id !== undefined && content !== undefined && held.get(id)?.content === content) TEXT_HELD.set(light as object, held.get(id)!.content);
+        const mine = id === undefined ? undefined : held.get(id);
+        if (mine) TEXT_COMPARED.set(light as object, { with: mine.content, same: mine.content === content });
         had.set(part[k]!, light);
       });
     }
@@ -5077,20 +5078,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     return placed;
   }
 
-  /** Whether `stored`, an entry of the persisted list, says the same as `summary`. */
-  private sameAuthoredSummary(summary: SummaryEntry, stored: SummaryEntry): boolean {
-    const [a, b] = [summary, stored];
-    const same = a.id === b.id &&
+  /** Whether `b`, an entry of the persisted list, is the same as `a`. */
+  private sameAuthoredSummary(a: SummaryEntry, b: SummaryEntry): boolean {
+    return a.id === b.id &&
       a.level === b.level &&
       a.sourceLevel === b.sourceLevel &&
-      a.content === b.content &&
       a.sourceRange?.first === b.sourceRange?.first &&
       a.sourceRange?.last === b.sourceRange?.last &&
       Array.isArray(a.sourceIds) && Array.isArray(b.sourceIds) &&
       a.sourceIds.length === b.sourceIds.length &&
-      a.sourceIds.every((id, index) => id === b.sourceIds[index]);
-    if (same && TEXTS_LEFT.has(b) && !TEXT_HELD.has(b)) TEXT_HELD.set(b, a.content);
-    return same;
+      a.sourceIds.every((id, index) => id === b.sourceIds[index]) &&
+      saysTheSame(a.content, b);
   }
 
   /**
@@ -25800,10 +25798,31 @@ function windowOrdered(ids: readonly MessageId[], place: ReadonlyMap<MessageId, 
 }
 
 
-/** Stored summaries whose texts were left in the store (withoutTexts). */
+/**
+ * The content each stored summary whose texts were left in the store (withoutTexts) was last compared
+ * with, and whether its own is the same, so that asking again reads nothing.
+ */
+const TEXT_COMPARED = new WeakMap<object, { with: unknown; same: boolean }>();
+
+/** Whether a stored summary's content is this. */
+function saysTheSame(content: string, stored: SummaryEntry): boolean {
+  let known = TEXT_COMPARED.get(stored);
+  if (known?.with !== content) {
+    known = { with: content, same: content === stored.content };
+    if (TEXTS_LEFT.has(stored)) TEXT_COMPARED.set(stored, known);
+  }
+  // The string in memory now, so that an equal one from before isn't kept.
+  known.with = content;
+  return known.same;
+}
+
+/** Stored summaries whose texts were left in the store. */
 const TEXTS_LEFT = new WeakSet<object>();
-/** The content of such a one, where a summary in memory has the same: that one's string, so it isn't read again and takes no room. */
-const TEXT_HELD = new WeakMap<object, string>();
+
+/** A stored summary without its texts, by its place. A function of its own, since the texts' getters keep all that is around them. */
+function leftAt(store: PlacedStore, place: number, item: unknown): unknown {
+  return withoutTexts(item, () => itemsAt(store, [place])[0] as Record<string, unknown>);
+}
 
 /** A stored summary with its two long texts, which `read` gives when they're asked for, left in the store. */
 function withoutTexts(item: unknown, read: () => Record<string, unknown>): unknown {
@@ -25811,7 +25830,7 @@ function withoutTexts(item: unknown, read: () => Record<string, unknown>): unkno
   const out: Record<string, unknown> = {};
   TEXTS_LEFT.add(out);
   for (const key of Object.keys(item)) {
-    if (key === 'content' || key === 'responseContent') Object.defineProperty(out, key, { enumerable: true, configurable: true, get: () => (key === 'content' ? TEXT_HELD.get(out) : undefined) ?? read()[key] });
+    if (key === 'content' || key === 'responseContent') Object.defineProperty(out, key, { enumerable: true, configurable: true, get: () => read()[key] });
     else out[key] = (item as Record<string, unknown>)[key];
   }
   return out;

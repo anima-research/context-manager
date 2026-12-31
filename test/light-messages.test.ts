@@ -443,6 +443,27 @@ describe('messages whose content stays in the store', () => {
     assert.equal(inside.persistedCanonicalSummariesById().has(one.id), false, 'one that says something else is not the stored one');
     one.content = was;
     assert.equal(inside.persistedCanonicalSummariesById().has(one.id), true);
+    // Another manager on the store gives one another text.
+    const list = read(inside.summariesStateId) as Array<{ id: string; content: string }>;
+    const at = list.findIndex((summary) => summary.id === one.id);
+    store.editStateItem(inside.summariesStateId, at, Buffer.from(JSON.stringify({ ...list[at], content: 'something else' })));
+    assert.equal(inside.persistedCanonicalSummariesById().has(one.id), false, 'the stored text is what counts');
+    seen.read.length = 0;
+    assert.equal(inside.persistedCanonicalSummariesById().size, inside.summaries.length - 1);
+    assert.deepEqual(seen.read, [], 'one that differs is not read again either');
+    // Nothing of a call stays but the entries.
+    const { setFlagsFromString } = await import('node:v8');
+    const { runInNewContext } = await import('node:vm');
+    setFlagsFromString('--expose_gc');
+    const collect = runInNewContext('gc') as () => void;
+    const maps: Array<WeakRef<object>> = [];
+    const RealMap = globalThis.Map;
+    globalThis.Map = class<K, V> extends RealMap<K, V> { constructor(entries?: Iterable<readonly [K, V]> | null) { super(entries as never); if (Array.isArray(entries) && entries.length >= inside.summaries.length) maps.push(new WeakRef(this)); } } as never;
+    try { for (let i = 0; i < 5; i++) await manager.tick(); } finally { globalThis.Map = RealMap; }
+    assert.ok(maps.length >= 5, 'premise: maps of all summaries were made');
+    for (let i = 0; i < 5; i++) { await new Promise((resolve) => setImmediate(resolve)); collect(); }
+    const left = maps.filter((map) => map.deref()).length;
+    assert.ok(left <= 2, `${left} of ${maps.length} maps of all summaries are still held`);
     await manager.close();
   });
 });
