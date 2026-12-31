@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock, NormalizedRequest, ToolDefinition } from '@animalabs/membrane';
 import { Membrane, TimeoutAbortError, abortError } from '@animalabs/membrane';
@@ -4619,7 +4619,9 @@ describe('tool-prose hoist admission', () => {
             };
             const path = `${freshPath()}-history.jsonl`;
             paths.push(path);
-            if (mode !== 'off') process.env.CONTEXT_MANAGER_COMPRESSION_LOG = mode === 'write' ? '/dev/null/history.jsonl' : path;
+            // A file cannot be a parent directory. On Windows /dev/null can be a real directory.
+            if (mode === 'write') writeFileSync(path, '', { flag: 'wx' });
+            if (mode !== 'off') process.env.CONTEXT_MANAGER_COMPRESSION_LOG = mode === 'write' ? `${path}/history.jsonl` : path;
             console.warn = (...args) => {
               if (mode === 'write' && String(args[0]).includes('compression log write failed:')) {
                 warningHits++;

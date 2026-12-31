@@ -106,7 +106,7 @@ it('fixture ignores inherited repository, index and global configuration overrid
   try {
     for (const key of keys) process.env[key] = '/nonexistent/cm-hostile';
     fixture((root, git) => {
-      assert.equal(git('rev-parse', '--show-toplevel'), root);
+      assert.equal(resolve(git('rev-parse', '--show-toplevel')), root);
       const hostileConfig = join(root, 'dist/hostile.gitconfig');
       writeFileSync(hostileConfig, '[invalid config');
       const result = capture(root, { ...process.env, GIT_CONFIG_GLOBAL: hostileConfig });
@@ -220,8 +220,8 @@ it('generator reports compiler diagnostics and source inspection errors distinct
     mkdirSync(join(root, 'src/product.ts'));
     const inspection = capture(root);
     assert.notEqual(inspection.status, 0);
-    assert.match(inspection.stderr, /Unable to inspect source path.*src\/product\.ts.*EISDIR/);
-    assert.ok(inspection.stderr.includes(root));
+    const quoted = JSON.stringify(join(root, 'src/product.ts'));
+    assert.ok(inspection.stderr.includes(`Unable to inspect source path ${quoted}: EISDIR`));
     assert.match(inspection.stderr, /Check source-path type, permissions and readability/);
   });
 });
