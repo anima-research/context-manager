@@ -153,6 +153,19 @@ describe('messages whose content stays in the store', () => {
     assert.deepEqual([first!.content, first!.metadata, second!.metadata], [text('line 0'), { tags: ['same'] }, { tags: ['same'] }]);
     (first!.metadata!.tags as string[]).push('shared');
     assert.deepEqual(second!.metadata, { tags: ['same'] }, 'no two messages share a value');
+    // Every way a message's text is read.
+    const store = manager.getStore() as unknown as Record<string, (...a: unknown[]) => unknown>;
+    let reads = 0;
+    for (const name of ['getStateItemJson', 'getItemsAtPlaces', 'getStateSlice', 'getStateJson']) {
+      const real = store[name]!;
+      store[name] = function (this: unknown, ...a: unknown[]) { reads++; return real.apply(this, a); };
+    }
+    const id = all(manager)[2]!.id;
+    assert.deepEqual([manager.hasMessage(id), manager.hasMessage('none'), reads], [true, false, 0]);
+    assert.ok(manager.getMessage(id));
+    assert.ok(reads > 0, 'premise: a lookup reads');
+    manager.removeMessage(id);
+    assert.equal(manager.hasMessage(id), false);
     await manager.close();
   });
 
