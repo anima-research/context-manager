@@ -70,7 +70,7 @@ import { MINT_PREIMAGE_ENVELOPE_INDEX_STATE_ID } from './mint-preimage.js';
 import type { StoreBranchGeneration } from './branch-generation.js';
 import { randomUUID } from 'node:crypto';
 import { attributeEntries, buildRenderedLayout, rawBodiesOf } from './compile-provenance.js';
-import { FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity, reportingLoss, shareLossReport } from './fold-journal.js';
+import { DurabilityLostError, FoldJournal, branchRefOf, cachedStoreIdentity, existingStoreIdentity, logLoss, namedLoss, shareLossReport } from './fold-journal.js';
 import { describeThrown, logThrown } from './describe-thrown.js';
 import {
   IDENTITY_KEYS, UNVOUCHED, bindThinking, continueRecord, isThinkingBlock, markThinkingLeftOut, messageDigest, readBindingRecord,
@@ -465,7 +465,7 @@ export class WriteLandedError extends Error {
     );
     this.name = 'WriteLandedError';
     this.landed = Object.freeze([...landed]);
-    this.cause = cause;
+    this.cause = namedLoss(cause);
   }
 }
 
@@ -558,7 +558,7 @@ export class WriteOutcomeUnknownError extends Error {
     this.landed = Object.freeze([...known.landed]);
     this.unknown = Object.freeze([...known.unknown]);
     this.unnamed = known.unnamed;
-    this.cause = cause;
+    this.cause = namedLoss(cause);
   }
 }
 
@@ -1006,7 +1006,8 @@ export class ContextManager {
    *   throws its own error, and so does a sharded write that fails partway,
    *   once it has removed what it stored.
    *
-   * The first two carry the write's own error as their `cause`.
+   * The first two carry the write's own error as their `cause`: for
+   * chronicle's lost durability, a DurabilityLostError.
    *
    * A sharded body's shards land together, as one body: a chunking whose
    * `bodyGroupId` is empty or not a string is refused before any shard is
@@ -3700,11 +3701,8 @@ export class ContextManager {
    * a layout of any other version without it is refused, writing nothing.
    *
    * Throws DurabilityLostError when it meets a failed fsync of chronicle's log
-   * that still stands, with chronicle's error as its cause; any other error
-   * that escapes the journal passes as it is. The first loss at acceptance is
-   * logged once per handle and its context-manager-created views. A successful
-   * journal sync rearms the warning; recovery outside the journal alone may go
-   * unnoticed. An acceptance that needs no sync isn't refused.
+   * that still stands: see it for how to retry. An acceptance that needs no
+   * sync isn't refused.
    */
   acceptRound(args: {
     provenance: CompileProvenance;
@@ -3713,9 +3711,7 @@ export class ContextManager {
     presentation?: Presentation;
   }): FoldReceipt | null {
     this.requireOpen('acceptRound');
-    return this.write(() =>
-      reportingLoss(this.store, () => this.foldJournal.accept(args.provenance, args.acceptedAt ?? Date.now(), args.usage, args.presentation)),
-    );
+    return this.write(() => this.foldJournal.accept(args.provenance, args.acceptedAt ?? Date.now(), args.usage, args.presentation));
   }
 
   /**
@@ -5707,10 +5703,11 @@ export class ContextManager {
   }
 
   /**
-   * Sync to disk.
+   * Sync to disk. Throws DurabilityLostError while a failed fsync of
+   * chronicle's log stands.
    */
   sync(): void {
-    this.store.sync();
+    this.write(() => this.store.sync());
   }
 
   /**
@@ -5770,11 +5767,20 @@ export class ContextManager {
    * write returns, so the listeners after the one that closed still find it
    * open. A failure of that close is logged: the close() that asked for it
    * has returned, and the write it followed stands.
+   *
+   * Chronicle's lost durability is logged, and thrown as DurabilityLostError;
+   * any other error passes as it is. sync() runs here for that alone.
    */
   private write<T>(run: () => T): T {
     this.writeDepth++;
     try {
       return run();
+    } catch (err) {
+      const named = namedLoss(err);
+      // One that came named was logged by the call that threw it.
+      const loss = named === err ? lossBehind(err) : named;
+      if (loss !== null) logLoss(this.store, this.strategyNamespace, loss);
+      throw named;
     } finally {
       this.writeDepth--;
       if (this.writeDepth === 0 && this.storeCloseAfterWrite) {
@@ -5821,6 +5827,16 @@ export class ContextManager {
         presentationScopeFailing: this.presentationObservationFailing,
       },
     };
+  }
+}
+
+/** The lost durability behind an error of the manager's that says what a failed write left, which names it as its cause. */
+function lossBehind(err: unknown): DurabilityLostError | null {
+  try {
+    const left = err instanceof WriteLandedError || err instanceof WriteOutcomeUnknownError || err instanceof WindowWriteOutcomeUnknownError;
+    return left && err.cause instanceof DurabilityLostError ? err.cause : null;
+  } catch {
+    return null; // a thrown value that can't be read isn't one of them
   }
 }
 

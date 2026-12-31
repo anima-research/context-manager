@@ -1,8 +1,11 @@
-- When `acceptRound` meets chronicle's lost durability (an fsync of its log
-  failed), it now throws the new exported `DurabilityLostError`, with chronicle's
-  error as its `cause`, that error's message, and the code `DurabilityLost`
-  (#384). One `[fold-journal]` line on stderr says that durable writes have
-  stopped and how they resume; it comes again only for a loss after a successful
-  sync by the journal. Managers using the same store handle, and the views
-  context-manager makes of it, share the line; handles supplied separately may
-  each log their own. Reopening the store stays with the host.
+- When a write a host makes in a round (`addMessage`, `editMessage`, the
+  removals, `presentRows`, the retractions, `acceptRound`) or `sync()` meets
+  chronicle's lost durability (an fsync of its log failed), it now throws the new
+  exported `DurabilityLostError`, with chronicle's error as its `cause`, that
+  error's message, and the code `DurabilityLost` (#384). `WriteLandedError`,
+  `WriteOutcomeUnknownError` and `WindowWriteOutcomeUnknownError` are thrown as
+  before, with it as their `cause`. A `[context-manager]` line on stderr, at most
+  one in five minutes for a store and the views context-manager makes of it, says
+  that durable writes have stopped, in which namespace and, when known, which
+  store, and how they resume. The manager's other calls pass chronicle's error on
+  as before. Reopening the store stays with the host.
