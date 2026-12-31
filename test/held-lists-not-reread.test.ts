@@ -14,12 +14,13 @@ const SUMMARIES = 'default/autobio:summaries';
 /** A summary only another writer knows. */
 const FOREIGN = { id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 8, sourceIds: ['gone'], sourceRange: { first: 'gone', last: 'gone' }, created: 1 };
 
-/** Answers in a later job, as a real call does. While `refuse` is set, every request is kept as text and refused. */
+/** Answers in a later job, as a real call does, with `during` run before it. While `refuse` is set, every request is kept as text and refused. */
 function model() {
-  const state = { refuse: false, refused: [] as string[], text: 'A summary of what happened.' };
+  const state = { refuse: false, refused: [] as string[], text: 'A summary of what happened.', during: (): void => {} };
   const complete = async (request: { messages: unknown }) => {
     if (state.refuse) state.refused.push(JSON.stringify(request.messages));
     await new Promise(setImmediate);
+    state.during();
     return {
       content: state.refuse ? [] : [{ type: 'text', text: state.text }],
       stopReason: state.refuse ? 'refusal' : 'end_turn', usage: { inputTokens: 80, outputTokens: 20 },
@@ -181,6 +182,31 @@ describe('summaries held as the store holds them', () => {
     assert.ok(named[0]!.includes(`[${newest!.id}]`), named[0]);
   });
 
+  // On main the variant prepared before the first call is sent all the same, with the text the other manager replaced.
+  it('a recall variant whose child another manager edits during the first call is not sent, and leaves its turn to the next one', async (t) => {
+    const calls = model();
+    const { manager, store, strategy } = await open(t, 3, calls, 1);
+    await take(manager, 60);
+    const at = new Map(manager.getAllMessages().map((message, i) => [message.id, i]));
+    const [newest, next] = strategy.held().filter((summary) => summary.level > 1 && !summary.mergedInto)
+      .sort((a, b) => at.get(b.sourceRange.last)! - at.get(a.sourceRange.last)!);
+    assert.ok(newest && next, 'premise: two parents a variant can open');
+    const second = await ContextManager.open({ store, strategy: new Counted(strategy['config']), membrane: model().membrane });
+    t.after(() => second.close());
+    const child = newest.sourceIds[0]!;
+    let edits = 0;
+    calls.during = () => {
+      if (calls.refuse && edits++ === 0) second.editSummaryText(child, 'edited meanwhile', { by: 'another manager' }, { apply: true });
+    };
+    const lines: string[] = [];
+    t.mock.method(console, 'warn', (...args: unknown[]) => { lines.push(args.join(' ')); });
+    const { variants } = await refused(manager, strategy, calls);
+    assert.ok(edits > 0 && !calls.refused[0]!.includes(`Recall memory ${child}.`), 'premise: the edit came during a canonical call');
+    assert.ok(!variants.some((sent) => sent.includes(`Recall memory ${child}.`)), 'no variant over the edited child was sent');
+    assert.ok(variants[0] === calls.refused[1] && next.sourceIds.some((id) => variants[0]!.includes(`Recall memory ${id}.`)), "the next parent's variant had its turn");
+    assert.ok(lines.some((line) => line.includes(`recall variants of [${newest.id}] not sent`)), lines.join('\n'));
+  });
+
   // A model can answer with half of a surrogate pair, and the store keeps U+FFFD for it. Were memory to keep
   // the half, the variants built from it would be dropped, and the next attempt would be another family's.
   it('a refused chunk pays for each request once where a summary was answered with half a surrogate pair', async (t) => {
@@ -198,6 +224,48 @@ describe('summaries held as the store holds them', () => {
     }
     assert.equal(new Set(calls.refused).size, calls.refused.length, 'no request was sent twice');
   });
+
+  // getSummary hands out memory's own entry, and nothing tells the strategy that a host changed it.
+  it('an edit of a summary whose id a host changed in memory is written over no stored row', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const before = stored(store);
+    manager.getSummary(before[0]!.id)!.id = 'L1-99';
+    manager.editSummaryText('L1-99', 'edited', { by: 'test' }, { apply: true });
+    assert.deepEqual(stored(store), before);
+    // Memory isn't trusted as the store's list any more: the next write looks its place up there.
+    await new Promise(setImmediate); // the shared copy goes
+    strategy.reads = 0;
+    manager.editSummaryText(before[1]!.id, 'edited', { by: 'test' }, { apply: true });
+    assert.ok(strategy.reads > 0, 'the stored list was read');
+    assert.deepEqual(stored(store).map((row) => [row.id, row.content]), before.map((row, i) => [row.id, i === 1 ? 'edited' : row.content]));
+  });
+
+  it('a mark whose stored row could not be read is placed by the stored list', async (t) => {
+    const { manager, store, strategy } = await open(t, 1000);
+    await take(manager, 20);
+    const before = stored(store);
+    const own = store as unknown as Record<string, unknown>;
+    own.getStateItemJson = () => { throw new Error('zz no item'); };
+    strategy.reads = 0;
+    try { (strategy as unknown as { setMergedInto(entry: SummaryEntry, id: string): void }).setMergedInto(strategy.held()[1]!, 'L2-900'); } finally { delete own.getStateItemJson; }
+    assert.ok(strategy.reads > 0, 'the stored list was read');
+    assert.deepEqual(stored(store), before.map((row, i) => (i === 1 ? { ...row, mergedInto: 'L2-900' } : row)));
+  });
+
+  for (const [what, by] of [
+    ['throws when read', { get by(): string { throw new Error('zz by'); } }],
+    ['cannot be made JSON', { by: 1n as unknown as string }],
+  ] as const) {
+    it(`an edit whose author ${what} changes nothing, in memory or in the store`, async (t) => {
+      const { manager, store, strategy } = await open(t, 1000);
+      await take(manager, 20);
+      const before = stored(store);
+      assert.throws(() => strategy.editSummaryText(before[0]!.id, 'edited', by, { apply: true }));
+      assert.deepEqual(JSON.parse(JSON.stringify(strategy.held())), before);
+      assert.deepEqual(stored(store), before);
+    });
+  }
 
   it('an edited text is held as the store keeps it', async (t) => {
     const { manager, store, strategy } = await open(t, 1000);
@@ -389,7 +457,8 @@ describe("the strategy never takes its list for the store's where the two differ
 });
 
 describe('summaries held as the store holds them, on a store that says where it keeps each item', () => {
-  /** As `open`, without counting the reads the harness makes to work out the places. */
+  /** As `open`, without counting the reads the harness makes to work out the places: it reads the whole list for them,
+   *  so these tests show which calls the strategy makes, not what a chronicle with places would read. */
   async function openPlaced(t: TestContext, mergeThreshold: number): ReturnType<typeof open> {
     placeItems();
     t.after(unplaceItems);
@@ -403,7 +472,7 @@ describe('summaries held as the store holds them, on a store that says where it 
     return opened;
   }
 
-  it('compressions and merges never read the whole list, and each mark lands on its own row', async (t) => {
+  it('compressions and merges ask for places and items, not for the list as JSON, and each mark lands on its own row', async (t) => {
     const { manager, store, strategy } = await openPlaced(t, 3);
     await take(manager, 60);
     assert.equal(strategy.reads, 0);
@@ -415,7 +484,7 @@ describe('summaries held as the store holds them, on a store that says where it 
     }
   });
 
-  it("after another writer's summary moves the list, each mark still lands on its own row, and none reads the whole list", async (t) => {
+  it("after another writer's summary moves the list, each mark still lands on its own row, and none asks for the list as JSON", async (t) => {
     const { manager, store, strategy } = await openPlaced(t, 3);
     await take(manager, 8);
     store.setStateJson(SUMMARIES, [FOREIGN, ...stored(store)]);

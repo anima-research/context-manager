@@ -4839,7 +4839,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * The persisted summary list, for callers that only read it, shared while the slot's head stays
    * where it was: one compression read the whole list several times
    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
-   * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
+   * Only the newest copy is held, until a setImmediate lets it go, or one that an earlier copy set.
+   * (A new WeakRef keeps every copy until the job ends.)
    * Callers must not mutate what it returns.
    */
   private _persistedSummariesMemo: { store: JsStore; branch: string; head: number; value: unknown } | null = null;
@@ -5107,7 +5108,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
 
   /**
    * The recall variants whose parent, and every summary under it, the store itself holds as the variant was built from.
-   * One read for all of them, before the first is sent: a model call ends the job, and with it the shared copy.
+   * One read for all of them, before the first is sent: the shared copy doesn't outlast a real model call.
+   * On this read a write by another manager during the first call counts too: a variant it made old isn't sent.
    */
   private storedRecallVariants(variants: RecallCurveVariant[], position: ReadonlyMap<string, number>): RecallCurveVariant[] {
     const stored = this.persistedCanonicalSummariesById();
@@ -7814,11 +7816,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!this.store) return;
     const payload = keepAsStored(entry); // first: the look-up below can throw, and memory has the change already
     // The position comes from the stored list, or from memory only while that is the same list
-    // (heldList) and the entry is the only one there with its id. A position from a list that had
-    // drifted once wrote merge marks over neighbouring rows, and 4 summaries were lost.
+    // (heldList), the entry is the only one there with its id, and the row stored at its place has that
+    // id too. A position from a list that had drifted once wrote merge marks over neighbouring rows, and
+    // 4 summaries were lost.
     const store = this.store;
     const named = this.summaries.filter((summary) => summary.id === entry.id);
-    const held = named.length === 1 && named[0] === entry && this.heldList(this.summariesStateId, this.summaries);
+    const held = named.length === 1 && named[0] === entry && this.storedAtItsPlace(entry);
     // Memory has the change already, and the store may never take it: the read below can throw, or not hold
     // the summary. Nor do edits at a place memory wasn't trusted for make it the store's list again.
     if (!held) this.heldAsStoredAt.delete(this.summariesStateId);
@@ -9738,6 +9741,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     if (!this.stillHeldAsStored(stateId)) return false;
     try {
       return (this.store!.getStateLen(stateId) ?? 0) === mirror.length; // null: never written
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether the stored list has this summary's id where memory has the summary. heldList can't tell:
+   *  a host is handed memory's own entries (getSummary), and can change them. Reads that one item. */
+  private storedAtItsPlace(entry: SummaryEntry): boolean {
+    if (!this.heldList(this.summariesStateId, this.summaries)) return false;
+    try {
+      const row = this.store!.getStateItemJson(this.summariesStateId, this.summaries.indexOf(entry)) as SummaryEntry | null;
+      return row?.id === entry.id;
     } catch {
       return false;
     }
@@ -17278,12 +17293,15 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       parents,
     };
     if (!options.apply) return edit;
+    // Made whole before memory takes any of it: reading `by`, or making it JSON, can throw.
+    const external = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
+    storedJson(external);
     entry.content = body;
     entry.tokens = edit.tokens;
     delete entry.responseContent;
     delete entry.provenance;
     delete entry.stitched;
-    entry.external = { by: by.by, at: Date.now(), ...(by.note !== undefined ? { note: by.note } : {}) };
+    entry.external = external;
     this.writeStoredSummary(entry, 'editSummaryText', 'new text');
     return edit;
   }
