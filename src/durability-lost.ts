@@ -7,24 +7,28 @@ import { describeThrown } from './describe-thrown.js';
  *
  * Thrown by ContextManager's addMessage, editMessage, removeMessage(s),
  * presentRows, the retractions, acceptRound and sync, which also log a line,
- * at most one in five minutes for each manager. The manager looks only at the
- * error the outermost of these calls is about to throw:
+ * at most one in five minutes for each manager. The manager looks only at an
+ * error about to leave the outermost write, or a sync made outside one:
  * - WriteLandedError, WriteOutcomeUnknownError and
  *   WindowWriteOutcomeUnknownError are thrown as themselves, since they say
  *   what the write left. Their `cause` is still chronicle's own error, and the
  *   line is logged for it.
  * - One of these calls made inside another on the same manager, from a
  *   listener or a hook, throws chronicle's own error, and logs nothing.
+ * - Checks of the arguments made before the write starts aren't covered: a
+ *   loss a getter throws there is passed on.
  * - It can't tell which store the error came from: another store's loss, thrown
  *   by host code the write runs (a hook, a getter of the arguments), is named
- *   and logged too.
+ *   and logged too, unless another manager has named it already: then it is
+ *   passed on.
  * - A loss the call catches, as a removal does its tombstone's, is logged as
  *   any other failure there, and the call succeeds.
- * The manager's other calls pass chronicle's error on.
+ * The manager's other calls have no check of their own.
  *
- * It doesn't mean nothing changed: chronicle refused one write, and the call's
- * earlier ones stand. An edit or a removal can have changed the message before
- * the context entries that copy it.
+ * It doesn't mean nothing changed. A sync or a checkpoint can fail after
+ * changes have landed, and where a failed retry of the fsync refuses a write,
+ * the call's earlier ones stand. An edit or a removal can have changed the
+ * message before the context entries that copy it.
  *
  * On chronicle 0.8 or later each sync, and each write but a blob's, tries the
  * fsync again, and durable writes resume when one succeeds; on 0.6 and 0.7

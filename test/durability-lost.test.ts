@@ -181,6 +181,55 @@ describe('lost durability', () => {
     assert.equal(lines.length, 1);
   });
 
+  it('a clock or a logger that throws doesn\'t forget an earlier line', async () => {
+    const cm = await open();
+    outage();
+    loses(() => cm.sync());
+    const clock = mock.method(performance, 'now', () => { throw new Error('broken'); });
+    loses(() => cm.sync());
+    clock.mock.mockImplementation(() => now);
+    loses(() => cm.sync());
+    assert.equal(lines.length, 1);
+
+    // The clock meets the loss itself, which logs a line, and then throws.
+    now += 5 * MINUTE;
+    let reads = 0;
+    clock.mock.mockImplementation(() => {
+      if (++reads > 1) return now;
+      loses(() => cm.sync());
+      throw new Error('broken');
+    });
+    loses(() => cm.sync());
+    loses(() => cm.sync());
+    assert.equal(lines.length, 2);
+
+    // So does the logger, five minutes on, as its own line is being written.
+    now += 5 * MINUTE;
+    onLine = () => {
+      onLine = () => {};
+      now += 5 * MINUTE;
+      loses(() => cm.sync());
+      throw new Error('broken');
+    };
+    loses(() => cm.sync());
+    loses(() => cm.sync());
+    assert.equal(lines.length, 3);
+  });
+
+  it('the line stays one line and names its namespace, whatever that holds', async () => {
+    outage(lost(), ['sync']);
+    for (const [namespace, label] of [
+      ['a\r\nsecond', '"a\\r\\nsecond"'], ['a\u2028b\x85c', '"a\\u2028b\\u0085c"'], ['', '""'], ['100%s "q"', '100%s "q"'], [undefined, 'default'],
+    ] as const) {
+      const cm = await ContextManager.open({ store, strategy: new PassthroughStrategy(), namespace });
+      lines = [];
+      loses(() => cm.sync());
+      assert.equal(lines.length, 1);
+      assert.ok(lines[0]!.endsWith(`resumes them. ns=${label}`), lines[0]);
+      assert.doesNotMatch(lines[0]!, /[\p{Cc}\u2028\u2029]/u);
+    }
+  });
+
   it('a message the logger adds isn\'t taken for the refused one', async () => {
     const cm = await open();
     onLine = () => { heal(); cm.addMessage('audit', text('log')); };

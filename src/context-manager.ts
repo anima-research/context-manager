@@ -79,7 +79,7 @@ import {
   bindingStateId, refuseUnboundBinding, refuseUnreadableIdentity, registerBindingState, thinkingAsSent, thinkingSent, withoutThinking, writeBindingRecord,
   type BindOutcome, type BindingRecord,
 } from './thinking-binding.js';
-import { type Diagnostics, namespaceDiagnostics } from './diagnostics.js';
+import { type Diagnostics, namespaceDiagnostics, namespaceOnOneLine, withNamespace } from './diagnostics.js';
 import type { FoldQuery, FoldQueryResult, FoldReceipt, Presentation, ReceiptSource, RoundUsage } from './fold-journal.js';
 import type {
   BranchRef,
@@ -419,7 +419,7 @@ export class InitializationSupersededError extends Error {
  *   onMessage), and `landed` names the row.
  * - A sharded write that fails partway removes the shards it stored, the
  *   failing shard's row with them where it landed, so that a retry writes
- *   one body, and then throws its own error, unwrapped. When that removal
+ *   one body, and then throws its own error, as below. When that removal
  *   fails too, `landed` names the shards that stayed: a body short of its
  *   shardCount, which a retry doesn't remove.
  * - A sharded write whose store a listener of a shard's add moved to
@@ -431,7 +431,8 @@ export class InitializationSupersededError extends Error {
  *   (the failed read is logged): `landed` names the shards stored, on the
  *   branch the write started on, and `cause` is the write's own error.
  *
- * A write that fails before a row lands throws its own error, unwrapped: a
+ * A write that fails before a row lands throws its own error, unwrapped,
+ * except chronicle's lost durability, which DurabilityLostError wraps: a
  * refusal of the message, or of a shard as the strategy chunked it
  * (MalformedContentError), a chunking the manager refuses, a strategy not
  * initialized, a store that refuses the first append, an add made while a
@@ -3703,7 +3704,10 @@ export class ContextManager {
    * across the upgrade), is read as counting store sequences, which it did;
    * a layout of any other version without it is refused, writing nothing.
    *
-   * See DurabilityLostError for how to retry when it throws that.
+   * One retry isn't a no-op: where an acceptance failed after its record
+   * landed, a manager on another view of the store that had read the journal
+   * before then doesn't find the record, and can write a second. Retry on
+   * the same manager; see DurabilityLostError for how when it throws that.
    */
   acceptRound(args: {
     provenance: CompileProvenance;
@@ -5704,8 +5708,9 @@ export class ContextManager {
   }
 
   /**
-   * Sync to disk. Throws DurabilityLostError while a failed fsync of
-   * chronicle's log stands.
+   * Sync to disk. Throws DurabilityLostError when that fails with
+   * chronicle's lost durability, or chronicle's own error for it when called
+   * inside a write of this manager, from a listener or a hook.
    */
   sync(): void {
     try {
@@ -5805,8 +5810,9 @@ export class ContextManager {
    * Reading the error, the clock and the logger can each run a host's code,
    * so this comes last, once the call's outcome is settled and its store
    * closed if a listener asked, and only in the outermost call. None of them
-   * can change what is thrown, and a line that couldn't be written doesn't
-   * count: the next loss tries again.
+   * can change what is thrown. A clock or a logger that throws leaves the time
+   * of the last line as it was, so the next loss tries again once that line
+   * is five minutes old.
    */
   private nameLoss(err: unknown): unknown {
     if (this.writeDepth > 0) return err;
@@ -5818,17 +5824,25 @@ export class ContextManager {
     }
     if (!isDurabilityLost(loss)) return err;
     const thrown = loss === err ? new DurabilityLostError(err) : err;
+    let now: number;
     try {
-      const now = performance.now();
-      if (now - this.lossLoggedAt < LOSS_LINE_INTERVAL_MS) return thrown;
-      this.lossLoggedAt = now; // before the line, in case the logger itself meets the loss
-      this.diag.error(
+      now = performance.now();
+    } catch {
+      return thrown;
+    }
+    const last = this.lossLoggedAt; // read after the clock, which can run a host's code
+    if (now - last < LOSS_LINE_INTERVAL_MS) return thrown;
+    this.lossLoggedAt = now; // before the line, in case the logger itself meets the loss
+    try {
+      console.error(withNamespace(
         `[context-manager] a call failed with chronicle's lost-durability error: ${describeThrown(loss).replace(/\s+/g, ' ')}. ` +
           `On chronicle 0.8 or later each sync, and each write but a blob's, tries the fsync again, and durable writes ` +
           `resume when one succeeds; on 0.6 and 0.7 only reopening the store resumes them.`,
-      );
+        namespaceOnOneLine(this.strategyNamespace),
+      ));
     } catch {
-      this.lossLoggedAt = -Infinity;
+      // Unless a loss the logger met has logged a line of its own since.
+      if (this.lossLoggedAt === now) this.lossLoggedAt = last;
     }
     return thrown;
   }
