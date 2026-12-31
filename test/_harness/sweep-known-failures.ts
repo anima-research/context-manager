@@ -184,7 +184,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/hierarchical', [image(1_600), image(1_600)], { liveImages: 1 }),
   },
   {
-    issue: '#459', kind: 'a call or result is priced, and the pairing repair leaves it out', modes: FOLDING,
+    issue: '#459', kind: 'a result is priced, and the pairing repair leaves it out', modes: FOLDING,
     shownBy: inStore('autobiographical/hierarchical', [apart(4, 68, 9), together(4, 57, 29)]),
   },
   {

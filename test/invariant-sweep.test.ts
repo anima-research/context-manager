@@ -92,6 +92,7 @@ describe('invariant sweep over generated stores', () => {
 interface Pricing {
   rsEnd(): RenderStats | null;
   estimateTokens(content: ContentBlock[]): number;
+  select(...args: unknown[]): ContextEntry[];
   applyImageStripping(entries: ContextEntry[], ...more: unknown[]): unknown;
   createToolResultStub(id: string): { type: 'tool_result'; toolUseId: string; content: string };
   renderCombinedRecallAnswer(...args: unknown[]): { content: ContentBlock[] };
@@ -124,7 +125,7 @@ describe('the price check of the sweep', () => {
     'a stripped image is priced whole',
     'a recall pair is priced whole, and the message cap cuts it',
     'a combined recall pair is counted by its summaries, not as it goes out',
-    'a call or result is priced, and the pairing repair leaves it out',
+    'a result is priced, and the pairing repair leaves it out',
     'a stub the pairing repair adds is not priced',
   ];
   for (const { kind, shownBy } of KNOWN_FAILURES.filter((known) => cured.includes(known.kind))) {
@@ -210,6 +211,37 @@ describe('the price check of the sweep', () => {
     const found = await kindsIn(inStore('knowledge/hierarchical', [say(600)]));
     assert.ok(changed > 0, 'premise: a request defines a tool');
     assert.ok(found.includes(CHANGED), found.join('; '));
+  });
+
+  /** Changes what the strategy selects, with no change to its price. */
+  function inEachSelection({ mock }: TestContext, change: (content: ContentBlock[]) => ContentBlock[]): void {
+    const { select } = strategy;
+    mock.method(strategy, 'select', function (this: Pricing, ...args: unknown[]) {
+      return select.apply(this, args).map((entry) => ({ ...entry, content: change(entry.content) }));
+    });
+  }
+
+  const picture: SweepOp = { op: 'image', tokens: 1_600 };
+  for (const [what, ops] of [['', [say(40), picture, say(40)]], [', though another is stripped', [picture, picture]]] as const) {
+    it(`catches an image the selection prices and drops with no placeholder${what}`, async (t) => {
+      let dropped = 0;
+      inEachSelection(t, (content) => content.filter((b) => b.type !== 'image' || !++dropped));
+      const found = await kindsIn(inStore('autobiographical/hierarchical', [...ops], { liveImages: 1 }));
+      assert.ok(dropped > 0, 'premise: an image was dropped');
+      assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+    });
+  }
+
+  it('catches a call and its result that the selection prices and drops, though a lost result is known to be priced', async (t) => {
+    let dropped = 0;
+    inEachSelection(t, (content) => {
+      const kept = content.filter((b) => b.type !== 'tool_use' && b.type !== 'tool_result');
+      dropped += content.length - kept.length;
+      return kept.length > 0 ? kept : [{ type: 'text', text: '.' }];
+    });
+    const found = await kindsIn(inStore('autobiographical/hierarchical', [{ op: 'round', calls: 1, apart: false, tokens: 250, text: 10 }]));
+    assert.ok(dropped > 1, 'premise: a call and its result were dropped');
+    assert.ok(found.includes(UNEXPLAINED), found.join('; '));
   });
 
   it('catches a block added to the question of a combined pair after the compile', async (t) => {

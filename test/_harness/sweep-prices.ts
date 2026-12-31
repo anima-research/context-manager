@@ -5,7 +5,7 @@ import {
 import { buildRecallEnvelopeTags } from '../../src/recall-envelope.js';
 import { COMBINED_RECALL_SEPARATOR_TEXT } from '../../src/strategies/autobiographical.js';
 import type { SummarySnapshot } from './strategy-runner.js';
-import { partsOf, read, shownRaw, STUB, type Call, type Invariant, type StoreView, type Violation } from './sweep-view.js';
+import { read, STUB, type Call, type Invariant, type StoreView, type Violation } from './sweep-view.js';
 
 /** The store's own rates, written again here, so what a request is off by is what was left out or counted twice. */
 const PROSE = 2.9;
@@ -210,8 +210,8 @@ function compiledRequest(view: StoreView): Violation[] {
   if (!compiled) return [];
   const summaries = new Map(snapshot.summaries.map((s) => [s.id, s]));
   // The injections come last in what was handed over, and the generator makes no message that the compile splits.
-  const recalled = compiled.provenance!.messages.filter(({ kind }) => kind !== 'injection').flatMap((source, i) => (
-    source.kind === 'summary' ? [{ blocks: blocksOf(handedOver.messages[i]), ids: source.summaries.map(({ id }) => id) }] : []));
+  const sources = compiled.provenance!.messages.filter(({ kind }) => kind !== 'injection').map((source, i) => ({ source, blocks: blocksOf(handedOver.messages[i]) }));
+  const recalled = sources.flatMap(({ source, blocks }) => (source.kind === 'summary' ? [{ blocks, ids: source.summaries.map(({ id }) => id) }] : []));
   const isEnveloped = view.store.envelope === true;
   const uncut = ({ blocks, ids }: (typeof recalled)[number]): number => sum(blocks.filter((b) => CUT.test(b.text!)), ({ text }) => {
     const [before, after] = text!.split(CUT) as [string, string];
@@ -227,29 +227,32 @@ function compiledRequest(view: StoreView): Violation[] {
 
   const given = flat(handedOver.messages.flatMap(blocksOf));
   const reading = read(inTurns(handedOver.messages));
-  const raw = new Set(compiled.provenance!.messages.flatMap((s) => (s.kind === 'raw' ? s.bodies.map((b) => b.messageId) : [])));
-  const rows = handedOver.stored.filter((row) => raw.has(row.id));
-  const lost = rows.flatMap((row) => partsOf(row).flatMap((p): Block[] =>
-    (p.type === 'text' || (shownRaw(p, reading) === 'raw' && !reading.stubbed.has(p.id)) ? []
-      : (row.content as Block[]).filter((b) => (p.type === 'call' ? b.type === 'tool_use' && b.id === p.id : b.type === 'tool_result' && b.toolUseId === p.id)))));
+  const stored = new Map(handedOver.stored.map(({ id, content }) => [id, content as Block[]]));
+  const raw = sources.flatMap(({ source, blocks }) => (source.kind === 'raw' ? [{ blocks: flat(blocks), rows: source.bodies.flatMap(({ messageId }) => stored.get(messageId)!) }] : []));
+  // The pairing repair leaves out a result whose call isn't in the selection, or has a stub in its place. It leaves out no call.
+  const selected = [...new Set(raw.flatMap(({ rows }) => rows))];
+  const calls = new Set(selected.flatMap((b) => (b.type === 'tool_use' ? [b.id] : [])));
+  const lost = selected.filter((b) => b.type === 'tool_result' && (!calls.has(b.toolUseId) || reading.stubbed.has(b.toolUseId!)));
   const added: Block[] = [
     ...[...reading.stubbed].map((id) => ({ type: 'tool_result', tool_use_id: id, content: STUB })),
     ...given.flatMap((b) => (b.type === 'text' ? REPAIR_NOTE.exec(b.text!) ?? [] : [])).map((text) => ({ type: 'text', text })),
   ];
-  const placeholders = given.filter((b) => b.type === 'text' && b.text!.endsWith(IMAGE_PLACEHOLDER));
-  const kept = (rows.flatMap((row) => row.content) as Block[]).filter((b) => !lost.includes(b));
-  const shown = given.filter(isPicture).map(pictureOf);
-  const stripped = !view.store.mode.endsWith('hierarchical') ? [] : flat(kept).filter(isPicture).filter((b) => {
-    const at = shown.indexOf(pictureOf(b));
-    if (at >= 0) shown.splice(at, 1);
-    return at < 0;
+  // A placeholder stands for one picture of its own message. One that is missing without it has no excuse.
+  const stripped = !view.store.mode.endsWith('hierarchical') ? [] : raw.flatMap(({ blocks, rows }) => {
+    const shown = blocks.filter(isPicture).map(pictureOf);
+    const missing = flat(rows).filter(isPicture).filter((b) => {
+      const at = shown.indexOf(pictureOf(b));
+      if (at >= 0) shown.splice(at, 1);
+      return at < 0;
+    });
+    return missing.slice(0, blocks.filter((b) => b.text === IMAGE_PLACEHOLDER).length);
   });
   const causes = [
-    { kind: 'a call or result is priced, and the pairing repair leaves it out', excess: sum(lost, storePrice) },
+    { kind: 'a result is priced, and the pairing repair leaves it out', excess: sum(lost, storePrice) },
     { kind: 'a stub the pairing repair adds is not priced', excess: -tokensIn(added) },
     ...['image', 'generated_image'].map((type) => ({
       kind: 'a stripped image is priced whole',
-      excess: sum(stripped.filter((b) => b.type === type), (b) => sizeOfPicture(b) - (placeholders.length / stripped.length) * count(IMAGE_PLACEHOLDER)),
+      excess: sum(stripped.filter((b) => b.type === type), (b) => sizeOfPicture(b) - count(IMAGE_PLACEHOLDER)),
     })),
     ...sizeCauses(stripped.filter(isImage)),
     { kind: 'a recall pair is priced whole, and the message cap cuts it', excess: sum(recalled, uncut) },
