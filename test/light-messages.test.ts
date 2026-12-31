@@ -156,7 +156,7 @@ describe('messages whose content stays in the store', () => {
     // Every way a message's text is read.
     const store = manager.getStore() as unknown as Record<string, (...a: unknown[]) => unknown>;
     let reads = 0;
-    for (const name of ['getStateItemJson', 'getItemsAtPlaces']) {
+    for (const name of ['getStateItemJson', 'getItemsAtPlaces', 'getStateSlice', 'getStateJson']) {
       const real = store[name]!;
       store[name] = function (this: unknown, ...a: unknown[]) { reads++; return real.apply(this, a); };
     }
