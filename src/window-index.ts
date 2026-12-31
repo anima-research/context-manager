@@ -258,7 +258,7 @@ export class WindowWriteOutcomeUnknownError extends Error {
     this.entering = Object.freeze([...rows.entering]);
     this.leaving = Object.freeze([...rows.leaving]);
     this.readError = readError;
-    this.cause = namedLoss(cause);
+    this.cause = namedLoss(cause) ?? cause;
   }
 }
 

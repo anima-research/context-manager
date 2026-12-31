@@ -31,6 +31,11 @@ const SYNCS = ['sync', 'registerState', 'updateStateStrategy', 'createBranchAt',
 const WRITES = [...SYNCS, 'appendJson', 'appendToStateJson', 'appendToStateJsonWithIdentity', 'appendManyToStateJsonWithIdentity', 'editStateItem', 'redactStateItems', 'setStateJson'];
 const MINUTE = 60_000;
 
+/** A strategy that stores each message as two shards. */
+const sharding = (): ContextStrategy => Object.assign(new PassthroughStrategy(), {
+  chunkIngressMessage: () => ({ bodyGroupId: 'body', shards: [0, 1].map((shardIndex) => ({ shardIndex, content: text(`shard ${shardIndex}`) })) }),
+});
+
 /** What the disk does now: null while it works, else what the calls in `on` throw. */
 interface Disk { fails: { on: readonly string[]; error: () => unknown } | null }
 
@@ -56,10 +61,10 @@ describe('lost durability', () => {
   let lines: string[];
   let now: number;
 
-  const openStore = (name: string): JsStore => {
+  const openStore = (name: string, on = disk): JsStore => {
     const real = JsStore.openOrCreate({ path: join(dir, name) });
     opened.push(real);
-    return onDisk(real, disk);
+    return onDisk(real, on);
   };
   const open = (strategy: ContextStrategy = new PassthroughStrategy()) => ContextManager.open({ store, strategy, namespace: 'agents/a' });
   const outage = (error: () => unknown = lost, on: readonly string[] = WRITES) => { disk.fails = { on, error }; };
@@ -98,7 +103,11 @@ describe('lost durability', () => {
 
   it('each write a host makes in a round, and sync(), names the loss, with one line between them; any other error is the same object', async () => {
     const cm = await open();
-    const ids = ['a', 'b', 'c', 'd'].map((t) => cm.addMessage('user', text(t)));
+    const ids = ['a', 'b', 'c', 'd', 'gone'].map((t) => cm.addMessage('user', text(t)));
+    // Another namespace on the same messages, whose window keeps a row removed here.
+    const second = await ContextManager.open({ store, strategy: new PassthroughStrategy(), namespace: 'agents/second' });
+    second.presentRows([ids[4]!]);
+    cm.removeMessage(ids[4]!);
     const provenance = (await cm.compile()).provenance!;
     const calls: Record<string, () => unknown> = {
       sync: () => cm.sync(),
@@ -108,13 +117,18 @@ describe('lost durability', () => {
       removeMessages: () => cm.removeMessages(ids[2]!, ids[3]!),
       presentRows: () => cm.presentRows([]),
       retractRows: () => cm.retractRows([ids[0]!]),
+      retractRemoved: () => second.retractRemoved([ids[4]!]),
+      retractAbsentRows: () => second.retractAbsentRows(),
       acceptRound: () => cm.acceptRound({ provenance }),
     };
     // Chronicle's message with a code of its own, and its prefix without its
     // text, are other errors.
-    for (const other of [coded('disk full'), coded(RETRIES, 'ProviderError'), coded('Durability lost: another service')]) {
+    for (const other of [
+      coded('disk full'), coded(RETRIES, 'ProviderError'), coded('Durability lost: another service'),
+      coded('Durability lost: fsync of another log failed'), { message: [RETRIES] }, NaN,
+    ]) {
       outage(() => other);
-      for (const [name, call] of Object.entries(calls)) assert.ok(thrownBy(call) === other, name);
+      for (const [name, call] of Object.entries(calls)) assert.ok(Object.is(thrownBy(call), other), name);
     }
     assert.equal(lines.length, 0);
 
@@ -171,6 +185,101 @@ describe('lost durability', () => {
     assert.equal(lines.length, 2);
   });
 
+  it('logs again once five minutes have passed since the last line, and not before', async () => {
+    const cm = await open();
+    outage();
+    loses(() => cm.sync());
+    now += 5 * MINUTE - 1;
+    loses(() => cm.sync());
+    assert.equal(lines.length, 1);
+    now += 1;
+    loses(() => cm.sync());
+    assert.equal(lines.length, 2);
+  });
+
+  it('a logger or a clock that throws changes no error, and the line it lost doesn\'t count', async () => {
+    const cm = await open(sharding());
+    const { error } = console;
+    const { now: clock } = performance;
+    const broken: [string, () => void][] = [
+      ['logger', () => {
+        console.error = (...args: unknown[]) => {
+          if (String(args[0]).includes('durable writes have stopped')) throw new Error('the logger failed');
+          error(...args);
+        };
+      }],
+      ['clock', () => { performance.now = () => { throw new Error('the clock failed'); }; }],
+    ];
+    for (const [name, breakIt] of broken) {
+      heal();
+      lines = [];
+      now += 5 * MINUTE;
+      // The first shard is stored; the second, and the removal of the first, are refused.
+      const off = cm.onMessage(() => outage());
+      breakIt();
+      try {
+        const landed = thrownBy(() => cm.addMessage('user', text('long')));
+        assert.ok(landed instanceof WriteLandedError, `${name}: ${String(landed)}`);
+        assert.ok(landed.cause instanceof DurabilityLostError, name);
+        assert.deepEqual(landed.landed, [cm.getAllMessages().at(-1)!.id], name);
+        loses(() => cm.sync());
+      } finally {
+        off();
+        console.error = error;
+        performance.now = clock;
+      }
+      assert.equal(lines.length, 0, name);
+      loses(() => cm.sync());
+      assert.equal(lines.length, 1, `${name}: the next loss is logged`);
+    }
+  });
+
+  it('an error a strategy\'s ingress hook throws is the same object, and doesn\'t use up this store\'s line', async () => {
+    const otherDisk: Disk = { fails: null };
+    const other = await ContextManager.open({ store: openStore('other', otherDisk), strategy: sharding(), namespace: 'agents/other' });
+    const off = other.onMessage(() => { otherDisk.fails = { on: WRITES, error: lost }; });
+    const thrown: Record<string, () => unknown> = {
+      'another store\'s own error': () => thrownBy(() => other.getStore().sync()),
+      'another manager\'s sync': () => thrownBy(() => other.sync()),
+      'another manager\'s add': () => {
+        otherDisk.fails = null;
+        const landed = thrownBy(() => other.addMessage('user', text('long')));
+        assert.ok(landed instanceof WriteLandedError && landed.cause instanceof DurabilityLostError, String(landed));
+        return landed;
+      },
+      'a provider\'s error with the loss as its cause': () => new Error('the provider failed', { cause: new DurabilityLostError(lost()) }),
+      'a lookalike': () => ({ message: RETRIES }),
+      NaN: () => NaN,
+    };
+    let error: unknown;
+    let make: () => unknown = () => null;
+    const cm = await open(Object.assign(new PassthroughStrategy(), { chunkIngressMessage: () => { throw (error = make()); } }));
+    const id = cm.getStoreId();
+    otherDisk.fails = { on: WRITES, error: lost };
+    for (const [name, made] of Object.entries(thrown)) {
+      now += 5 * MINUTE;
+      make = made;
+      assert.ok(Object.is(thrownBy(() => cm.addMessage('user', text('hello'))), error), name);
+      assert.ok(!lines.some((line) => line.includes(id)), `${name}: ${lines.join('\n')}`);
+      outage();
+      lines = [];
+      loses(() => cm.sync());
+      assert.equal(lines.length, 1, name);
+      assert.ok(lines[0]!.includes(`(met in namespace agents/a, store ${id})`), name);
+      lines = [];
+      heal();
+    }
+    off();
+  });
+
+  it('the line is one line, whatever the namespace holds', async () => {
+    const cm = await ContextManager.open({ store, strategy: new PassthroughStrategy(), namespace: 'agents\r\na' });
+    outage();
+    loses(() => cm.sync());
+    assert.equal(lines.length, 1);
+    assert.match(lines[0]!, /^[^\r\n]*\(met in namespace agents\\r\\na\)[^\r\n]*$/);
+  });
+
   it('a store and the managers derived from it share the line, which gives the namespace and, once known, the store id; another store logs its own', async () => {
     const parent = await open();
     parent.addMessage('user', text('a'));
@@ -200,10 +309,7 @@ describe('lost durability', () => {
   });
 
   it('the errors that say what a failed write left stay themselves, name the loss as their cause, and are logged', async () => {
-    const shards = Object.assign(new PassthroughStrategy(), {
-      chunkIngressMessage: () => ({ bodyGroupId: 'body', shards: [0, 1].map((shardIndex) => ({ shardIndex, content: text(`shard ${shardIndex}`) })) }),
-    });
-    const cm = await open(shards);
+    const cm = await open(sharding());
     const off = cm.onMessage(() => outage());
     const landed = thrownBy(() => cm.addMessage('user', text('long')));
     off();
@@ -236,14 +342,6 @@ describe('lost durability', () => {
     assert.ok(unknown instanceof WriteOutcomeUnknownError, String(unknown));
     assert.ok(unknown.cause instanceof DurabilityLostError);
     assert.equal(unknown.cause.cause, error);
-    assert.equal(lines.length, 3);
-
-    // An error of a strategy's that has another store's loss as its cause isn't this store's.
-    heal();
-    now += 5 * MINUTE;
-    const foreign = new Error('the provider failed', { cause: new DurabilityLostError(lost()) });
-    await cm.setStrategy(Object.assign(new PassthroughStrategy(), { chunkIngressMessage: () => { throw foreign; } }));
-    assert.equal(thrownBy(() => cm.addMessage('user', text('long'))), foreign);
     assert.equal(lines.length, 3);
   });
 });

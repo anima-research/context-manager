@@ -353,9 +353,12 @@ interface LatestLayout extends StoredLayout {
  * presentRows, the retractions, acceptRound and sync, which log it too
  * (logLoss). WriteLandedError, WriteOutcomeUnknownError and
  * WindowWriteOutcomeUnknownError are still thrown as themselves, with this as
- * their `cause`. The manager's other calls (compile, tick, strategy hooks,
- * branch changes, derive, queries, pins, close and the rest) pass chronicle's
- * error on as it is where they meet it themselves.
+ * their `cause`. The manager's other calls (compile, tick, branch changes,
+ * derive, queries, pins, close and the rest) have no check of their own, and
+ * pass chronicle's error on, but the listed calls they make do have it
+ * (resetHeadWindow's add and presentation). An error a strategy's hook throws
+ * passes as it is, whichever store it came from, and a loss that a listed
+ * call catches, as a removal does its tombstone's, is only logged as before.
  *
  * On chronicle 0.8 or later each sync, and each write but a blob's, tries
  * again, and durable writes resume when one succeeds; on 0.6 and 0.7 only
@@ -387,17 +390,19 @@ export class DurabilityLostError extends Error {
  */
 function isDurabilityLost(err: unknown): boolean {
   try {
-    const { code, message } = err as { code?: unknown; message?: unknown };
+    const { code } = err as { code?: unknown };
     if (code === 'DurabilityLost') return !(err instanceof DurabilityLostError);
-    return (code === undefined || code === 'GenericFailure') && String(message).startsWith('Durability lost: fsync of the record log failed');
+    if (code !== undefined && code !== 'GenericFailure') return false;
+    const { message } = err as { message?: unknown };
+    return typeof message === 'string' && message.startsWith('Durability lost: fsync of the record log failed');
   } catch {
     return false; // a thrown value that can't be read isn't chronicle's
   }
 }
 
-/** Chronicle's lost durability as DurabilityLostError; anything else, one already named included, as it is. */
-export function namedLoss(err: unknown): unknown {
-  return isDurabilityLost(err) ? new DurabilityLostError(err) : err;
+/** Chronicle's lost durability as DurabilityLostError; null for anything else, one already named included. */
+export function namedLoss(err: unknown): DurabilityLostError | null {
+  return isDurabilityLost(err) ? new DurabilityLostError(err) : null;
 }
 
 /** The least time between two lines about one store's lost durability. */
@@ -424,17 +429,25 @@ export function shareLossReport(store: JsStore, view: JsStore): void {
  * LOSS_LINE_INTERVAL_MS said so. Time decides rather than a recovery, which
  * the manager can't always see: a strategy's or the host's own sync can end
  * an outage. So one that lasts is logged again while calls meet it.
+ *
+ * It never throws, so the caller's error is the one the host gets. A line
+ * that couldn't be written doesn't count: the next loss tries again.
  */
 export function logLoss(store: JsStore, namespace: string, loss: unknown): void {
   const report = lossReport(store);
-  const now = performance.now();
-  if (report.loggedAt !== null && now - report.loggedAt < LOSS_LINE_INTERVAL_MS) return;
-  report.loggedAt = now;
-  console.error(
-    `[context-manager] a write to the store failed: durable writes have stopped (met in namespace ${namespace}` +
+  const { loggedAt } = report;
+  try {
+    const now = performance.now();
+    if (loggedAt !== null && now - loggedAt < LOSS_LINE_INTERVAL_MS) return;
+    report.loggedAt = now; // before the line, in case the logger itself meets the loss
+    const line =
+      `[context-manager] a write to the store failed: durable writes have stopped (met in namespace ${namespace}` +
       `${report.storeId ? `, store ${report.storeId}` : ''}). On chronicle 0.8 or later each sync, and each write but a ` +
-      `blob's, tries again; on 0.6 and 0.7 only reopening the store resumes them. Chronicle's error: ${describeThrown(loss)}`,
-  );
+      `blob's, tries again; on 0.6 and 0.7 only reopening the store resumes them. Chronicle's error: ${describeThrown(loss)}`;
+    console.error(line.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
+  } catch {
+    report.loggedAt = loggedAt;
+  }
 }
 
 const storeIdentityCache = new WeakMap<JsStore, string>();
