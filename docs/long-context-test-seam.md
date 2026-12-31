@@ -52,7 +52,7 @@ Since compression defers whenever history contains tool blocks but no tool defin
 - **Membrane thinking-block signature delivery.** Separate bug, separate code path. The mock adapter doesn't model `thinking` blocks or Anthropic-side signature validation. Needs its own Membrane-side round-trip test.
 - **Semantic compression quality.** The mock compressor returns a deterministic stub string. The bench can measure cache impact of compression sizing; it cannot judge whether a real LLM would produce a useful summary.
 - **Cross-conversation persistence.** Each harness run opens a fresh Chronicle. Reload/resume bugs need a different test.
-- **Real provider quirks.** No real network, no real rate limits, no real tokenizer. Token counts are estimated via `length / 4`.
+- **Real provider quirks.** No real network, no real rate limits, no real tokenizer. The mock provider's usage and the summary sizes count tokens as `length / 4`. The sweep's price check has its own rates: 2.9 characters a token for prose, 2.3 for JSON and tool results, and 750 pixels a token for images.
 
 ## How to extend
 

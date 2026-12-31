@@ -199,36 +199,46 @@ describe('the price check of the sweep', () => {
     assert.ok(found.includes(CHANGED), found.join('; '));
   });
 
-  it('catches a longer tool definition in a summarizer request that the Responses formatter alone makes', async ({ mock }) => {
-    const { buildMessages: build } = OpenAIResponsesFormatter.prototype;
-    let changed = 0;
-    mock.method(OpenAIResponsesFormatter.prototype, 'buildMessages', function (this: OpenAIResponsesFormatter, ...args: Parameters<typeof build>) {
-      const built = build.apply(this, args);
-      const nativeTools = built.nativeTools?.map((tool) => ({ ...tool as object, description: 'more '.repeat(100) }));
-      changed += nativeTools?.length ?? 0;
-      return { ...built, nativeTools };
+  const longer = { description: 'more '.repeat(100) };
+  for (const [how, lengthen] of [
+    ['', (tool: object) => ({ ...tool, ...longer })],
+    [', in place in the schema of its output', (tool: object) => { Object.assign((tool as { parameters: object }).parameters, longer); return tool; }],
+  ] as const) {
+    it(`catches a longer tool definition in a summarizer request that the Responses formatter alone makes${how}`, async ({ mock }) => {
+      const { buildMessages: build } = OpenAIResponsesFormatter.prototype;
+      let changed = 0;
+      mock.method(OpenAIResponsesFormatter.prototype, 'buildMessages', function (this: OpenAIResponsesFormatter, ...args: Parameters<typeof build>) {
+        const built = build.apply(this, args);
+        const nativeTools = built.nativeTools?.map((tool) => lengthen(tool as object));
+        changed += nativeTools?.length ?? 0;
+        return { ...built, nativeTools };
+      });
+      const found = await kindsIn(inStore('knowledge/hierarchical', [say(600)]));
+      assert.ok(changed > 0, 'premise: a request defines a tool');
+      assert.ok(found.includes(CHANGED), found.join('; '));
     });
-    const found = await kindsIn(inStore('knowledge/hierarchical', [say(600)]));
-    assert.ok(changed > 0, 'premise: a request defines a tool');
-    assert.ok(found.includes(CHANGED), found.join('; '));
-  });
+  }
 
   /** Changes what the strategy selects, with no change to its price. */
-  function inEachSelection({ mock }: TestContext, change: (content: ContentBlock[]) => ContentBlock[]): void {
+  function inEachSelection({ mock }: TestContext, change: (content: ContentBlock[], entries: readonly ContextEntry[]) => ContentBlock[]): void {
     const { select } = strategy;
     mock.method(strategy, 'select', function (this: Pricing, ...args: unknown[]) {
-      return select.apply(this, args).map((entry) => ({ ...entry, content: change(entry.content) }));
+      return select.apply(this, args).map((entry, _, entries) => ({ ...entry, content: change(entry.content, entries) }));
     });
   }
 
   const picture: SweepOp = { op: 'image', tokens: 1_600 };
-  for (const [what, ops] of [['', [say(40), picture, say(40)]], [', though another is stripped', [picture, picture]]] as const) {
+  const hasPlaceholder = (entries: readonly ContextEntry[]): boolean =>
+    entries.some(({ content }) => content.some((b) => b.type === 'text' && b.text.startsWith('[image not shown')));
+  for (const [what, besideStripped, ops] of [
+    ['', false, [say(40), picture, say(40)]], [', though another is stripped', true, [picture, picture]],
+  ] as const) {
     it(`catches an image the selection prices and drops with no placeholder${what}`, async (t) => {
       let dropped = 0;
-      inEachSelection(t, (content) => content.filter((b) => b.type !== 'image' || !++dropped));
-      const found = await kindsIn(inStore('autobiographical/hierarchical', [...ops], { liveImages: 1 }));
+      inEachSelection(t, (content, entries) => content.filter((b) => b.type !== 'image' || hasPlaceholder(entries) !== besideStripped || !++dropped));
+      const { found } = await runStore(inStore('autobiographical/hierarchical', [...ops], { liveImages: 1 }));
       assert.ok(dropped > 0, 'premise: an image was dropped');
-      assert.ok(found.includes(UNEXPLAINED), found.join('; '));
+      assert.equal(found.find(({ kind }) => kind === UNEXPLAINED)?.step, 1, `the step with the second message: ${JSON.stringify(found)}`);
     });
   }
 

@@ -153,10 +153,12 @@ function sentToAnthropic(request: ProviderRequest, handed: Handed): Sent {
   ]);
 }
 
-/** The formatter's own system and tools go to the adapter, as membrane passes them. */
+/** The formatter's own system and tools go to the adapter, as membrane passes them. It is given copies, since it puts a tool's schema in
+ *  its output as it is, and a change made there would reach `handed`. */
 function sentToResponses(sent: readonly NormalizedMessage[], handed: Handed): Sent {
+  const { system, tools } = structuredClone({ system: handed.system, tools: handed.tools });
   const { messages, systemContent, nativeTools } = responsesFormatter.buildMessages([...sent],
-    { participantMode: 'multiuser', assistantParticipant: ASSISTANT, systemPrompt: handed.system, tools: handed.tools });
+    { participantMode: 'multiuser', assistantParticipant: ASSISTANT, systemPrompt: system, tools });
   const body = bodyFrom<{ input: Item[]; instructions?: string; tools?: unknown }>(responses,
     { model: 'gpt-5.6', messages, system: systemContent as ProviderRequest['system'], tools: nativeTools, maxTokens: 1_000 });
   const given = handed.messages.flatMap(blocksOf);
@@ -229,7 +231,7 @@ function compiledRequest(view: StoreView): Violation[] {
   const reading = read(inTurns(handedOver.messages));
   const stored = new Map(handedOver.stored.map(({ id, content }) => [id, content as Block[]]));
   const raw = sources.flatMap(({ source, blocks }) => (source.kind === 'raw' ? [{ blocks: flat(blocks), rows: source.bodies.flatMap(({ messageId }) => stored.get(messageId)!) }] : []));
-  // The pairing repair leaves out a result whose call isn't in the selection, or has a stub in its place. It leaves out no call.
+  // The pairing repair leaves out a result whose call isn't in the selection, or has a stub in its place. It leaves out no call here, where each has an id of its own.
   const selected = [...new Set(raw.flatMap(({ rows }) => rows))];
   const calls = new Set(selected.flatMap((b) => (b.type === 'tool_use' ? [b.id] : [])));
   const lost = selected.filter((b) => b.type === 'tool_result' && (!calls.has(b.toolUseId) || reading.stubbed.has(b.toolUseId!)));

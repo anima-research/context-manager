@@ -267,7 +267,8 @@ async function withUncaught(report: (error: unknown) => void, body: () => Promis
   }
 }
 
-/** Runs must not overlap in one process, since each takes over the console and the handlers of uncaught errors until it ends. */
+/** Runs must not overlap in one process, since each takes over the console and the handlers of uncaught errors until it ends. It then puts
+ *  back the handlers it found, and drops any added meanwhile, so a program with handlers of its own should run it in a separate process. */
 export async function runStore(store: SweepStore): Promise<SweepRun> {
   const workload = workloadOf(store.ops);
   const view = new StoreView(store);
