@@ -1236,20 +1236,21 @@ describe('the autobiographical strategy lets go of rows that leave the window', 
       const work = internals(strategy).pendingCompressionWork;
       assert.ok(work && 'chunk' in work, 'premise: an L1 is in flight');
       const leaving = work.chunk.messages.map((m) => m.id)[1]!;
-      const store = cm.getStore() as unknown as { setStateJson: (...args: unknown[]) => unknown };
-      const real = store.setStateJson;
+      const store = cm.getStore() as unknown as Record<string, (id: string, ...rest: unknown[]) => unknown>;
+      const writes = ['setStateJson', 'editStateItem', 'redactStateItems'];
       let calls = 0;
-      if (failing) {
-        store.setStateJson = function (this: unknown, ...args: unknown[]) {
-          if (calls++ === 0) throw new Error('zz-state-write-failed');
-          return real.apply(this, args);
+      for (const name of failing ? writes : []) {
+        const real = store[name]!;
+        store[name] = (id, ...rest) => {
+          if (id.includes('/autobio:') && calls++ === 0) throw new Error('zz-state-write-failed');
+          return real.call(store, id, ...rest);
         };
       }
       const lines = await linesDuring(async () => {
         try {
           cm.retractRows([leaving], { undone: true });
         } finally {
-          if (failing) delete (store as { setStateJson?: unknown }).setStateJson;
+          if (failing) for (const name of writes) delete store[name];
         }
         await settle();
         open();

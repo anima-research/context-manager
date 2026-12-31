@@ -20,7 +20,9 @@
 
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { rmSync, existsSync } from 'node:fs';
+import { cpSync, existsSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { JsStore } from '@animalabs/chronicle';
 import type { ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, PassthroughStrategy } from '../src/index.js';
 import type { CompileResult, MessageId, SummaryEntry } from '../src/index.js';
@@ -97,6 +99,18 @@ const internals = (strategy: AutobiographicalStrategy) => strategy as unknown as
 type Unfold = (seeds: ReadonlySet<string>, sourcesOf: (record: unknown) => MessageId[] | undefined) => unknown;
 type StateWrite = (id: string, ...rest: unknown[]) => unknown;
 
+const WRITES = ['setStateJson', 'appendToStateJson', 'editStateItem', 'redactStateItems'] as const;
+
+/** Every write the store makes to a state goes through `each`, which makes it (`write`) or doesn't, until the returned undo is called. */
+function throughEach(store: object, each: (id: string, write: () => unknown) => unknown): () => void {
+  const own = store as Record<string, StateWrite>;
+  for (const name of WRITES) {
+    const real = own[name]!;
+    own[name] = (id, ...rest) => each(id, () => real.call(store, id, ...rest));
+  }
+  return () => { for (const name of WRITES) delete own[name]; };
+}
+
 /**
  * An autobiographical strategy whose process "stops" just after an unfold
  * writes its summaries: from then on, no write to the strategy's summaries,
@@ -118,21 +132,12 @@ function stoppingAfterSummaries(): { strategy: AutobiographicalStrategy; stopped
   self.unfold = function (this: typeof self, seeds, sourcesOf) {
     if (!patched) {
       patched = true;
-      const store = this.store;
-      const states = new Set([this.summariesStateId, this.chunksStateId, this.mergeQueueStateId]);
-      for (const name of ['setStateJson', 'appendToStateJson', 'editStateItem']) {
-        const write = store[name]!;
-        Object.defineProperty(store, name, {
-          configurable: true,
-          writable: true,
-          value: function (id: string, ...rest: unknown[]) {
-            if (stopped && states.has(id)) return undefined;
-            const result = write.call(store, id, ...rest);
-            if (unfolding && name === 'setStateJson' && id === self.summariesStateId) stopped = true;
-            return result;
-          },
-        });
-      }
+      const after = new Set([this.chunksStateId, this.mergeQueueStateId]);
+      throughEach(this.store, (id, write) => {
+        // The first write past an unfold's summaries is where it stopped.
+        if (unfolding && after.has(id)) stopped = true;
+        return stopped && (after.has(id) || id === self.summariesStateId) ? undefined : write();
+      });
     }
     unfolding = true;
     try {
@@ -251,7 +256,7 @@ describe('a half-written unfold', () => {
   // store, or the records changed in memory and not in the store), and
   // windowLost stopped before its rebuild, so the chunks still held the row.
   it('a retraction whose state write throws leaves memory as the store holds it, and the chunks rebuilt over the window', async () => {
-    for (const [label, failing] of [['the summaries', 0], ['the chunk records', 1]] as const) {
+    for (const [label, failing] of [['the summaries', 'summariesStateId'], ['the chunk records', 'chunksStateId']] as const) {
       const path = freshPath();
       const strategy = new AutobiographicalStrategy(FOLDING);
       const cm = await ContextManager.open({ path, namespace: 'agent', strategy, membrane: mockMembrane() });
@@ -267,19 +272,16 @@ describe('a half-written unfold', () => {
       const state = internals(strategy);
       assert.ok(state.summaries.some((s) => s.level === 1 && s.sourceIds.includes(row)), `${label}: premise: the row is folded`);
 
-      const store = cm.getStore() as unknown as { setStateJson: StateWrite; getStateJson: (id: string) => unknown };
-      const real = store.setStateJson;
-      const states = [state.summariesStateId, state.chunksStateId];
-      let writes = 0;
-      store.setStateJson = function (this: unknown, id: string, ...rest: unknown[]) {
-        if (states.includes(id) && writes++ === failing) throw new Error(`zz the store refused the write of ${id}`);
-        return real.call(this, id, ...rest);
-      };
+      const store = cm.getStore() as unknown as { getStateJson: (id: string) => unknown };
+      const undo = throughEach(store, (id, write) => {
+        if (id === state[failing]) throw new Error(`zz the store refused the write of ${id}`);
+        return write();
+      });
       let lines: string[];
       try {
         lines = await linesDuring(async () => { cm.retractRows([row], { undone: true }); });
       } finally {
-        delete (store as { setStateJson?: unknown }).setStateJson;
+        undo();
       }
       assert.ok(lines.some((line) => line.includes('Strategy onRetracted failed') && line.includes('zz the store refused')), `${label}: premise: ${lines.join('\n')}`);
       const ofStore = (id: string) => ((store.getStateJson(id) as Array<{ id: string }> | null) ?? []);
@@ -379,19 +381,20 @@ describe('a half-written unfold', () => {
       store.setStateJson(state.mergeQueueStateId, queued);
 
       const id = { summaries: state.summariesStateId, chunks: state.chunksStateId, queue: state.mergeQueueStateId }[failing];
-      const realWrite = store.setStateJson;
       const realRead = store.getStateJson;
       let threw = false;
       let readFails = false;
-      store.setStateJson = function (this: unknown, stateId: string, ...rest: unknown[]) {
-        const result = realWrite.call(this, stateId, ...rest);
-        if (stateId === id && !threw) {
+      const undo = throughEach(store, (stateId, write) => {
+        const result = write();
+        // The summaries' last write is the one that takes out the L1 over the row.
+        const landed = failing !== 'summaries' || (realRead.call(store, id) as SummaryEntry[]).every((s) => s.id !== covering.id);
+        if (stateId === id && !threw && landed) {
           threw = true;
           readFails = unreadable;
           throw new Error(`zz the write of ${stateId} landed, then threw`);
         }
         return result;
-      };
+      });
       store.getStateJson = function (this: unknown, stateId: string) {
         if (readFails && stateId === id) {
           readFails = false;
@@ -403,7 +406,7 @@ describe('a half-written unfold', () => {
       try {
         lines = await linesDuring(async () => { cm.retractRows([row], { undone: true }); });
       } finally {
-        delete (store as { setStateJson?: unknown }).setStateJson;
+        undo();
         delete (store as { getStateJson?: unknown }).getStateJson;
       }
       assert.ok(threw && lines.some((line) => line.includes('Strategy onRetracted failed') && line.includes('landed, then threw')), `${label}: premise: ${lines.join('\n')}`);
@@ -448,6 +451,7 @@ describe('a half-written unfold', () => {
     const covering = state.summaries.find((s) => s.level === 1 && s.sourceIds.includes(row));
     const second = state.summaries.find((s) => s.level === 1 && s !== covering && !s.sourceIds.includes(row));
     assert.ok(covering && second, 'premise: an L1 over the row and one beside it');
+    const beside = covering.sourceIds.find((id) => id !== row)!;
     const store = cm.getStore() as unknown as { setStateJson: StateWrite; getStateJson: (id: string) => unknown };
     // The kept L1's text holds a lone high half, in memory as the model
     // wrote it; the store holds U+FFFD there.
@@ -456,21 +460,33 @@ describe('a half-written unfold', () => {
     const ofStore = () => ((store.getStateJson(state.summariesStateId) as SummaryEntry[] | null) ?? []);
     assert.equal(ofStore().find((s) => s.id === second.id)?.content, 'memory a\uFFFDb', 'premise: the store keeps U+FFFD for the half');
 
-    const realWrite = store.setStateJson;
+    // A write refused outright first: the half doesn't make the store's list,
+    // which nothing changed, read as changed, so memory keeps the L1 too.
+    const refuse = throughEach(store, (stateId, write) => {
+      if (stateId === state.summariesStateId) throw new Error(`zz the store refused the write of ${stateId}`);
+      return write();
+    });
+    try {
+      await linesDuring(async () => { cm.retractRows([row], { undone: true }); });
+    } finally {
+      refuse();
+    }
+    assert.deepEqual(state.summaries.map((s) => s.id), ofStore().map((s) => s.id), 'the summaries in memory are the store\'s, the L1 among them');
+
     let threw = false;
-    store.setStateJson = function (this: unknown, stateId: string, ...rest: unknown[]) {
-      const result = realWrite.call(this, stateId, ...rest);
-      if (stateId === state.summariesStateId && !threw) {
+    const undo = throughEach(store, (stateId, write) => {
+      const result = write();
+      if (stateId === state.summariesStateId && !threw && ofStore().every((s) => s.id !== covering.id)) {
         threw = true;
         throw new Error(`zz the write of ${stateId} landed, then threw`);
       }
       return result;
-    };
+    });
     let lines: string[];
     try {
-      lines = await linesDuring(async () => { cm.retractRows([row], { undone: true }); });
+      lines = await linesDuring(async () => { cm.retractRows([beside], { undone: true }); });
     } finally {
-      delete (store as { setStateJson?: unknown }).setStateJson;
+      undo();
     }
     assert.ok(threw && lines.some((line) => line.includes('Strategy onRetracted failed') && line.includes('landed, then threw')), `premise: ${lines.join('\n')}`);
     assert.ok(ofStore().every((s) => s.id !== covering.id), "premise: the store's summaries dropped the L1");
@@ -500,16 +516,15 @@ describe('a half-written unfold', () => {
     const second = state.summaries.find((s) => s.level === 1 && s !== covering && !s.sourceIds.includes(row));
     assert.ok(covering && second, 'premise: an L1 over the row and one beside it');
     const store = cm.getStore() as unknown as { setStateJson: StateWrite; getStateJson: (id: string) => unknown };
-    const realWrite = store.setStateJson;
     const realRead = store.getStateJson;
     let readFails = false;
-    store.setStateJson = function (this: unknown, stateId: string, ...rest: unknown[]) {
+    const undo = throughEach(store, (stateId, write) => {
       if (stateId === state.summariesStateId) {
         readFails = true;
         throw new Error(`zz the store refused the write of ${stateId}`);
       }
-      return realWrite.call(this, stateId, ...rest);
-    };
+      return write();
+    });
     store.getStateJson = function (this: unknown, stateId: string) {
       if (readFails && stateId === state.summariesStateId) {
         readFails = false;
@@ -521,7 +536,7 @@ describe('a half-written unfold', () => {
     try {
       lines = await linesDuring(async () => { cm.retractRows([row], { undone: true }); });
     } finally {
-      delete (store as { setStateJson?: unknown }).setStateJson;
+      undo();
       delete (store as { getStateJson?: unknown }).getStateJson;
     }
     assert.ok(lines.some((line) => line.includes('Strategy onRetracted failed') && line.includes('zz the store refused')), `premise: ${lines.join('\n')}`);
@@ -574,4 +589,165 @@ describe('a half-written unfold', () => {
       open.close();
     }
   });
+
+  /** A closed store of `count` presented rows, folded as far as they go, and the rows' ids. */
+  async function foldedStore(count: number): Promise<{ path: string; ids: MessageId[] }> {
+    const path = freshPath();
+    const cm = await ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+    cm.presentRows([]);
+    const ids: MessageId[] = [];
+    for (let i = 0; i < count; i++) {
+      ids.push(cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ` + 'word '.repeat(60))]));
+      cm.presentRows([ids[i]!]);
+    }
+    await drain(cm);
+    cm.close();
+    return { path, ids };
+  }
+
+  it('a retraction adds to the log what it changes, not the whole list of summaries', async () => {
+    const { path, ids } = await foldedStore(300);
+    const strategy = new AutobiographicalStrategy(FOLDING);
+    const cm = await ContextManager.open({ path, namespace: 'agent', strategy, membrane: mockMembrane() });
+    assert.ok(internals(strategy).summaries.some((s) => s.level === 1 && s.sourceIds.includes(ids[4]!)), 'premise: the row is folded');
+    const listed = JSON.stringify(internals(strategy).summaries).length;
+    const logSize = () => { cm.getStore().sync(); return statSync(join(path, 'records.log')).size; };
+    const before = logSize();
+    await linesDuring(async () => { cm.retractRows([ids[4]!]); });
+    const grew = logSize() - before;
+    assert.ok(grew < listed / 4, `the log grew by ${grew} bytes, for summaries of ${listed}`);
+    cm.close();
+  });
+
+  const LISTS = ['summaries', 'chunks', 'mergeQueue'].map((name) => `agent/autobio:${name}`);
+
+  it('a retraction writes no chunk record over its neighbour where a stored one was left out', async () => {
+    const { path, ids } = await foldedStore(24);
+    const store = JsStore.openOrCreate({ path });
+    const read = () => store.getStateJson(LISTS[1]!) as Internals['chunkRecords'];
+    const addUnreadable = () => store.setStateJson(LISTS[1]!, [{ note: 'no id, no rows' }, ...read()]);
+    addUnreadable();
+    const strategy = new AutobiographicalStrategy(FOLDING);
+    const held = () => JSON.parse(JSON.stringify(internals(strategy).chunkRecords)) as Internals['chunkRecords'];
+    await linesDuring(async () => {
+      const cm = await ContextManager.open({ store, namespace: 'agent', strategy, membrane: mockMembrane() });
+      assert.deepEqual(held(), read().slice(1), 'premise: the load left it out');
+      for (const [row, by] of [[ids[4]!, 'the load'], [ids[12]!, 'the compare']] as const) {
+        assert.ok(held().some((r) => r.sourceIds.includes(row)), `${by}: premise: a record over the row`);
+        cm.retractRows([row]);
+        assert.ok(held().every((r) => !r.sourceIds.includes(row)), `${by}: no record holds the row`);
+        assert.deepEqual(read(), held(), `left out by ${by}: the store holds the records memory does`);
+        addUnreadable();
+      }
+      const before = held();
+      const undo = throughEach(store, (id, write) => {
+        if (id === LISTS[1]) throw new Error('zz the store refused the chunk records');
+        return write();
+      });
+      assert.ok(before.some((r) => r.sourceIds.includes(ids[8]!)), 'premise: a record over the row');
+      cm.retractRows([ids[8]!]);
+      undo();
+      assert.deepEqual(held(), before, 'a refused write leaves memory as the store loads');
+      cm.close();
+    });
+    store.close();
+  });
+
+  it('a retraction in which any one write throws, refused or landed, is finished by the next one', async () => {
+    const { path, ids } = await foldedStore(60);
+    const throwingAt = async (at: number, lands: boolean) => {
+      const copy = freshPath();
+      cpSync(path, copy, { recursive: true });
+      let made = 0;
+      await linesDuring(async () => {
+        const cm = await ContextManager.open({ path: copy, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+        const undo = throughEach(cm.getStore(), (id, write) => {
+          if (!LISTS.includes(id) || made++ !== at) return write();
+          if (lands) write();
+          throw new Error(`zz write ${at} threw`);
+        });
+        cm.retractRows([ids[4]!]);
+        undo();
+        cm.retractRows([ids[40]!]);
+        cm.close();
+      });
+      return { made, lists: await openedLists(copy) };
+    };
+    const whole = await throwingAt(Infinity, false);
+    assert.ok(whole.made >= 4, `premise: the let-go is several writes: ${whole.made}`);
+    for (let at = 0; at < whole.made; at++) {
+      for (const lands of [false, true]) {
+        const { made, lists } = await throwingAt(at, lands);
+        assert.equal(made, at + 1, 'premise: the writes after it are not made');
+        assert.deepEqual(lists, whole.lists, `write ${at} of ${whole.made} ${lands ? 'landed, then threw' : 'was refused'}`);
+      }
+    }
+  });
+
+  /** What opening the store leaves in its summaries and chunk records. */
+  async function openedLists(path: string) {
+    let cm!: ContextManager;
+    await linesDuring(async () => {
+      cm = await ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+    });
+    const [summaries, records] = LISTS.map((id) => cm.getStore().getStateJson(id)) as [SummaryEntry[], Internals['chunkRecords']];
+    cm.close();
+    return {
+      summaries: summaries.map((s) => ({ id: s.id, parent: s.parentId ?? s.mergedInto ?? null, sourceIds: s.sourceIds })),
+      records: records.map((r) => ({ id: r.id, sourceIds: r.sourceIds, summaryId: r.summaryId ?? null })),
+    };
+  }
+
+  for (const demotes of [false, true]) {
+    it(`${demotes ? "an open's demote" : 'a retraction'} stopped after any one of its writes is finished by the next open`, async () => {
+      const { path, ids } = await foldedStore(60);
+      const row = ids[4]!;
+      if (demotes) {
+        // As above: the next folding open finds the L1 over the row's old place non-contiguous.
+        const plain = await ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() });
+        plain.retractRows([row], { undone: true });
+        plain.presentRows([row]);
+        plain.close();
+      }
+      const stoppedAfter = async (writes: number) => {
+        const copy = freshPath();
+        cpSync(path, copy, { recursive: true });
+        const store = JsStore.openOrCreate({ path: copy });
+        const open = () => ContextManager.open({ store, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane: mockMembrane() });
+        let made = 0;
+        let stopped = false;
+        await linesDuring(async () => {
+          let cm = demotes ? undefined : await open();
+          const undo = throughEach(store, (id, write) => {
+            const counts = LISTS.includes(id);
+            stopped ||= counts && made === writes;
+            if (stopped) return undefined;
+            if (counts) made++;
+            return write();
+          });
+          if (cm) cm.retractRows([row]);
+          else cm = await open();
+          cm.close();
+          undo();
+        });
+        store.close();
+        const lists = await openedLists(copy);
+        assert.deepEqual(await openedLists(copy), lists, `stopped after ${writes}: the open after has nothing left to repair`);
+        return { made, lists };
+      };
+
+      const whole = await stoppedAfter(Infinity);
+      assert.ok(whole.made >= 4, `premise: the let-go is several writes: ${whole.made}`);
+      const { summaries, records } = whole.lists;
+      assert.ok([...summaries, ...records].every((entry) => !entry.sourceIds.includes(row)), 'nothing covers the row');
+      for (const { id, summaryId, sourceIds } of records) {
+        if (summaryId) assert.deepEqual(summaries.find((s) => s.id === summaryId)?.sourceIds, sourceIds, `${id} and its summary cover the same rows`);
+      }
+      for (let writes = 0; writes < whole.made; writes++) {
+        const { made, lists } = await stoppedAfter(writes);
+        assert.equal(made, writes, 'premise: it stopped there');
+        assert.deepEqual(lists, whole.lists, `stopped after write ${writes} of ${whole.made}`);
+      }
+    });
+  }
 });
