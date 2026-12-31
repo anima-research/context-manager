@@ -220,8 +220,8 @@ it('generator reports compiler diagnostics and source inspection errors distinct
     mkdirSync(join(root, 'src/product.ts'));
     const inspection = capture(root);
     assert.notEqual(inspection.status, 0);
-    assert.match(inspection.stderr, /Unable to inspect source path.*EISDIR/);
-    assert.ok(inspection.stderr.includes(JSON.stringify(join(root, 'src/product.ts'))));
+    const quoted = JSON.stringify(join(root, 'src/product.ts'));
+    assert.ok(inspection.stderr.includes(`Unable to inspect source path ${quoted}: EISDIR`));
     assert.match(inspection.stderr, /Check source-path type, permissions and readability/);
   });
 });

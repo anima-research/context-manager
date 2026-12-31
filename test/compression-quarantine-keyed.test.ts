@@ -65,17 +65,17 @@ function selection(strategy: Probe, key?: string): CompressionQuarantineReleaseS
   assert.ok(record?.generation);
   return { key: record.key, expectedGeneration: record.generation, expectedBinding: view.binding };
 }
-function bytes(path: string): [string, string][] {
+function bytes(path: string, read: (p: string) => Buffer = readFileSync, platform = process.platform): [string, string][] {
   return readdirSync(path, { withFileTypes: true }).flatMap((entry): [string, string][] => {
     const p = join(path, entry.name);
-    if (entry.isDirectory()) return bytes(p);
+    if (entry.isDirectory()) return bytes(p, read, platform);
     let contents: Buffer;
     try {
-      contents = readFileSync(p);
+      contents = read(p);
     } catch (error) {
-      // The native store can hold an empty LOCK open exclusively on Windows.
+      // On Windows a byte-range lock on the empty LOCK can block reads with EBUSY while stat still works.
       // Keep its path and exact empty digest. Never ignore a nonempty file.
-      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EBUSY'
+      if (platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EBUSY'
           || entry.name !== 'LOCK' || !entry.isFile() || statSync(p).size !== 0) throw error;
       contents = Buffer.alloc(0);
     }
@@ -91,6 +91,24 @@ it('includes an empty LOCK in the snapshot and detects new bytes and removal', (
   assert.deepEqual(bytes(root), [[lock, createHash('sha256').update('changed').digest('hex')]]);
   rmSync(lock);
   assert.deepEqual(bytes(root), []);
+});
+it('only treats a busy LOCK as empty on Windows when it has zero bytes', () => {
+  const root = mkdtempSync(join(dir, 'snapshot-'));
+  const nested = mkdtempSync(join(root, 'store-'));
+  const lock = join(nested, 'LOCK');
+  const busy = Object.assign(new Error('busy'), { code: 'EBUSY' });
+  const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+  const unreadable = () => { throw busy; };
+  writeFileSync(lock, '');
+  assert.deepEqual(bytes(root, unreadable, 'win32'), [[lock, createHash('sha256').update('').digest('hex')]]);
+  assert.throws(() => bytes(root, () => { throw denied; }, 'win32'), (error) => error === denied);
+  assert.throws(() => bytes(root, unreadable, 'linux'), (error) => error === busy);
+  assert.throws(() => bytes(root, unreadable, 'darwin'), (error) => error === busy);
+  writeFileSync(lock, 'changed');
+  assert.throws(() => bytes(root, unreadable, 'win32'), (error) => error === busy);
+  rmSync(lock);
+  writeFileSync(join(nested, 'other'), '');
+  assert.throws(() => bytes(root, unreadable, 'win32'), (error) => error === busy);
 });
 
 async function fixture(t: TestContext, name: string) {
