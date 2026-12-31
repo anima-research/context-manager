@@ -142,7 +142,7 @@ describe('messages whose content stays in the store', () => {
   });
 
   it('a message looked up is its own: changing it changes no other and nothing sent', async () => {
-    placeItems();
+    const seen = placeItems();
     const manager = await filled(12, undefined, () => ({ tags: ['same'] }));
     const [first, second] = all(manager);
     assert.ok(factsOf(first!), 'premise: light');
@@ -153,6 +153,12 @@ describe('messages whose content stays in the store', () => {
     assert.deepEqual([first!.content, first!.metadata, second!.metadata], [text('line 0'), { tags: ['same'] }, { tags: ['same'] }]);
     (first!.metadata!.tags as string[]).push('shared');
     assert.deepEqual(second!.metadata, { tags: ['same'] }, 'no two messages share a value');
+    seen.read.length = 0;
+    const third = manager.getMessage(all(manager)[2]!.id)!;
+    assert.deepEqual(seen.read, [], 'a lookup reads no content');
+    assert.deepEqual(third, { ...all(manager)[2]! });
+    third.metadata = undefined;
+    assert.equal(third.metadata, undefined);
     await manager.close();
   });
 

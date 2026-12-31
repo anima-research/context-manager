@@ -1180,6 +1180,11 @@ export class MessageStore {
       return null;
     }
 
+    if (this.cacheIsCurrent()) {
+      const listed = this.allCache!.internals[index];
+      if (listed instanceof LightMessage) return listed.toOwn();
+    }
+
     const internal = this.getInternal(index);
     if (!internal) {
       return null;
