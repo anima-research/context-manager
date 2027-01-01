@@ -14,8 +14,9 @@
  * request's images itself and compares them with the strategy's
  * `imageCeilings()`.
  *
- * `PassthroughStrategy` has no limits of its own: it keeps the images it sends
- * within the default ceilings, counted the same way.
+ * `PassthroughStrategy` has no smaller limits: it keeps the images it sends
+ * within its ceilings, counted the same way, and replaces them in batches
+ * (see withinImageCeilings there).
  */
 
 /**

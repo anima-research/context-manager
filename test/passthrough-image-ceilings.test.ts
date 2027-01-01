@@ -1,7 +1,7 @@
 /**
  * PassthroughStrategy keeps the images it sends within the image ceilings
- * (#379): 500 images and 24 MiB of inline payload, newest message first, the
- * rest sent as the placeholder, and priced as it.
+ * (#379), by default 500 images and 24 MiB of inline payload: past one, the
+ * oldest are sent as the placeholder, in batches, and priced as it.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AnthropicXmlFormatter, NativeFormatter } from '@animalabs/membrane';
 import type { ContentBlock } from '@animalabs/membrane';
-import { AutobiographicalStrategy, ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, type ContextStrategy } from '../src/index.js';
+import { AutobiographicalStrategy, ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, type ContextStrategy, type PassthroughOptions } from '../src/index.js';
 import { defaultTokenEstimator } from '../src/message-store.js';
 import { imagesIn, inlineImageBytes, replaceLiveImages } from '../src/inline-images.js';
 
@@ -19,6 +19,7 @@ const PLACEHOLDER = '[image not shown: this context keeps only some images]';
 const OPEN = { maxTokens: 100_000_000, reserveForResponse: 0 };
 
 const text = (t: string): ContentBlock => ({ type: 'text', text: t });
+/** `bytes` a multiple of 4: the store encodes base64 anew, whole. */
 const image = (bytes = 4): ContentBlock =>
   ({ type: 'image', source: { type: 'base64', data: 'A'.repeat(bytes), mediaType: 'image/png' } }) as ContentBlock;
 
@@ -41,21 +42,124 @@ async function withManager(run: (cm: ContextManager) => Promise<void>, strategy:
 
 describe('PassthroughStrategy keeps its images within the image ceilings', () => {
   it('reports the ceilings it applies', () => {
+    const ceilings = (options?: PassthroughOptions) => Object.values(new PassthroughStrategy(options).imageCeilings());
     assert.deepEqual(new PassthroughStrategy().imageCeilings(), { imageCeiling: 500, imageByteCeiling: 24 * MiB });
+    assert.deepEqual(ceilings({ imageCeiling: 20 }), [20, 24 * MiB]);
+    assert.deepEqual(ceilings({ imageByteCeiling: 1000.5 }), [500, 1000]);
+    assert.deepEqual(ceilings({ imageCeiling: 0, imageByteCeiling: 0 }), [0, 0], 'none');
+    assert.deepEqual(ceilings({ imageCeiling: -1, imageByteCeiling: NaN }), [500, 24 * MiB], 'as the other strategies read a malformed one');
   });
 
-  it('sends the newest 500 images and placeholders for the rest, and leaves the store as it was', async () => {
+  it('applies the ceilings it is given, and with both at 0 sends every image', async () => {
+    const images = [image(12), image(12), image(12)];
+    for (const [options, expected] of [
+      [{ imageCeiling: 2 }, '..I'], [{ imageByteCeiling: 32 }, '.II'],
+      [{ imageCeiling: 0, imageByteCeiling: 32 }, '.II'], [{ imageCeiling: 2, imageByteCeiling: 0 }, '..I'],
+    ] as const) {
+      await withManager(async (cm) => {
+        for (const i of images) cm.addMessage('User', [i]);
+        assert.equal(pattern((await cm.compile(OPEN)).messages), expected, JSON.stringify(options));
+      }, new PassthroughStrategy(options));
+    }
     await withManager(async (cm) => {
-      for (let i = 0; i < 500; i++) cm.addMessage('User', [image(), text(`img-${i}`)]);
-      assert.equal(pattern((await cm.compile(OPEN)).messages), 'I'.repeat(500), 'every image up to the ceiling');
-      for (let i = 500; i < 503; i++) cm.addMessage('User', [image(), text(`img-${i}`)]);
+      for (let i = 0; i < 501; i++) cm.addMessage('User', [image(i < 2 ? 13 * MiB : 4)]);
+      assert.equal(pattern((await cm.compile(OPEN)).messages), 'I'.repeat(501));
+    }, new PassthroughStrategy({ imageCeiling: 0, imageByteCeiling: 0 }));
+  });
+
+  it('sends up to 500 images, trims the oldest to 400 past that, and leaves the store as it was', async () => {
+    await withManager(async (cm) => {
+      const addTo = (n: number) => {
+        for (let i = cm.getAllMessages().length; i < n; i++) cm.addMessage('User', [image(), text(`img-${i}`)]);
+      };
+      const sent = async () => pattern((await cm.compile(OPEN)).messages);
+      addTo(500);
+      assert.equal(await sent(), 'I'.repeat(500), 'every image up to the ceiling');
+      addTo(501);
       const before = JSON.stringify(cm.getAllMessages());
       const { messages } = await cm.compile(OPEN);
-      assert.equal(pattern(messages), '...' + 'I'.repeat(500));
+      assert.equal(pattern(messages), '.'.repeat(101) + 'I'.repeat(400));
       assert.deepEqual(messages[0]!.content.map((b) => (b as { text?: string }).text), [PLACEHOLDER, 'img-0']);
       assert.equal(JSON.stringify(cm.getAllMessages()), before);
-      assert.equal(imagesOf(cm.getAllMessages()).length, 503);
+      assert.equal(imagesOf(cm.getAllMessages()).length, 501);
+      addTo(601);
+      assert.equal(await sent(), '.'.repeat(101) + 'I'.repeat(500), 'the same cut until the ceiling is passed again');
+      addTo(602);
+      assert.equal(await sent(), '.'.repeat(202) + 'I'.repeat(400));
     });
+  });
+
+  // What a provider's prompt cache and a model that binds its thinking see: how far a request repeats the one before it.
+  for (const [name, options, size, trims] of [
+    ['the image ceiling', { imageCeiling: 20 }, 4, [21, 26, 31, 36]],
+    ['the byte ceiling', { imageByteCeiling: 1600 }, 100, [17, 22, 27, 32, 37]],
+  ] as const) {
+    it(`held at ${name}, a request only adds to the one before it, but for a trim every fifth image`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'cm-passthrough-images-'));
+      const open = () => ContextManager.open({ path: join(dir, 'store'), strategy: new PassthroughStrategy(options) });
+      let cm = await open();
+      try {
+        const changedAt: number[] = [];
+        let last: string[] = [];
+        let replaced = 0;
+        for (let turn = 1; turn <= 40; turn++) {
+          cm.addMessage('User', [image(size), text(`shot ${turn}`)]);
+          const { messages } = await cm.compile(OPEN);
+          const now = messages.map((m) => JSON.stringify(m.content));
+          if (last.some((m, i) => m !== now[i])) changedAt.push(turn);
+          const sent = pattern(messages).replaceAll('-', '');
+          assert.match(sent, /^\.*I+$/, 'the newest images, and none older');
+          assert.ok(sent.indexOf('I') >= replaced, 'an image once replaced stays so');
+          replaced = sent.indexOf('I');
+          cm.addMessage('Claude', [text(`seen ${turn}`)]);
+          last = [...now, JSON.stringify([text(`seen ${turn}`)])];
+          if (turn % 7 === 0) {
+            cm.close();
+            cm = await open();
+            const reopened = (await cm.compile(OPEN)).messages.map((m) => JSON.stringify(m.content));
+            assert.deepEqual(reopened, last, 'a restart gives the same cut');
+          }
+        }
+        assert.deepEqual(changedAt, trims);
+      } finally {
+        cm.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('does not send an image again that it replaced, when smaller ones follow', async () => {
+    await withManager(async (cm) => {
+      const sent: string[] = [];
+      for (const size of [4, 20, 4, 1]) {
+        cm.addMessage('User', [image(size * 100)]);
+        sent.push(pattern((await cm.compile(OPEN)).messages));
+      }
+      assert.deepEqual(sent, ['I', 'II', '..I', '..II']);
+    }, new PassthroughStrategy({ imageByteCeiling: 2400 }));
+  });
+
+  it('replaces an image larger than the whole byte ceiling, and keeps the others', async () => {
+    await withManager(async (cm) => {
+      const sent: string[] = [];
+      for (const size of [80, 104, 20, 104]) {
+        cm.addMessage('User', [image(size)]);
+        sent.push(pattern((await cm.compile(OPEN)).messages));
+      }
+      assert.deepEqual(sent, ['I', 'I.', 'I.I', 'I.I.']);
+    }, new PassthroughStrategy({ imageByteCeiling: 100 }));
+  });
+
+  it('replaces the newest message\'s own images only as far as the ceiling asks', async () => {
+    for (const [held, kept] of [[9, 9], [10, 10], [12, 10]] as const) {
+      await withManager(async (cm) => {
+        for (let i = 0; i < 3; i++) cm.addMessage('User', [image()]);
+        cm.addMessage('User', Array.from({ length: held }, () => image()));
+        const { messages } = await cm.compile(OPEN);
+        assert.equal(pattern(messages).slice(0, 3), '...');
+        assert.deepEqual(messages[3]!.content.map((b) => b.type), [...Array(held - kept).fill('text'), ...Array(kept).fill('image')]);
+      }, new PassthroughStrategy({ imageCeiling: 10 }));
+    }
   });
 
   it('sends the newest images that fit in 24 MiB of base64', async () => {
@@ -87,18 +191,18 @@ describe('PassthroughStrategy keeps its images within the image ceilings', () =>
     });
   });
 
-  it('replaces only the images past the ceiling in a message that holds more, a generated image counted too', async () => {
+  it('replaces only the oldest images of a message the cut falls in, a generated image counted too', async () => {
     await withManager(async (cm) => {
       const generated = { type: 'generated_image', data: 'AAAA', mimeType: 'image/png' } as unknown as ContentBlock;
       cm.addMessage('Claude', [generated, text('older')]);
       cm.addMessage('User', [generated, image(), text('split')]);
-      cm.addMessage('User', Array.from({ length: 499 }, () => image()));
+      cm.addMessage('User', Array.from({ length: 3 }, () => image()));
       const { messages } = await cm.compile(OPEN);
       assert.deepEqual(messages[0]!.content, [text(PLACEHOLDER), text('older')]);
-      assert.deepEqual(messages[1]!.content.map((b) => b.type), ['generated_image', 'text', 'text']);
-      assert.deepEqual(messages[1]!.content.slice(1), [text(PLACEHOLDER), text('split')]);
-      assert.equal(imagesOf(messages).length, 500);
-    });
+      assert.deepEqual(messages[1]!.content.map((b) => b.type), ['text', 'image', 'text']);
+      assert.deepEqual(messages[1]!.content[0], text(PLACEHOLDER));
+      assert.equal(imagesOf(messages).length, 4);
+    }, new PassthroughStrategy({ imageCeiling: 5 }));
   });
 
   it('prices the placeholder, not the image, whether every message fits or only the newest do', async () => {
@@ -106,12 +210,12 @@ describe('PassthroughStrategy keeps its images within the image ceilings', () =>
       for (let i = 0; i < 600; i++) cm.addMessage('User', [image()]);
       // As the store prices them: an image at 1,600, so 960,000 as stored.
       const placeholder = defaultTokenEstimator(PLACEHOLDER);
-      const live = 500 * 1600;
-      const all = live + 100 * placeholder;
+      const live = 499 * 1600;
+      const all = live + 101 * placeholder;
       const compiled = async (maxTokens: number) => pattern((await cm.compile({ maxTokens, reserveForResponse: 0 })).messages);
-      assert.equal(await compiled(all), '.'.repeat(100) + 'I'.repeat(500), 'select: all fit exactly');
-      assert.equal(await compiled(all - 1), '.'.repeat(99) + 'I'.repeat(500), 'selectFromEnd: one token less leaves out one message');
-      assert.equal(await compiled(live + 3 * placeholder), '...' + 'I'.repeat(500));
+      assert.equal(await compiled(all), '.'.repeat(101) + 'I'.repeat(499), 'select: all fit exactly');
+      assert.equal(await compiled(all - 1), '.'.repeat(100) + 'I'.repeat(499), 'selectFromEnd: one token less leaves out one message');
+      assert.equal(await compiled(live + 3 * placeholder), '...' + 'I'.repeat(499));
     });
   });
 });
@@ -126,19 +230,26 @@ describe('a tool result membrane split around its images still sends the images 
     ({ type: 'image', source: { type: 'base64', data: `iVBORw0KGgo${id}`.padEnd(32, 'A'), mediaType: 'image/png' } }) as ContentBlock;
   const open = '<result>\n<tool_name>shot</tool_name>\n<stdout>\n';
   const close = '\n</stdout>\n</result>\n';
-  /** Three calls and their results: one of `said` and the images, between two of text. */
-  const round = (key: string, said: string, images: ContentBlock[]): ContentBlock[] => {
-    const head = `<function_results>\n${open}plain${close}${open}${said}`;
-    const rawXml = `${head}${close}${open}tail${close}</function_results>`;
-    const result = (id: string, content: ContentBlock[], at?: number) =>
-      ({ type: 'tool_result', toolUseId: key + id, toolName: 'shot', content, rawXml, ...(at && { rawXmlImagesAt: at }) }) as ContentBlock;
-    return [
-      ...['a', 'b', 'c'].map((id) => ({ type: 'tool_use', id: key + id, name: 'shot', input: {} }) as ContentBlock),
-      result('a', [text('plain')]),
-      result('b', [...(said ? [text(said)] : []), ...images], head.length),
-      result('c', [text('tail')]),
-    ];
+  const IDS = ['a', 'b', 'c'];
+  const calls = (key: string): ContentBlock[] =>
+    IDS.map((id) => ({ type: 'tool_use', id: key + id, name: 'shot', input: {} }) as ContentBlock);
+  /** Three results in one text, the one at `place` of `said` and the images, the others of text. */
+  const results = (key: string, said: string, images: ContentBlock[], place = 1): ContentBlock[] => {
+    const says = IDS.map((id, k) => k === place ? said : `plain ${id}`);
+    const head = `<function_results>\n${says.slice(0, place).map((t) => open + t + close).join('')}${open}${said}`;
+    const rawXml = `${head}${close}${says.slice(place + 1).map((t) => open + t + close).join('')}</function_results>`;
+    return IDS.map((id, k) => ({
+      type: 'tool_result', toolUseId: key + id, toolName: 'shot', rawXml,
+      content: k === place ? [...(said ? [text(said)] : []), ...images] : [text(says[k]!)],
+      ...(k === place && { rawXmlImagesAt: head.length }),
+    }) as ContentBlock);
   };
+  const round = (key: string, said: string, images: ContentBlock[]): ContentBlock[] => [...calls(key), ...results(key, said, images)];
+  /** The text of a round as it should be sent, `lines` being what its split result says. */
+  const expectedRound = (lines: string, place = 1): string =>
+    `<function_results>\n${IDS.map((id, k) => open + (k === place ? lines : `plain ${id}`) + close).join('')}</function_results>`
+      // The formatter trims the newline a turn would end with, before the images.
+      .replace('\n<image>', '<image>');
   /** The compiled request in each format: the ids of the images sent, and the XML text with <image> where one goes. */
   const sent = async (cm: ContextManager) => {
     const { messages } = await cm.compile(OPEN);
@@ -152,58 +263,69 @@ describe('a tool result membrane split around its images still sends the images 
   const occurrences = (whole: string, part: string) => whole.split(part).length - 1;
 
   it('past the ceiling: some of its images, all of them, or none, in both formats', async () => {
-    for (const [newer, kept] of [[497, ['a1', 'a2', 'a3']], [498, ['a1', 'a2']], [499, ['a1']], [500, []]] as const) {
+    for (const [ceiling, newer, kept] of [[5, 2, ['a1', 'a2', 'a3']], [2, 0, ['a2', 'a3']], [5, 3, ['a3']], [5, 4, []]] as const) {
       for (const said of ['', 'three shots']) {
         await withManager(async (cm) => {
           cm.addMessage('User', [text('go')]);
           const stored = round('r', said, [png('a1'), png('a2'), png('a3')]);
           cm.addMessage('Claude', stored);
-          cm.addMessage('User', Array.from({ length: newer }, () => png('z0')));
+          if (newer > 0) cm.addMessage('User', Array.from({ length: newer }, () => png('z0')));
           const { messages, xml, native, xmlText } = await sent(cm);
-          assert.equal(imagesOf(messages).length, Math.min(newer + 3, 500));
+          assert.equal(imagesOf(messages).length, kept.length + newer);
           assert.deepEqual(xml, kept);
           assert.deepEqual(native, kept);
           const lines = [...(said ? [said] : []), ...Array(3 - kept.length).fill(PLACEHOLDER)].join('\n');
-          const expected = `<function_results>\n${open}plain${close}${open}${lines}${'<image>'.repeat(kept.length)}${close}${open}tail${close}</function_results>`;
-          // The formatter trims the newline a turn would end with, before the images.
-          assert.ok(xmlText.includes(expected.replace('\n<image>', '<image>')), xmlText.slice(0, 1000));
+          assert.ok(xmlText.includes(expectedRound(lines + '<image>'.repeat(kept.length))), xmlText.slice(0, 1000));
           assert.equal(occurrences(xmlText, '<function_results>'), 1, 'the results replay once');
           if (kept.length === 3) assert.deepEqual(messages.slice(1, -1).flatMap((m) => m.content), stored, 'and one that loses no image replays as stored');
-        });
+        }, new PassthroughStrategy({ imageCeiling: ceiling }));
       }
     }
   });
 
-  it('a round that reads the same keeps its own text and images, under each strategy', async () => {
-    const limits = { maxLiveImages: 1 };
-    for (const strategy of [new PassthroughStrategy(), new WindowedPassthroughStrategy(limits), new AutobiographicalStrategy(limits),
-      new AutobiographicalStrategy({ ...limits, adaptiveResolution: true })]) {
-      await withManager(async (cm) => {
-        const passthrough = strategy instanceof PassthroughStrategy;
-        cm.addMessage('User', [text('go')]);
-        cm.addMessage('Claude', [...round('r', '', [png('a1')]), ...round('s', '', [png('b1'), png('b2')])]);
-        if (passthrough) cm.addMessage('User', Array.from({ length: 499 }, () => png('z0')));
-        const { xml, native, xmlText } = await sent(cm);
-        assert.deepEqual(native, ['a1'], strategy.name);
-        assert.deepEqual(xml, ['a1'], strategy.name);
-        assert.equal(occurrences(xmlText, PLACEHOLDER), 2, strategy.name);
-        assert.equal(occurrences(xmlText, '<function_results>'), 2, strategy.name);
-      }, strategy);
+  it('a round right beside one that reads the same keeps its own text and images, under each strategy', async () => {
+    const limits = { maxLiveImages: 3 };
+    for (const strategy of [() => new PassthroughStrategy({ imageCeiling: 3 }), () => new WindowedPassthroughStrategy(limits),
+      () => new AutobiographicalStrategy(limits), () => new AutobiographicalStrategy({ ...limits, adaptiveResolution: true })]) {
+      for (const place of [0, 1, 2]) {
+        const used = strategy();
+        await withManager(async (cm) => {
+          cm.addMessage('User', [text('go')]);
+          // Calls in one message and results in the next, so the rounds' results are one run.
+          cm.addMessage('Claude', [...calls('r'), ...calls('s')]);
+          cm.addMessage('User', [...results('r', 'shots', [png('a1'), png('a2')], place), ...results('s', 'shots', [png('b1'), png('b2')], place)]);
+          const { xml, native, xmlText } = await sent(cm);
+          // Passthrough replaces a message's first images, the live windows its last.
+          const first = used instanceof PassthroughStrategy;
+          const kept = first ? ['a2', 'b1', 'b2'] : ['a1', 'a2', 'b1'];
+          assert.deepEqual(native, kept, `${used.name}, split at ${place}`);
+          assert.deepEqual(xml, kept, `${used.name}, split at ${place}`);
+          const whole = expectedRound('shots<image><image>', place);
+          const edited = expectedRound(`shots\n${PLACEHOLDER}<image>`, place);
+          const two = first ? edited + whole : whole + edited;
+          assert.equal(xmlText.slice(xmlText.indexOf('<function_results>')).replaceAll('</function_results>\n', '</function_results>').slice(0, two.length), two, `${used.name}, split at ${place}`);
+          assert.equal(occurrences(xmlText, '<function_results>'), 2, `${used.name}, split at ${place}`);
+          assert.equal(occurrences(xmlText, PLACEHOLDER), 1, `${used.name}, split at ${place}`);
+        }, used);
+      }
     }
   });
 
+  it('releases the text where the results that share it are not whole rounds', () => {
+    const shared = [...results('r', 'shots', [png('a1')]), ...results('s', 'shots', [png('b1'), png('b2')])];
+    const strip = (content: ContentBlock[]) => replaceLiveImages(content, (i) => JSON.stringify(i).includes('b1'), PLACEHOLDER);
+    const carriesRaw = (content: ContentBlock[]) => content.map((b) => 'rawXml' in b);
+    assert.deepEqual(carriesRaw(strip(shared)), Array(6).fill(true));
+    assert.deepEqual(carriesRaw(strip(shared.slice(1))), Array(5).fill(false), 'a result short');
+    // Three and three, but with both splits in the first three: membrane would start its second block at the fourth.
+    const moved = [shared[1]!, shared[4]!, shared[0]!, shared[2]!, shared[3]!, shared[5]!];
+    assert.deepEqual(carriesRaw(strip(moved)), Array(6).fill(false), 'two splits in one round');
+  });
+
   it('releases the text where the offset is not at a split', () => {
-    const [split] = round('r', 'a shot', [png('a1'), png('a2')]).filter((b) => 'rawXmlImagesAt' in b);
+    const [split] = results('r', 'a shot', [png('a1'), png('a2')]).filter((b) => 'rawXmlImagesAt' in b);
     let asked = 0;
     const [out] = replaceLiveImages([{ ...split!, rawXmlImagesAt: 5 } as ContentBlock], () => asked++ === 0, PLACEHOLDER);
     assert.deepEqual(out, { type: 'tool_result', toolUseId: 'rb', toolName: 'shot', content: [text('a shot'), text(PLACEHOLDER), png('a2')], rawXmlImagesAt: 5 });
-  });
-
-  it('leaves another split result that reads the same as it was, right beside it', () => {
-    const [split] = round('r', '', [png('a1')]).filter((b) => 'rawXmlImagesAt' in b);
-    const beside = { ...split! };
-    let asked = 0;
-    const out = replaceLiveImages([split!, beside], () => asked++ === 0, PLACEHOLDER);
-    assert.equal(out[1], beside);
   });
 });

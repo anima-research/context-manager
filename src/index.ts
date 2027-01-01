@@ -30,6 +30,7 @@ export type { Diagnostics } from './diagnostics.js';
 
 // Strategies
 export { PassthroughStrategy } from './strategies/passthrough.js';
+export type { PassthroughOptions } from './strategies/passthrough.js';
 export { WindowedPassthroughStrategy } from './strategies/windowed-passthrough.js';
 export type { WindowedPassthroughOptions } from './strategies/windowed-passthrough.js';
 export { filterMessageStoreView, mergeMessageStoreViews } from './message-view.js';
