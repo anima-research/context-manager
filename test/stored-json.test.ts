@@ -148,8 +148,10 @@ describe("a lone half in what the strategy's own records store", () => {
     const ids = [0, 1].map((i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
     const internals = s as unknown as Internals;
     internals.pushSummary({ id: 'L1-zz', level: 1, sourceLevel: 0, sourceIds: ids, sourceRange: { first: ids[0]!, last: ids[1]! }, content: `memory a${HIGH}b`, tokens: 5, created: 0 } as SummaryEntry);
-    assert.equal(internals.summaries.find((e) => e.id === 'L1-zz')?.content, `memory a${HIGH}b`, 'the premise: memory keeps the half the model wrote');
-    internals.setMergedInto(internals.summaries.find((e) => e.id === 'L1-zz')!, 'L2-zz');
+    const minted = internals.summaries.find((e) => e.id === 'L1-zz')!;
+    assert.equal(minted.content, `memory a${FFFD}b`, 'memory takes the text as the store keeps it');
+    minted.content = `memory a${HIGH}b`; // so the mark's own write has a half to store
+    internals.setMergedInto(minted, 'L2-zz');
     const stored = manager.getStore().getStateJson(internals.summariesStateId) as SummaryEntry[];
     assert.deepEqual(stored.map((e) => [e.content, e.mergedInto]), [[`memory a${FFFD}b`, 'L2-zz']]);
     manager.close();
