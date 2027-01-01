@@ -51,9 +51,9 @@ const TRIM_TO = 0.8;
  * TRIM_TO. That message's own images are replaced only as far as the
  * ceilings themselves ask. The cut rests on the messages up to it alone, so
  * it's the same after a restart, and as messages are added it only moves
- * forward: an image once replaced stays so, unless a message before it is
- * edited or taken out of the window. An image larger than the whole
- * byte ceiling is always replaced, and not counted.
+ * forward: an image once replaced stays so. Only an edit or a removal of a
+ * message, older or newer, can bring one back. An image larger than the
+ * whole byte ceiling is always replaced, and not counted.
  *
  * A message that loses no image is returned as it is, and one that does as a
  * copy, so the store's own is untouched.

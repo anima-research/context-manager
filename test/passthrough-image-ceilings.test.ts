@@ -142,11 +142,11 @@ describe('PassthroughStrategy keeps its images within the image ceilings', () =>
   it('replaces an image larger than the whole byte ceiling, and keeps the others', async () => {
     await withManager(async (cm) => {
       const sent: string[] = [];
-      for (const size of [80, 104, 20, 104]) {
+      for (const size of [80, 104, 20, 104, 100]) {
         cm.addMessage('User', [image(size)]);
         sent.push(pattern((await cm.compile(OPEN)).messages));
       }
-      assert.deepEqual(sent, ['I', 'I.', 'I.I', 'I.I.']);
+      assert.deepEqual(sent, ['I', 'I.', 'I.I', 'I.I.', '....I'], 'one of exactly the ceiling fits');
     }, new PassthroughStrategy({ imageByteCeiling: 100 }));
   });
 
@@ -323,9 +323,20 @@ describe('a tool result membrane split around its images still sends the images 
   });
 
   it('releases the text where the offset is not at a split', () => {
-    const [split] = results('r', 'a shot', [png('a1'), png('a2')]).filter((b) => 'rawXmlImagesAt' in b);
-    let asked = 0;
-    const [out] = replaceLiveImages([{ ...split!, rawXmlImagesAt: 5 } as ContentBlock], () => asked++ === 0, PLACEHOLDER);
-    assert.deepEqual(out, { type: 'tool_result', toolUseId: 'rb', toolName: 'shot', content: [text('a shot'), text(PLACEHOLDER), png('a2')], rawXmlImagesAt: 5 });
+    const shared = results('r', 'a shot', [png('a1'), png('a2')]);
+    const strip = (content: ContentBlock[]) => replaceLiveImages(content, (i) => JSON.stringify(i).includes('a1'), PLACEHOLDER);
+    assert.ok(strip(shared).every((b) => 'rawXml' in b), 'a whole round, kept where the offset is right');
+    const out = strip(shared.map((b) => 'rawXmlImagesAt' in b ? { ...b, rawXmlImagesAt: 5 } as ContentBlock : b));
+    assert.ok(out.every((b) => !('rawXml' in b)));
+    assert.deepEqual((out[1] as { content: unknown }).content, [text('a shot'), text(PLACEHOLDER), png('a2')]);
+  });
+
+  it('writes the placeholder into an error result split around its images too', () => {
+    const head = '<function_results>\n<result>\n<tool_name>shot</tool_name>\n<error>\nfailed';
+    const tail = '\n</error>\n</result>\n</function_results>';
+    const failed = { type: 'tool_result', toolUseId: 'ra', isError: true, content: [text('failed'), png('a1'), png('a2')], rawXml: head + tail, rawXmlImagesAt: head.length };
+    const [out] = replaceLiveImages([failed as unknown as ContentBlock], (i) => JSON.stringify(i).includes('a1'), PLACEHOLDER);
+    const noted = `${head}\n${PLACEHOLDER}`;
+    assert.deepEqual(out, { ...failed, content: [text('failed'), text(PLACEHOLDER), png('a2')], rawXml: noted + tail, rawXmlImagesAt: noted.length });
   });
 });
