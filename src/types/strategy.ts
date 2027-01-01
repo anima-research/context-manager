@@ -2449,11 +2449,14 @@ export interface AutobiographicalConfig {
    * bring back either. The request says nothing of the gap; the compression
    * log's entry for a chunk's or merge's call names the summaries
    * (`excluded_summary_ids`). Each is sent again once it merges or the
-   * record is cleared (`clearMergeQuarantine`). The group is tried alone
-   * again after a later merge lands on `compressionModel` or, the first time,
-   * when that model, the system prompt, the tools or the merge instruction
-   * change, at most three times on a model. Once a try after a landing is
-   * refused, later landings don't bring another until one of those changes.
+   * record is cleared (`clearMergeQuarantine`). The group gets up
+   * to three more tries alone on each model. The first is due when the next
+   * merge lands on `compressionModel`, or at once when that model, the system
+   * prompt, the tools or the merge instruction change. After a refused try,
+   * the next is due when a merge lands after 50 more summaries for the second
+   * try, or 400 for the third; a change of the prompt, the tools or the
+   * instruction makes it due at the next landing instead. A policy block uses
+   * up the tries on that model.
    * A merge that only failed
    * otherwise, or was refused only with history in its request, leaves its
    * summaries in the requests.

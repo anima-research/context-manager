@@ -646,6 +646,23 @@ describe('compressionMergeSplitFallback: a refused group is tried again', () => 
     await g.fx.close();
   });
 
+  it('of three, the first two witnessed, not before a merge lands: the refused pair had another instruction than the three, which is no change', async () => {
+    const g = await group('again-witnessed', { witnessedBeforeSequence: 15 }, 3);
+    const { fx, sources } = g;
+    assert.deepEqual(sources.map((s) => s.witnessed === true), [true, true, false], 'premise: witnessed, witnessed, live');
+    fx.state.respond = (request) => shows(fx, request, sources[0]!) ? answer('refusal') : answer('max_tokens', [{ type: 'text', text: 'half a' }]);
+    const from = fx.sent.length;
+    await fx.merge(2, sources);
+    await settle(fx);
+    const asked = fx.sent.slice(from).map((request) => sources.flatMap((s, i) => request.text.includes(first(s)) ? [i + 1] : []));
+    assert.deepEqual(asked.slice(-3), [[1, 2], [2, 3], [2, 3]], 'premise: one pair refused, the other cut off');
+    assert.deepEqual(held(g), [[1, 2, 3]], 'premise: the three are held');
+    const calls = fx.sent.length;
+    await fx.ticks(5);
+    assert.deepEqual([fx.sent.length - calls, (fx.strategy.records()[0]!.triedAlone as Array<{ tries: number }>).map((ask) => ask.tries)], [0, [0]]);
+    await fx.close();
+  });
+
   for (const compressionMergeSplitFallback of [false, true]) {
     it(`and still counts as held while that waits, in the alarm and the debt report (option ${compressionMergeSplitFallback ? 'on' : 'off'})`, async () => {
       const grown = await group(`again-counts-${compressionMergeSplitFallback}`, { compressionMergeSplitFallback });
