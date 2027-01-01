@@ -16,7 +16,8 @@
  * served exactly insofar as the host keeps the prompt stable across the
  * compressed span; where it has changed, the memory is authored under the
  * current policy and the older text is not recoverable from here. See
- * ContextManager.setSystemPrompt.
+ * ContextManager.setSystemPrompt and ContextManager.replaceSystemPrompt;
+ * the latter also clears the slot on an empty or undefined value.
  *
  * The fix mirrors the tool-definition precedent: ContextManager
  * .setSystemPrompt(text) -> StrategyContext.systemPrompt -> the `system`
@@ -35,7 +36,8 @@
  * KnowledgeStrategy inherits it. Two pin the SLOT, which is last-value-wins
  * behaviour, not history: 'a later non-empty call replaces the recorded
  * prompt' and 'an empty or undefined later call never downgrades a recorded
- * prompt'. No case here asserts that a mint receives the prompt that was in
+ * prompt'. The replaceSystemPrompt cases pin that it can clear the slot too.
+ * No case here asserts that a mint receives the prompt that was in
  * force during the span it compresses, because the mechanism does not retain
  * one.
  */
@@ -112,6 +114,10 @@ interface WorkloadOptions {
   systemPrompt?: string;
   /** Extra setSystemPrompt calls made after the first, in order. */
   laterSystemPrompts?: Array<string | undefined>;
+  /** replaceSystemPrompt calls made after those, in order. */
+  replacedSystemPrompts?: Array<string | undefined>;
+  /** setSystemPrompt calls made after the replacements, in order. */
+  setAfterReplace?: string[];
   knowledge?: boolean;
   turns?: number;
   strategyOptions?: Record<string, unknown>;
@@ -145,6 +151,8 @@ async function runWorkload(options: WorkloadOptions = {}): Promise<NormalizedReq
   });
   if (options.systemPrompt !== undefined) manager.setSystemPrompt(options.systemPrompt);
   for (const later of options.laterSystemPrompts ?? []) manager.setSystemPrompt(later);
+  for (const replaced of options.replacedSystemPrompts ?? []) manager.replaceSystemPrompt(replaced);
+  for (const set of options.setAfterReplace ?? []) manager.setSystemPrompt(set);
 
   const turns = options.turns ?? 40;
   for (let i = 0; i < turns; i++) {
@@ -215,6 +223,42 @@ describe('Mint requests: the host system prompt', () => {
         'an undeclared prompt must leave the pre-threading request shape untouched',
       );
     }
+  });
+
+  for (const cleared of [undefined, ''] as const) {
+    it(`replaceSystemPrompt(${JSON.stringify(cleared)}) clears it: L1 and merge mints carry no system key`, async () => {
+      const calls = await runWorkload({
+        systemPrompt: ZZ_SYSTEM_PROMPT,
+        replacedSystemPrompts: [cleared],
+        turns: 60,
+        strategyOptions: { mergeThreshold: 2 },
+      });
+      assert.ok(calls.some(isL1), 'expected L1 mints');
+      assert.ok(calls.some(isMerge), 'expected merges');
+      for (const request of calls) {
+        assert.ok(!Object.prototype.hasOwnProperty.call(request, 'system'), 'a cleared prompt leaves the never-set shape');
+      }
+    });
+  }
+
+  it('replaceSystemPrompt replaces it, for L1 and merge mints, and a later set restores one', async () => {
+    const replaced = await runWorkload({
+      systemPrompt: ZZ_SYSTEM_PROMPT,
+      replacedSystemPrompts: ['you are zz-archivist, renamed'],
+      turns: 60,
+      strategyOptions: { mergeThreshold: 2 },
+    });
+    assert.ok(replaced.some(isL1) && replaced.some(isMerge), 'expected L1 mints and merges');
+    for (const request of replaced) assert.strictEqual(request.system, 'you are zz-archivist, renamed');
+    const restored = await runWorkload({
+      systemPrompt: ZZ_SYSTEM_PROMPT,
+      replacedSystemPrompts: ['you are zz-archivist, renamed', undefined],
+      setAfterReplace: [ZZ_SYSTEM_PROMPT],
+      turns: 60,
+      strategyOptions: { mergeThreshold: 2 },
+    });
+    assert.ok(restored.some(isL1) && restored.some(isMerge), 'expected L1 mints and merges');
+    for (const request of restored) assert.strictEqual(request.system, ZZ_SYSTEM_PROMPT);
   });
 
   it('an empty or undefined later call never downgrades a recorded prompt', async () => {
