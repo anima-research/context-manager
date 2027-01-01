@@ -72,17 +72,25 @@ const blocksOf = (message: unknown): Block[] => {
 const flat = (blocks: readonly Block[]): Block[] => blocks.flatMap((b) => [b, ...flat(inner(b))]);
 
 interface Item { type: string; content?: Part[]; call_id?: string; name?: string; arguments?: string; output?: string | Part[]; result?: string }
-interface Part { type: string; text?: string; image_url?: string }
+interface Part { type: string; text?: string; image_url?: string; prompt_cache_breakpoint?: unknown }
 
 const blockOfPart = ({ type, text, image_url }: Part): Block =>
   (type === 'input_image' ? { type: 'image', source: { data: image_url!.split(',')[1]! } } : { type: 'text', text: text! });
+
+/** From 0.11.0 (antra-tess/membrane#307) membrane sends a cache mark to the Responses API, as a field on a part. So a result that was a
+ *  string goes as a list of one part where it is marked, and costs what the string did. Any other list holds a result's own blocks. */
+const contentOfOutput = (output: string | Part[]): string | Block[] => {
+  if (typeof output === 'string') return output;
+  const [{ type, text, prompt_cache_breakpoint: mark }, ...rest] = output as [Part, ...Part[]];
+  return mark !== undefined && type === 'input_text' && rest.length === 0 ? text! : output.map(blockOfPart);
+};
 
 function blocksOfItem(item: Item): Block[] {
   switch (item.type) {
     case 'message': return item.content!.map(blockOfPart);
     case 'function_call': return [{ type: 'tool_use', id: item.call_id!, name: item.name!, input: JSON.parse(item.arguments!) }];
     case 'function_call_output':
-      return [{ type: 'tool_result', tool_use_id: item.call_id!, content: typeof item.output === 'string' ? item.output : item.output!.map(blockOfPart) }];
+      return [{ type: 'tool_result', tool_use_id: item.call_id!, content: contentOfOutput(item.output!) }];
     case 'image_generation_call': return [{ type: 'image', source: { data: item.result! } }];
     default: throw new Error(`a Responses item of type ${item.type} has no measure`);
   }
@@ -153,14 +161,17 @@ function sentToAnthropic(request: ProviderRequest, handed: Handed): Sent {
   ]);
 }
 
-/** The formatter's own system and tools go to the adapter, as membrane passes them. It is given copies, since it puts a tool's schema in
- *  its output as it is, and a change made there would reach `handed`. */
-function sentToResponses(sent: readonly NormalizedMessage[], handed: Handed): Sent {
+/** The body for the Responses API. The formatter's own system and tools go to the adapter, as membrane passes them. It is given copies,
+ *  since it puts a tool's schema in its output as it is, and a change made there would reach what was handed over. */
+export function responsesBody(sent: readonly NormalizedMessage[], handed: Pick<Handed, 'system' | 'tools'>): { input: Item[]; instructions?: string; tools?: unknown } {
   const { system, tools } = structuredClone({ system: handed.system, tools: handed.tools });
   const { messages, systemContent, nativeTools } = responsesFormatter.buildMessages([...sent],
     { participantMode: 'multiuser', assistantParticipant: ASSISTANT, systemPrompt: system, tools });
-  const body = bodyFrom<{ input: Item[]; instructions?: string; tools?: unknown }>(responses,
-    { model: 'gpt-5.6', messages, system: systemContent as ProviderRequest['system'], tools: nativeTools, maxTokens: 1_000 });
+  return bodyFrom(responses, { model: 'gpt-5.6', messages, system: systemContent as ProviderRequest['system'], tools: nativeTools, maxTokens: 1_000 });
+}
+
+function sentToResponses(sent: readonly NormalizedMessage[], handed: Handed): Sent {
+  const body = responsesBody(sent, handed);
   const given = handed.messages.flatMap(blocksOf);
   const unsent = handed.messages.flatMap((m) => blocksOf(m).filter((b) => isFile(b) || (isImage(b) && m.participant === ASSISTANT)));
   const results = given.filter(isInBlocks);

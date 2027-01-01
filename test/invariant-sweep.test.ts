@@ -1,5 +1,6 @@
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { MockAdapter, OpenAIResponsesFormatter, type ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, ContextManager, type CompileResult, type ContextEntry } from '../src/index.js';
@@ -8,6 +9,7 @@ import { MessageStore } from '../src/message-store.js';
 import { inStore, KNOWN_FAILURES, pdf, say } from './_harness/sweep-known-failures.js';
 import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
 import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed, type SweepOp, type SweepStore } from './_harness/sweep.js';
+import { responsesBody } from './_harness/sweep-prices.js';
 import { STUB, SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
@@ -286,6 +288,38 @@ describe('the price check of the sweep', () => {
       const items = built.messages as unknown as Array<{ type: string; role?: string; content: Part[] }>;
       const messages = items.map((item) => (item.type === 'message' && item.role === 'user' ? { ...item, content: change(item.content) } : item));
       return { ...built, messages: messages as unknown as typeof built.messages };
+    });
+  }
+
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@animalabs/membrane')), 'utf8')) as { version: string };
+  const [major, minor] = version.split('.').map(Number) as [number, number];
+  const isMarkSent = major > 0 || minor >= 11;
+  // The price check counts a marked result by this. A version that sends one in another way fails here, and not as a wrong price.
+  it(`membrane ${version} sends a marked result to the Responses API ${isMarkSent ? 'as one part, with the mark (from 0.11.0)' : 'as a string, without the mark (before 0.11.0)'}`, () => {
+    const sentAs = (cacheBreakpoint: boolean): unknown => responsesBody([
+      { participant: 'Claude', content: [{ type: 'tool_use', id: 'call_0', name: 'fake_tool', input: {} }] },
+      { participant: 'User', content: [{ type: 'tool_result', toolUseId: 'call_0', content: 'seen' }], cacheBreakpoint },
+    ], {}).input.at(-1)!.output;
+    assert.equal(sentAs(false), 'seen');
+    assert.deepEqual(sentAs(true), isMarkSent ? [{ type: 'input_text', text: 'seen', prompt_cache_breakpoint: { mode: 'explicit' } }] : 'seen');
+  });
+
+  for (const [what, mode, change] of [
+    ['a marked result that goes to the Responses API with more text', 'autobiographical/kv-stable', (output: string) => output + ' more'.repeat(40)],
+    ['a result that goes to the Responses API as one part with no mark, which no version does', 'passthrough', (text: string) => [{ type: 'input_text', text }]],
+  ] as const) {
+    it(`catches ${what}`, async ({ mock }) => {
+      const { buildMessages: build } = OpenAIResponsesFormatter.prototype;
+      let changed = 0;
+      mock.method(OpenAIResponsesFormatter.prototype, 'buildMessages', function (this: OpenAIResponsesFormatter, ...args: Parameters<typeof build>) {
+        const built = build.apply(this, args);
+        const messages = (built.messages as unknown as Array<{ output?: string }>).map((item) =>
+          (typeof item.output === 'string' && ++changed ? { ...item, output: change(item.output) } : item));
+        return { ...built, messages: messages as unknown as typeof built.messages };
+      });
+      const found = await kindsIn(inStore(mode, [{ op: 'round', calls: 1, apart: false, tokens: 250, text: 10 }]));
+      assert.ok(changed > 0, 'premise: a result was sent');
+      assert.ok(found.includes(CHANGED), found.join('; '));
     });
   }
 
