@@ -197,7 +197,6 @@ export async function runStore(store: SweepStore): Promise<SweepRun> {
   let strategy: ContextStrategy;
   const make = (changed?: Record<string, unknown>): ContextStrategy => {
     const made = strategy = MODES.get(store.mode)!(config = { ...config, ...changed });
-    if (made instanceof WindowedPassthroughStrategy) view.reAnchor = (made as unknown as { reAnchorFraction: number }).reAnchorFraction;
     if (made instanceof AutobiographicalStrategy) {
       const audit = made.auditStoreTopology.bind(made);
       made.auditStoreTopology = (messages) => {

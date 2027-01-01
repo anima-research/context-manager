@@ -150,8 +150,6 @@ export class StoreView {
   readonly rows = new Map<string, StoredMessage>();
   readonly made = new Set<number>();
   readonly firstOwned = new Map<string, Step>();
-  /** The windowed strategy's own reAnchorFraction. */
-  reAnchor = NaN;
   private readonly memories = new Map<number, ReadonlySet<string>>();
 
   constructor(readonly store: { mode: string; budget: number }) {}
