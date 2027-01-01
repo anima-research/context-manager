@@ -1169,6 +1169,43 @@ describe('a manager detaches the strategy it lets go of (#209)', () => {
     }
   });
 
+  it("a chunk whose compression another strategy made is done, though a message arrived during the wait: the next tick asks for the next chunk", async () => {
+    const store = JsStore.openOrCreate({ path: TEST_STORE_PATH });
+    const { calls, membrane } = heldMembrane();
+    const manager = await ContextManager.open({ store, strategy: newStrategy(), membrane: membrane as never });
+    let other: ContextManager | undefined;
+    try {
+      seed(manager);
+      await manager.compile();
+      const producing = manager.tick();
+      await waitFor(() => calls.length === 1);
+      const waiter = newStrategy();
+      const waiterWork = watchWork(waiter);
+      other = await ContextManager.open({ store, strategy: waiter, membrane: membrane as never });
+      await other.compile();
+      const waiting = other.tick();
+      assert.ok(await reaches(() => waiterWork.compressions === 1), "the second manager's strategy started compressing");
+      other.addMessage('User', [{ type: 'text', text: 'arrived during the wait' }]);
+      calls[0].release();
+      assert.ok(await settlesWithin(Promise.all([producing, waiting])), 'both ticks settled');
+      assert.strictEqual(calls.length, 1, 'premise: the second waited on the first one\'s call');
+
+      const lines = await logsDuring(async () => {
+        const next = other!.tick();
+        await Promise.race([next, waitFor(() => calls.length === 2)]);
+        calls[1]?.release();
+        await next;
+      });
+      assert.deepStrictEqual(lines.filter((line) => line.includes('not compressing chunk')), []);
+      assert.strictEqual(calls.length, 2, 'the next tick asked for the next chunk');
+    } finally {
+      for (const call of calls) call.release();
+      other?.close();
+      manager.close();
+      store.close();
+    }
+  });
+
   it('a detach() that returns a rejecting thenable is logged too', async () => {
     class ThenableDetach extends PassthroughStrategy {
       detach(): PromiseLike<void> {
