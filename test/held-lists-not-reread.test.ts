@@ -498,17 +498,18 @@ describe("the strategy never takes its list for the store's where the two differ
 describe('summaries held as the store holds them, on a store that says where it keeps each item', () => {
   /** As `open`, without counting the reads the harness makes to work out the places: it reads the whole list for them,
    *  so these tests show which calls the strategy makes, not what a chronicle with places would read. */
-  async function openPlaced(t: TestContext, mergeThreshold: number): ReturnType<typeof open> {
-    placeItems();
+  async function openPlaced(t: TestContext, mergeThreshold: number, calls = model()): Promise<Awaited<ReturnType<typeof open>> & { read: number[]; places(): Set<number> }> {
+    const { read } = placeItems();
     t.after(unplaceItems);
-    const opened = await open(t, mergeThreshold);
+    const opened = await open(t, mergeThreshold, calls);
     const store = opened.store as unknown as { getStateItemPlaces(id: string): Buffer | null };
     const places = store.getStateItemPlaces.bind(store);
     store.getStateItemPlaces = (id) => {
       const before = opened.strategy.reads;
       try { return places(id); } finally { opened.strategy.reads = before; }
     };
-    return opened;
+    const now = (): Set<number> => new Set(Array.from(new BigUint64Array(new Uint8Array(store.getStateItemPlaces(SUMMARIES)!).buffer), Number));
+    return { ...opened, read, places: now };
   }
 
   it('compressions and merges ask for places and items, not for the list as JSON, and each mark lands on its own row', async (t) => {
@@ -549,4 +550,42 @@ describe('summaries held as the store holds them, on a store that says where it 
     assert.deepEqual(parented, sources.map((source) => source.id));
     assert.deepEqual(stored(store), before);
   });
+
+  it("after another writer's summary moves the list, a compression reads that summary, not the ones from before", async (t) => {
+    const { manager, store, strategy, read, places } = await openPlaced(t, 1000);
+    await take(manager, 60);
+    store.appendToStateJson(SUMMARIES, FOREIGN);
+    await take(manager, 8);
+    (strategy as unknown as { storedSummaries(): unknown }).storedSummaries(); // the newest too: nothing has asked for it yet
+    const before = places();
+    const count = stored(store).length;
+    store.appendToStateJson(SUMMARIES, { ...FOREIGN, id: 'L9-901' });
+    strategy.reads = read.length = 0;
+    await take(manager, 20);
+    assert.ok(stored(store).length > count + 1, 'premise: it compressed');
+    const listed = places();
+    assert.ok(read.some((place) => listed.has(place)), 'premise: it asked the store');
+    assert.deepEqual([strategy.reads, read.filter((place) => before.has(place)).length], [0, 0]);
+  });
+
+  for (const changed of [false, true]) {
+    it(`a refused compression ${changed ? 'tries no' : 'tries a'} recall variant over summaries ${changed ? 'changed in memory only' : 'the store holds'}, and reads no summary twice`, async (t) => {
+      const calls = model();
+      const { manager, strategy, read, places } = await openPlaced(t, 3, calls);
+      await take(manager, 60);
+      const leaves = strategy.held().filter((summary) => summary.level === 1 && summary.mergedInto);
+      assert.ok(leaves.length > 0, 'premise: a merge landed');
+      if (changed) for (const leaf of leaves) leaf.content = 'never written';
+      strategy.reads = read.length = 0;
+      const { variants } = await refused(manager, strategy, calls);
+      assert.equal(variants.length > 0, !changed);
+      assert.ok(!calls.refused.some((sent) => sent.includes('never written')));
+      assert.equal(strategy.reads, 0);
+      // A text changed in memory is compared with the stored one again, once.
+      const summaries = places();
+      const times = new Map<number, number>();
+      for (const place of read) if (summaries.has(place)) times.set(place, (times.get(place) ?? 0) + 1);
+      assert.ok(Math.max(0, ...times.values()) <= 1, `a summary was read ${Math.max(...times.values())} times`);
+    });
+  }
 });

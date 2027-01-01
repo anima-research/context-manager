@@ -6,7 +6,7 @@
   reads that are left, such as a merge's checks, share one copy, which is let
   go soon after by a `setImmediate`, or when the strategy writes the list.
   This replaces the one shared read per compression of 0.30.2. On a
-  chronicle that says where it keeps each item of a list, a merge's checks
-  still keep what they know about each entry, and fetch single entries again
-  when they need their texts. The chunk records are still read whole for each
-  L1, and a removal still writes the lists whole.
+  chronicle that says where it keeps each item of a list, these checks fetch
+  only the entries they don't know yet, and one again when its text in memory
+  has changed. The chunk records are still read whole for each L1, and a
+  removal still writes the lists whole.
