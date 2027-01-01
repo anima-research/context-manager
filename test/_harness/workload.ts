@@ -13,6 +13,7 @@
 
 import type { ContentBlock } from '@animalabs/membrane';
 import type { ContextManager } from '../../src/context-manager.js';
+import type { ContextInjection } from '../../src/types/index.js';
 
 export interface WorkloadConfig {
   /** Number of conversation turns (each turn is one message). */
@@ -32,7 +33,7 @@ export interface WorkloadTurn {
   callOpen?: boolean;
 }
 
-export type WorkloadStep = { callsPerStep?: number } & (
+export type WorkloadStep = { callsPerStep?: number; injections?: ContextInjection[] } & (
   | WorkloadTurn
   | { act: (manager: ContextManager) => unknown }
   | { reopen: Record<string, unknown> }

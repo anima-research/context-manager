@@ -43,14 +43,16 @@ python3 scripts/records-log-bytes-by-state.py <store-dir-or-records.log> [--top 
 ## sweep-invariants.ts
 
 Run generated stores through every strategy and folding mode, with a scripted
-summarizer, and check two invariants on what is sent at every step: every later
-chunk compresses (#456), and every request keeps a call and its results
-together (#457). What main breaks today is listed by cause in
-`test/_harness/sweep-known-failures.ts`. A failure with any other cause,
-or a crash, prints its seed, the shortest steps found and the command that runs
-them. The default, 100 seeds in 12 modes, takes about three minutes. The
-summary ends with the alarms the strategies logged, such as the overlap guard's;
-each is judged like any other failure.
+summarizer, and check three invariants at every step: every later chunk
+compresses (#456), every request keeps a call and its results together (#457),
+and every request, a summarizer's too, goes out as it was handed over, and a
+compiled one costs what the strategy priced it at, within a few tokens a block
+and 1% (#459). What main breaks today is listed by cause in
+`test/_harness/sweep-known-failures.ts`. A failure with any other cause, or a
+crash, prints its seed, the shortest steps found and the command that runs them.
+The default, 100 seeds in 12 modes, takes about four minutes. The summary ends
+with the alarms the strategies logged, such as the overlap guard's; each is
+judged like any other failure.
 
 ```bash
 node dist/scripts/sweep-invariants.js --seeds 200

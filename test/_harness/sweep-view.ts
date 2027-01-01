@@ -25,7 +25,7 @@ const blocksOf = (message: unknown): Block[] => {
   return typeof content === 'string' ? [{ type: 'text', text: content }] : content;
 };
 const textOf = (content: unknown): string =>
-  typeof content === 'string' ? content : Array.isArray(content) ? (content as Block[]).map((b) => b.text ?? '').join('\n') : '';
+  typeof content === 'string' ? content : Array.isArray(content) ? (content as Block[]).flatMap((b) => b.text ?? []).join('\n') : '';
 
 // The turn before the asked part, in src/strategies/autobiographical.ts.
 const ASKED = 'You will soon form a new memory';
@@ -41,14 +41,18 @@ export function askedPart({ inputMessages }: CompressionCallRecord): unknown[] |
 const callText = ({ name, input }: Pick<Block, 'name' | 'input'>): string => JSON.stringify([name, input]);
 
 // STUB_TOOL_RESULT_TEXT in src/strategies/autobiographical.ts.
-const STUB = "[this call's result isn't shown in this context";
+export const STUB = "[this call's result isn't shown in this context. If you need its output and the tool only reads, call it again; you'll get what it returns now.]";
 
 export interface Reading {
   text: string; words: ReadonlySet<string>; called: ReadonlyMap<string, string>; answered: ReadonlyMap<string, string>;
   memories: ReadonlySet<number>; twice: readonly number[]; stubbed: ReadonlySet<string>;
 }
 
+const readings = new WeakMap<readonly unknown[], Reading>();
+
 export function read(messages: readonly unknown[]): Reading {
+  const known = readings.get(messages);
+  if (known) return known;
   const texts: string[] = [];
   const called = new Map<string, string>();
   const answered = new Map<string, string>();
@@ -66,7 +70,9 @@ export function read(messages: readonly unknown[]): Reading {
   const stubbed = new Set([...answered].flatMap(([id, content]) => (content.startsWith(STUB) ? [id] : [])));
   const recalled = [...text.matchAll(MEMORY)].map((m) => Number(m[1]));
   const memories = new Set(recalled);
-  return { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
+  const reading = { text, words: new Set(text.split(/\s+/)), called, answered, stubbed, memories, twice: recalled.filter((n, i) => recalled.indexOf(n) !== i) };
+  readings.set(messages, reading);
+  return reading;
 }
 
 export interface Part { key: string; type: 'text' | 'call' | 'result'; id: string; text: string }
@@ -154,7 +160,7 @@ export class StoreView {
   reAnchor = NaN;
   private readonly memories = new Map<number, ReadonlySet<string>>();
 
-  constructor(readonly store: { mode: string; budget: number }) {}
+  constructor(readonly store: { mode: string; budget: number; combinedRecall?: boolean; envelope?: boolean }) {}
 
   get now(): Step { return this.steps.at(-1)!; }
 
@@ -202,8 +208,11 @@ export type Invariant = (view: StoreView, last: boolean) => Violation[];
 
 export const has = (row: StoredMessage | undefined, type: Part['type']): boolean => row !== undefined && partsOf(row).some((p) => p.type === type);
 export const idsOf = (rows: readonly StoredMessage[]): string => rows.map((r) => r.id).join(',');
-export const isFullChunk = (rows: readonly StoredMessage[], least = CHUNK_ROWS, size = CHUNK_TOKENS): boolean => rows.length >= least
-  && rows.flatMap(partsOf).reduce((sum, p) => sum + (p.type === 'call' ? CALL_TOKENS : Math.ceil(p.text.length / 4)), 0) >= size;
+const isInBlocks = (row: StoredMessage): boolean => row.content.some((b) => b.type === 'tool_result' && Array.isArray(b.content));
+export const withoutBlockResults = (row: StoredMessage): Part[] => (isInBlocks(row) ? [] : partsOf(row));
+
+export const isFullChunk = (rows: readonly StoredMessage[], least = CHUNK_ROWS, size = CHUNK_TOKENS, counted = partsOf): boolean => rows.length >= least
+  && rows.flatMap((row) => counted(row)).reduce((sum, p) => sum + (p.type === 'call' ? CALL_TOKENS : Math.ceil(p.text.length / 4)), 0) >= size;
 
 export function startWithin(tokens: readonly number[], limit: number): number {
   let start = tokens.length;
