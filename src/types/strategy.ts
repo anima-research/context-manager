@@ -2784,7 +2784,8 @@ export interface AutobiographicalConfig {
    * expansions, source-only-final) is refused, fold the chunk in halves recursively
    * at message boundaries with the same instruction/model, source-only, and install
    * the stitched pieces as ONE L1 over the chunk (per-piece ranges/hashes recorded on
-   * the entry as `stitched`). Off by default.
+   * the entry as `stitched`). Off by default. Runs only with compressionSourceOnlyFallback
+   * on and compressionSourceOnly off.
    */
   compressionSplitFallback?: boolean;
   /**
@@ -2873,7 +2874,11 @@ export interface AutobiographicalConfig {
   /**
    * With compressionSplitFallback: allow a one-line bracketed operator placeholder for a
    * SINGLE message that refuses in every form (names the message id; the message stays in
-   * the record). Without it, such a chunk falls through to quarantine. Off by default.
+   * the record), or for a whole tool round the model refuses: a message with calls and the
+   * chunk's result messages right after it, which are never split (names the tools, leaving
+   * out a name with unusual characters, and the first and last message id).
+   * Without it, such a chunk falls through to quarantine, as does one with no other piece
+   * that folds. Off by default.
    */
   compressionSplitPlaceholder?: boolean;
   /** Split-stitch: max sub-calls per chunk (default 40). */

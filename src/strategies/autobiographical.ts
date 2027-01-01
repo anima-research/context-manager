@@ -14857,6 +14857,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           const fold = async (a: number, b: number, attempt = true): Promise<boolean> => {
             if (abortReason) return false;
             const subset = chunk.messages.slice(a, b + 1);
+            let refused = false;
             if (attempt) {
             // A piece for a model blocked for this chunk is not sent
             // (runAttempt answers it as the block), so it is charged nothing:
@@ -14970,6 +14971,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               }
             } else {
               trace.outcome = assessment.outcome;
+              refused = assessment.outcome === 'refusal';
               if (assessment.outcome === 'provider_error') { trace.errorType = assessment.errorType; abortReason = `provider-error:${assessment.errorType ?? 'unclassified'}`; return false; }
             }
             }
@@ -14978,7 +14980,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
               const midWish = Math.floor((a + b) / 2);
               const cuts: number[] = [];
               for (let i = a; i < b; i = groupEnd(i) + 1) { const e = groupEnd(i); if (e < b) cuts.push(e); }
-              if (cuts.length === 0) return false; // the whole range is one indivisible tool round
+              if (cuts.length === 0) {
+                // The whole range is one indivisible tool round: refused, one placeholder stands
+                // for all its messages, any text in them too, so neither a call nor a result is
+                // left without the other.
+                if (!refused || this.config.compressionSplitPlaceholder !== true) return false;
+                const uses = subset.flatMap((m) => m.content.filter((blk) => blk.type === 'tool_use')) as Array<{ name: string }>;
+                // Counted, since a chunk can end before the round's last result.
+                const results = subset.reduce((n, m) => n + m.content.filter((blk) => blk.type === 'tool_result').length, 0);
+                // Only a name shaped like a tool's: the model wrote it, and it could hold any text.
+                const names = [...new Set(uses.map((use) => use.name))].filter((name) => /^[\w.:-]{1,128}$/.test(name));
+                const ph = `[Operator note — not the resident's words: ${subset.length} preserved messages with ${uses.length} tool call${uses.length === 1 ? '' : 's'} and ${results} result${results === 1 ? '' : 's'} (${names.length > 0 ? `${names.join(', ')}; ` : ''}message ids ${subset[0].id} to ${subset[subset.length - 1].id}) at this point were not summarized in this entry; their exact source remains in the record.]`;
+                parts.push({ range: [a, b], kind: 'placeholder', tokens: Math.ceil(ph.length / 3), contentHash: sha256Json(ph), text: ph });
+                return true;
+              }
               const cut = cuts.reduce((best, c) => (Math.abs(c - midWish) < Math.abs(best - midWish) ? c : best), cuts[0]);
               const left = await fold(a, cut);
               if (!left) return false;
@@ -15039,7 +15054,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             const contentHash = sha256Json(stitchedText);
             const partsMeta = parts.map(({ text: _text, ...p }) => p);
             const compositeHash = sha256Json({ leafHash, parts: partsMeta.map((p) => ({ range: p.range, kind: p.kind, requestHash: p.requestHash ?? null, responseContentHash: p.responseContentHash ?? null, contentHash: p.contentHash })) });
-            const placeholders = parts.filter((p) => p.kind === 'placeholder').map((p) => ({ messageId: chunk.messages[p.range[0]].id, author: 'operator:compressionSplitPlaceholder', text: p.text, contentHash: p.contentHash }));
+            const placeholders = parts.filter((p) => p.kind === 'placeholder').map((p) => ({
+              messageId: chunk.messages[p.range[0]].id,
+              // A tool round's placeholder stands for several messages: messageId is the first.
+              ...(p.range[1] > p.range[0] ? { messageIds: chunk.messages.slice(p.range[0], p.range[1] + 1).map((m) => m.id) } : {}),
+              author: 'operator:compressionSplitPlaceholder', text: p.text, contentHash: p.contentHash,
+            }));
             const synthetic: NormalizedResponse = {
               content: [{ type: 'text', text: stitchedText }],
               rawAssistantText: stitchedText,
