@@ -11747,22 +11747,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   // ===========================================================================
   // Render-stats instrumentation — inspect, don't reconstruct.
   //
-  // selectAdaptive/selectHierarchical tally each entry into `_rs` AS THEY EMIT
-  // it (raw head/tail, raw middle the picker kept verbatim, and recall pairs
-  // bucketed by the ancestor summary's level), using the same token numbers the
-  // renderer uses for budget math. `getRenderStats()` returns that committed
-  // snapshot, so it reflects what the last compile actually rendered rather than
-  // re-deriving the full pyramid (which, under adaptive resolution, bears little
-  // resemblance to the folded output).
-  //
-  // CAVEAT: the final structural passes (`trimOrphanedToolUse`,
-  // `enforceToolPairing`) run AFTER the per-entry tallies and BEFORE `rsEnd()`,
-  // and are NOT reflected in the snapshot. Trims only remove entries (total
-  // over-counts by at most the trimmed tail); the pairing validator can also
-  // ADD stub tool_result entries (total then under-counts by those stubs).
-  // Neither delta is counted (a stub is about 36 tokens): the stats describe
-  // the selection, not the byte-exact wire payload. Do not treat `total` as
-  // an exact wire count.
+  // selectAdaptive/selectHierarchical count each entry into `_rs` as they emit
+  // it: raw head/tail, raw middle the picker kept verbatim, and recall pairs
+  // bucketed by the summary's level. Those tokens are the selection's own
+  // prices, which its budget checks read. What follows changes the entries:
+  // the pairing repair drops, moves and stubs tool blocks, and the image strip
+  // swaps images. So `rsFinish` then replaces every token count with the price
+  // of the finished entries, and the total is their sum. The request limit's
+  // check and calibration go on reading the selection's count (#459). The
+  // message counts stay the selection's.
+  // `getRenderStats()` returns the committed snapshot rather than re-deriving
+  // the full pyramid, which under adaptive resolution bears little resemblance
+  // to the folded output.
   // ===========================================================================
   private _rs: RenderStats | null = null;
   private _lastRenderStats: RenderStats | null = null;
@@ -12189,14 +12185,91 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     r.summaries[k].tokens += tokens;
   }
 
-  /** Commit the accumulated stats as the last-render snapshot, and return
-   *  it; null when this pass recorded none. */
+  /** The shards' text blocks a joined body's text block holds, each with its
+   *  message. The store prices a text at the rate its first 2,000 characters
+   *  set, so the joined text is priced as its parts, as the plan prices them. */
+  private readonly _joinedParts = new WeakMap<ContentBlock, ReadonlyArray<{ id: MessageId | undefined; block: ContentBlock }>>();
+
+  /** For each summary a cut combined answer lists, by that list, the blocks
+   *  of it the answer holds (renderCombinedRecallAnswer). */
+  private readonly _cutAnswers = new WeakMap<object, readonly ContentBlock[][]>();
+
+  /**
+   * Replace the stats' token counts with the price of the entries as select
+   * returns them. Call it once nothing changes their content any more. Each
+   * part counts what is sent of it, so the parts still add up to the total: a
+   * raw entry in its message's region, an entry the pairing repair inserted
+   * with the call it answers, and a recall pair under its summary's level. A
+   * combined pair is shared out between the summaries its answer holds, by
+   * what each costs there, as the cap left it. An answer whose carriers the
+   * provider measured keeps that measurement over their estimate. It's priced
+   * as the summary stands (priceRecallAnswer), not from recallAnswerCost's
+   * memo: editSummaryText drops the carriers, and an edit that leaves the
+   * token count as it was leaves the memo's price too, which the selection
+   * goes on using.
+   *
+   * Returns the count it replaces, the selection's own. The request limit's
+   * check and calibration still read that one (#459).
+   */
+  protected rsFinish(
+    entries: readonly ContextEntry[],
+    regionOf: (id: MessageId) => 'head' | 'tail' | 'middleRaw',
+  ): number {
+    const r = this._rs;
+    if (!r) return 0;
+    const selected = this.rsTokens(r);
+    const levels = r.summaries;
+    for (const part of [r.head, r.tail, r.middleRaw, levels.l1, levels.l2, levels.l3]) part.tokens = 0;
+    let region: 'head' | 'tail' | 'middleRaw' = 'middleRaw';
+    const measured = new Set<object>();
+    for (const entry of entries) {
+      if (entry.summaries) {
+        const cut = this._cutAnswers.get(entry.summaries);
+        const held = entry.summaries.map(({ id, level }, i) => {
+          const summary = this.summaryById(id);
+          const { estimate, cost } = summary ? this.priceRecallAnswer(summary) : { estimate: 0, cost: 0 };
+          const measuredExtra = cost - estimate;
+          return { level, measuredExtra, cost: cut ? this.estimateTokens(cut[i]!) + measuredExtra : cost };
+        });
+        let left = this.estimateTokens(entry.content);
+        // The question and its answer share one list, so the measurement counts once.
+        if (!measured.has(entry.summaries)) for (const { measuredExtra } of held) left += measuredExtra;
+        measured.add(entry.summaries);
+        let weight = held.reduce((sum, { cost }) => sum + cost, 0);
+        for (const { level, cost } of held) {
+          const share = weight > 0 ? Math.round((left * cost) / weight) : 0;
+          levels[level <= 1 ? 'l1' : level === 2 ? 'l2' : 'l3'].tokens += share;
+          left -= share;
+          weight -= cost;
+        }
+        levels.l1.tokens += left; // an answer the cap left no summary in
+        continue;
+      }
+      const source = entry.sourceMessageId ?? entry.sourceMessageIds?.[0];
+      if (source !== undefined) region = regionOf(source);
+      let whole = entry.content;
+      if (whole.some((block) => this._joinedParts.has(block))) {
+        whole = whole.filter((block) => !this._joinedParts.has(block));
+        for (const joined of entry.content) {
+          for (const { id, block } of this._joinedParts.get(joined) ?? []) {
+            r[id === undefined ? region : regionOf(id)].tokens += this.estimateTokens([block]);
+          }
+        }
+      }
+      r[region].tokens += this.estimateTokens(whole);
+    }
+    return selected;
+  }
+
   private rsTokens(r: RenderStats): number {
     const s = r.summaries;
     return r.head.tokens + r.tail.tokens + r.middleRaw.tokens + s.l1.tokens + s.l2.tokens + s.l3.tokens;
   }
 
-  protected rsEnd(): RenderStats | null {
+  /** Commit the accumulated stats as the last-render snapshot, and return
+   *  it; null when this pass recorded none. `selected` is the count rsFinish
+   *  returned. */
+  protected rsEnd(selected?: number): RenderStats | null {
     const r = this._rs;
     if (!r) return null;
     r.pending = {
@@ -12210,12 +12283,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       tokens: this.rsTokens(r),
     };
     // Planner vs emitter reconciliation. `planned` is what the picker
-    // projected after folding; `actual` is what the emitter committed. They
-    // should agree — a persistent gap means the plan is written in units the
-    // emitter doesn't spend in, and the difference is silently absorbed by
-    // whatever renders last (the recent window). Logged on every adaptive
-    // compile that returns, so the drift is observable before it becomes an
-    // eviction.
+    // projected after folding; `actual` is the finished entries' price. They
+    // should agree — a gap is what the emission, the pairing repair or a cut
+    // recall answer changed after the plan. Logged on every adaptive compile
+    // that returns, so the drift is observable.
     if (this._plannedTokens !== null) {
       const actual = r.total.tokens;
       const planned = this._plannedTokens;
@@ -12258,9 +12329,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         ...(this._lastFoldDiff ? { foldDiff: this._lastFoldDiff } : {}),
         ...(floor ? { floorTokens: floor.floorTokens, hardBudget: floor.hardBudget, queuedReliefTokens: queuedRelief } : {}),
       };
-      // Loud only when the emitter OVERRUNS the plan — that is the direction
-      // that costs the tail. Under-spend is harmless slack.
-      const loud = delta > 0 && Math.abs(pct) >= 2;
+      // Loud only when the selection itself overran the plan. What the pairing
+      // repair adds afterwards is expected, and comes back on every compile
+      // that holds the same calls, so it shows in `delta` alone.
+      const emitted = selected ?? actual;
+      const loud = planned > 0 && ((emitted - planned) / planned) * 100 >= 2;
       const line =
         `[plan-vs-actual] planned=${planned} actual=${actual} delta=${delta >= 0 ? '+' : ''}${delta}` +
         ` (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%) budgetMet=${m?.budgetMet} exhausted=${m?.exhausted}` +
@@ -12270,7 +12343,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         (changePenalty > 0 ? ` changePenalty=${changePenalty}` : '') +
         (floor ? ` floor=${floor.floorTokens} hardBudget=${floor.hardBudget} queuedRelief=${queuedRelief}` : '') +
         (dryRun ? ' dryRun=true' : '');
-      if (loud) this.diag.warn(`${line} — emitter overran the plan; the overrun is paid by the recent window`);
+      if (loud) this.diag.warn(`${line} — emitter overran the plan; it selected ${emitted}, and the recent window pays for the overrun`);
       else this.diag.error(line);
     }
     r.calibration = {
@@ -12287,6 +12360,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         injectedTokens: this.priceMessageInjections(pricing.injections),
         ...(pricing.limitTokens !== undefined ? { limitTokens: pricing.limitTokens } : {}),
         ...(pricing.allowanceTokens !== undefined ? { allowanceTokens: pricing.allowanceTokens } : {}),
+        ...(pricing.limitTokens !== undefined && selected !== undefined ? { selectedTokens: selected } : {}),
         ...(pricing.stubTokens !== undefined ? { stubTokens: pricing.stubTokens } : {}),
       };
     }
@@ -18206,6 +18280,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const levelAt: PickerResult['levelAt'] = typeof result.levelAt === 'function'
       ? result.levelAt
       : (_sequence, id) => result.finalResolutions.get(id) ?? 0;
+    // The presentation a submission binds to (beginKvUnifiedSubmission) stays
+    // the last compile's that returned until this one can't refuse any more.
+    let draft: NonNullable<AutobiographicalStrategy['kvUnifiedDraft']> | undefined;
     if (this.config.foldingStrategy === 'kv-unified') {
       // The plan's check runs dry or not, so a dry select refuses what a real
       // compile would; only the draft it builds is a real compile's alone.
@@ -18262,7 +18339,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
         const last = this._lastKvUnified?.lastResult;
         const solvedLayout = last?.feasible && last.cacheRelevant && result.levelsBySequence !== undefined &&
           last.selected.levels === result.levelsBySequence ? last.selected.layout : null;
-        this.kvUnifiedDraft = {
+        draft = {
           leaves,
           layout: solvedLayout ?? renderLayout(pickerInputs, summaryTree(), result.finalResolutions),
           immutablePrefixHash: opts?.kvUnifiedImmutablePrefixHash,
@@ -18823,21 +18900,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     };
     if (commits) this.onCommit(placeMarkers);
     else placeMarkers();
-    // A dry run made no draft of its own (see the draft's creation), so the
-    // draft here is the last real compile's, which a dry layout must not
-    // re-mark.
     if (commits) this.onCommit(() => {
-      if (this.config.foldingStrategy !== 'kv-unified' || !this.kvUnifiedDraft) return;
-      this.kvUnifiedDraft.markerUnitIndices = this.reconcileKvUnifiedMarkerIndices(
-        merged, this.kvUnifiedDraft.layout, headMessageIds, tailMessageIds,
-      );
+      if (!draft) return;
+      draft.markerUnitIndices = this.reconcileKvUnifiedMarkerIndices(merged, draft.layout, headMessageIds, tailMessageIds);
       // Acceptance keeps no reference without the immutable prefix hash.
-      if (this.kvUnifiedDraft.immutablePrefixHash !== undefined) {
-        this.kvUnifiedDraft.render = this.kvUnifiedRenderRecord(merged, this.kvUnifiedDraft.layout, kvUnifiedCheck?.rebuilt ?? null);
+      if (draft.immutablePrefixHash !== undefined) {
+        draft.render = this.kvUnifiedRenderRecord(merged, draft.layout, kvUnifiedCheck?.rebuilt ?? null);
       }
     });
     this.assertMiddleCoverage();
     this.keepStubsUnderRequestLimit(merged, budget, 'picker-chunks');
+    const selected = this.rsFinish(merged, (id) => (headMessageIds.has(id) ? 'head' : tailMessageIds.has(id) ? 'tail' : 'middleRaw'));
 
     // Commit the carried frontier only after EVERY refusal-capable stage has
     // succeeded: plan budget, emission budget, tail reservation, structural
@@ -18846,6 +18919,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // summaries above, but it cannot become the next compile's presentation
     // state.
     const settle = (): void => {
+      if (draft) this.kvUnifiedDraft = draft;
       if (pendingResolutionChanges.length > 0 && commits) {
         for (const [id, level] of pendingResolutionChanges) this.resolutions.set(id, level);
         this.persistResolutions();
@@ -18866,18 +18940,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (commits && this.kvUnifiedReceiptSupersedePending && this.config.foldingStrategy !== 'kv-unified') {
         this.supersedeKvUnifiedReceipt();
       }
-      const rs = this.rsEnd();
-      // Closed-loop calibration bookkeeping: the committed render stats total
-      // (in CURRENT calibrated units) is what this compile claims the request
-      // will cost — reportRealInputTokens compares provider usage against it.
+      const rs = this.rsEnd(selected);
+      // Closed-loop calibration bookkeeping: the selection's count (in CURRENT
+      // calibrated units), which reportRealInputTokens compares provider usage
+      // against. Not the finished total: the multiplier prices the plan and
+      // the request limit's check, and both count what the selection counts.
       // rsEnd() returns null only for a pass that began no tally, and
       // selectAdaptive's rsBegin() at its top always begins one, so the guard
       // answers rsEnd()'s type.
       this._storeView = store;
       if (rs) {
-        this._lastCompileEstimate =
-          rs.head.tokens + rs.tail.tokens + rs.middleRaw.tokens +
-          rs.summaries.l1.tokens + rs.summaries.l2.tokens + rs.summaries.l3.tokens;
+        this._lastCompileEstimate = selected;
         this._lastCompileInjected = this.priceMessageInjections(opts?.messageInjections);
         this._calibrationArmed = true; // exactly one sample per compile
       }
@@ -20525,8 +20598,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * goes through the join too. Other entries pass through.
    *
    * The merge prices nothing: the head and recent windows priced each shard
-   * as they emitted it, as the plan priced it, so the budget and the render
-   * stats count a composite as the parts it joins, where the store's default
+   * as they emitted it, as the plan priced it, and the render stats count a
+   * composite as the parts it joins (`_joinedParts`), where the store's default
    * estimator would price the joined text at its first 2,000 characters'
    * rate. What re-estimates entries from their content after this, to place
    * kv-unified's cache markers, report the fold diff or record the rendered
@@ -20620,7 +20693,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       if (part.sourceMessageId === undefined) continue;
       for (const block of part.content) if (block.type !== 'text') this._storedOn.set(block, part.sourceMessageId);
     }
-    return joinBodyParts(parts.map((part) => part.content));
+    const content = joinBodyParts(parts.map((part) => part.content));
+    const joined = content.at(-1);
+    if (joined?.type === 'text') {
+      this._joinedParts.set(joined, parts.flatMap((part) => part.content
+        .filter((block) => block.type === 'text').map((block) => ({ id: part.sourceMessageId, block }))));
+    }
+    return content;
   }
 
   /** Get (lazily constructing) the configured picker instance. */
@@ -21019,6 +21098,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const key = JSON.stringify([s.id, s.tokens, recallEnvelope, carrierPolicy, calibration]);
     const cached = this._answerCostCache.get(key);
     if (cached !== undefined) return cached;
+    const priced = this.priceRecallAnswer(s);
+    this._answerCostCache.set(key, priced);
+    return priced;
+  }
+
+  /** What recallAnswerCost memoizes, priced from the summary as it stands. */
+  private priceRecallAnswer(s: SummaryEntry): { estimate: number; cost: number } {
     const estimate = this.estimateTokens(this.liveWindowAnswerContent(s));
     // When responseContent exists, `tokens` is normally the provider's exact
     // output-token count for those same replayed blocks (thinking carriers +
@@ -21035,12 +21121,10 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // Mica-2026-07-26 wedge from the other side — so the stripped render's
     // estimate stands alone.
     const cost =
-      carrierPolicy === 'full' && s.responseContent && Number.isFinite(s.tokens) && s.tokens > 0
+      this.liveCarrierPolicy() === 'full' && s.responseContent && Number.isFinite(s.tokens) && s.tokens > 0
         ? Math.max(s.tokens, estimate)
         : estimate;
-    const priced = { estimate, cost };
-    this._answerCostCache.set(key, priced);
-    return priced;
+    return { estimate, cost };
   }
 
   /** The true render cost of a summary's recall pair: the question it asks,
@@ -21915,10 +21999,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // full price. So it priced no image as the placeholder, and the strip
     // counts only the images it sends, or, with imageStripHysteresisRatio,
     // applies the rule's verdicts (see applyImageStripping's asEstimated).
-    // The render stats keep each message at the price emission
-    // gave it, a stripped image included.
     this.applyImageStripping(entries, store, { returned: true });
-    this.rsEnd();
+    this.rsEnd(this.rsFinish(entries, (id) => (headIds.has(id) ? 'head' : positionOf.get(id)! >= effectiveRecentStart ? 'tail' : 'middleRaw')));
     return entries;
   }
 
@@ -22877,13 +22959,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    *  rule strips of it, applied on every path as `asEstimated` applies them.
    *
    *  Runs INSIDE each select path, *before* `rsEnd()` and `placeCacheMarkers`,
-   *  so the cache breakpoints describe the post-strip context. It leaves the
-   *  render stats' buckets as each selection tallied them: `selectAdaptive`
-   *  at post-strip prices, and `selectHierarchical` at the store's full
-   *  estimate of each message as it's sent (prunedForSend), so that its
-   *  `RenderStats.total` counts a stripped image at full price. Both add what
-   *  a `maxMessageTokens` cut changes (cappedForSend), which leaves a
-   *  message's images at the price the selection gave them.
+   *  so the cache breakpoints describe the post-strip context, and the render
+   *  stats, taken after it (`rsFinish`), count a stripped image as its
+   *  placeholder on both paths.
    *
    *  `asEstimated`: the caller prices messages by `postStripEstimates`, so
    *  the strip applies the verdicts that pass gave each image of each stored
@@ -23026,18 +23104,6 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     // last, and is stripped wherever a depth limit is set.
     const stripStart = depthTokens > 0 ? this.getImageStripStart(store, depthTokens) : 0;
 
-    // The region each source position fell in when select() bucketed it. The
-    // strip leaves the buckets as each selection tallied them (see the doc above).
-    const headStart = this.getHeadWindowStartIndex(store);
-    const headEnd = this.getHeadWindowEnd(store);
-    const recentStart = Math.max(this.getRecentWindowStart(store), headEnd);
-    const bucketAt = (pos: number): 'head' | 'tail' | 'middleRaw' => {
-      if (pos < 0) return 'middleRaw'; // no resolvable region — keep total == Σbuckets
-      if (pos >= headStart && pos < headEnd) return 'head';
-      if (pos >= recentStart) return 'tail';
-      return 'middleRaw';
-    };
-
     let keptImages = 0;
     let keptImageBytes = 0;
     /** Whether the policy keeps this image, counting it live if so. */
@@ -23061,21 +23127,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     for (const found of imagesOf.flat().sort((a, b) => b.home - a.home)) found.keep = keeps(found.image, found.home);
     for (const [k, { idx, pos }] of ordered.entries()) {
       const entry = entries[idx];
-      const bucket = bucketAt(pos);
       let next = 0;
       // Every image the entry carries, nested in a tool_result included, in
       // the order postStripEstimates and imageStripReplay count them. A block
       // is copied only when an image in it goes, and the raw forms an edited
       // block carried are released, so a replay can't bring the image back.
-      entry.content = replaceImages(entry.content, () => {
-        if (imagesOf[k]![next++]?.keep) return false;
-        // Stats-neutral: the bucket stays as its path tallied it (see the
-        // doc above). selectAdaptive tallies at post-strip prices, so
-        // reclaiming here would double-decrement there. The strip pass only
-        // swaps the block.
-        void bucket;
-        return true;
-      }, AutobiographicalStrategy.IMAGE_PLACEHOLDER);
+      entry.content = replaceImages(entry.content, () => !imagesOf[k]![next++]?.keep, AutobiographicalStrategy.IMAGE_PLACEHOLDER);
     }
     // A render select returns (`returned`) leaves which ceiling-set limits
     // were over for select to report once it has returned it; the last such
@@ -24390,6 +24447,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   ): void {
     const pricing = this.selectPricing;
     if (pricing?.allowance === undefined || pricing.limitTokens === undefined || !this._rs) return;
+    pricing.stubTokens = undefined; // a discarded plan's, where the window rule selects twice
     const stubs = entries.flatMap((entry) => entry.content.filter((block) => this.generatedToolResultStubs.has(block)));
     if (stubs.length === 0) return;
     const stubTokens = this.priceContent(stubs);
@@ -25316,17 +25374,17 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // resident none of its history. The marker is told apart by identity
       // (isCapMarker), so a block whose text equals it, a copy included,
       // counts as the block it is.
-      const kept = new Map<number, { whole: number; reached: number; shown: number; total: number }>();
+      const kept = new Map<number, { whole: number; reached: number; shown: number; total: number; blocks: ContentBlock[] }>();
       let j = 0;
       content.forEach((block, i) => {
         const owner = owners[i]!;
-        const tally = owner >= 0 ? (kept.get(owner) ?? { whole: 0, reached: 0, shown: 0, total: 0 }) : null;
+        const tally = owner >= 0 ? (kept.get(owner) ?? { whole: 0, reached: 0, shown: 0, total: 0, blocks: [] }) : null;
         if (tally) tally.total++;
         const counterpart = out[j];
         const blank = isEmptyTextBlock(block);
         if (counterpart === block) {
           j++;
-          if (tally) { tally.whole++; tally.reached++; if (!blank) tally.shown++; }
+          if (tally) { tally.whole++; tally.reached++; tally.blocks.push(block); if (!blank) tally.shown++; }
         } else if (blank) {
           if (counterpart && isEmptyTextBlock(counterpart)) {
             j++;
@@ -25335,25 +25393,28 @@ export class AutobiographicalStrategy implements ResettableStrategy {
           if (tally) tally.whole++;
         } else if (counterpart && counterpart.type === block.type) {
           j++;
-          if (tally && !isCapMarker(counterpart)) { tally.reached++; tally.shown++; }
+          if (tally && !isCapMarker(counterpart)) { tally.reached++; tally.shown++; tally.blocks.push(counterpart); }
         }
         if (tally) kept.set(owner, tally);
       });
       const refs: Array<{ id: string; level: number; partial?: true }> = [];
+      const cut: ContentBlock[][] = [];
       summaries.forEach((s, idx) => {
         const tally = kept.get(idx);
         if (!tally) return;
-        if (tally.whole === tally.total) {
-          if (tally.reached > 0) refs.push({ id: s.id, level: s.level });
-        } else if (tally.shown > 0) {
-          refs.push({ id: s.id, level: s.level, partial: true });
-        }
+        const whole = tally.whole === tally.total;
+        if (!(whole ? tally.reached > 0 : tally.shown > 0)) return;
+        refs.push(whole ? { id: s.id, level: s.level } : { id: s.id, level: s.level, partial: true });
+        cut.push(tally.blocks);
       });
+      this._cutAnswers.set(refs, cut);
       return { content: out, refs };
     }
 
     let content: ContentBlock[] = [];
     const refs: Array<{ id: string; level: number; partial?: true }> = [];
+    const cut: ContentBlock[][] = [];
+    this._cutAnswers.set(refs, cut);
     const separatorCost = this.estimateTextOnlyTokens(
       { content: [{ type: 'text', text: COMBINED_RECALL_SEPARATOR_TEXT }] } as StoredMessage,
     );
@@ -25377,7 +25438,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // equals it (isCapMarker).
       omissionMarked = capped.some(isCapMarker);
       if (idx > 0) content = separated(content);
-      content.push(...wrapRecallAnswerContent(capped, s, this.config.recallEnvelope));
+      const answer = wrapRecallAnswerContent(capped, s, this.config.recallEnvelope);
+      content.push(...answer);
+      cut.push(answer);
       refs.push(cappedWhole(prose, capped) ? { id: s.id, level: s.level } : { id: s.id, level: s.level, partial: true });
       admitted++;
       // The cap ended inside this answer, where it cut, dropped or left out a

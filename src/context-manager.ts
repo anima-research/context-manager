@@ -567,6 +567,9 @@ function rowsOfTheMessage(ids: readonly MessageId[]): string {
   return ids.length === 1 ? `message ${ids[0]}` : `${ids.length} rows of the message (${ids.join(', ')})`;
 }
 
+/** How often at most a manager warns that a request it lets through ends past its limit. */
+const PAST_LIMIT_WARNING_INTERVAL_MS = 60 * 60_000;
+
 /**
  * Context Manager - the main interface for managing conversation context.
  *
@@ -4213,12 +4216,26 @@ export class ContextManager {
   ): void {
     const price = (content: ContentBlock[]) => (content.length > 0 ? view.estimateTokens({ content } as unknown as StoredMessage) : 0);
     const priced = stats?.request;
-    const window = stats && priced ? stats.total.tokens : entries.reduce((n, entry) => n + price(entry.content), 0);
+    const finished = stats && priced ? stats.total.tokens : entries.reduce((n, entry) => n + price(entry.content), 0);
+    // What the strategy selected against, which can differ from the finished total (#459). The strategy has checked the stubs itself.
+    const window = priced?.selectedTokens ?? finished;
     const overhead = priced ? priced.overheadTokens : price(requestOverheadContent(opts.requestOverhead!));
     const injected = priced ? priced.injectedTokens : messageInjections.reduce((n, content) => n + price(content), 0);
     const parts = { limit: opts.requestLimitTokens!, reserve: budget.reserveForResponse, overhead, injected, window };
     if (window + overhead + injected + parts.reserve > parts.limit) throw overRequestLimit(parts);
+    const past = finished + overhead + injected + parts.reserve - parts.limit;
+    if (past <= 0 || opts.dryRun || Date.now() < this.nextPastLimitWarning) return;
+    this.nextPastLimitWarning = Date.now() + PAST_LIMIT_WARNING_INTERVAL_MS;
+    const stubs = priced?.stubTokens ?? 0;
+    this.diag.warn(
+      `[context-manager] the compiled request is estimated at ${parts.limit + past} tokens, ${past} past its limit of ${parts.limit}, and isn't refused: ` +
+        `its finished window is ${finished}, including ${stubs} for stubs of missing tool results, and the strategy checked ` +
+        `${window} selected + ${stubs} for stubs = ${window + stubs}. The rest of the request is the overhead ${overhead}, the message injections ${injected} and the reply's reserve ${parts.reserve}. ` +
+        `Said at most once an hour`,
+    );
   }
+
+  private nextPastLimitWarning = 0;
 
   // ==========================================================================
   // Pins / documents (passthrough to the active strategy)
