@@ -81,8 +81,8 @@ const blockOfPart = ({ type, text, image_url }: Part): Block =>
  *  string goes as a list of one part where it is marked, and costs what the string did. Any other list holds a result's own blocks. */
 const contentOfOutput = (output: string | Part[]): string | Block[] => {
   if (typeof output === 'string') return output;
-  const [{ type, text, prompt_cache_breakpoint: mark }, ...rest] = output as [Part, ...Part[]];
-  return mark !== undefined && type === 'input_text' && rest.length === 0 ? text! : output.map(blockOfPart);
+  const [first, ...rest] = output;
+  return first?.prompt_cache_breakpoint !== undefined && first.type === 'input_text' && rest.length === 0 ? first.text! : output.map(blockOfPart);
 };
 
 function blocksOfItem(item: Item): Block[] {

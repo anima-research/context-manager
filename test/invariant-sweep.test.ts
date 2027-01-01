@@ -307,6 +307,8 @@ describe('the price check of the sweep', () => {
   for (const [what, mode, change] of [
     ['a marked result that goes to the Responses API with more text', 'autobiographical/kv-stable', (output: string) => output + ' more'.repeat(40)],
     ['a result that goes to the Responses API as one part with no mark, which no version does', 'passthrough', (text: string) => [{ type: 'input_text', text }]],
+    ['a marked result that goes to the Responses API with a second part', 'passthrough', (text: string) =>
+      [{ type: 'input_text', text, prompt_cache_breakpoint: { mode: 'explicit' } }, { type: 'input_text', text: ' more'.repeat(200) }]],
   ] as const) {
     it(`catches ${what}`, async ({ mock }) => {
       const { buildMessages: build } = OpenAIResponsesFormatter.prototype;
