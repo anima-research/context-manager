@@ -40,6 +40,18 @@ const WEEK = 7 * 24 * 3_600_000;
 /** A provider's rate limit, stating its wait. */
 const rateLimited = (retryAfterMs: number) =>
   Object.assign(new Error('zz rate limited'), { type: 'rate_limit', httpStatus: 429, retryable: true, retryAfterMs });
+/** The provider doesn't serve the model: OpenAI's 400 to a ChatGPT account and its 404, and Anthropic's 404, as membrane types them. */
+const UNSERVED: Array<[string, unknown]> = [
+  ['a 400 with model_not_found', { httpStatus: 400, providerErrorCode: 'model_not_found' }],
+  ['a 404 with model_not_found', { httpStatus: 404, providerErrorCode: 'model_not_found' }],
+  ["Anthropic's 404", {
+    httpStatus: 404, providerErrorCode: 'not_found_error',
+    message: '404 {"type":"error","error":{"type":"not_found_error","message":"model: zz no such model"},"request_id":"req_1"}',
+  }],
+  ["Anthropic's 404 through the openai-compatible adapter", {
+    httpStatus: 404, providerErrorCode: 'not_found_error', message: 'openai-compatible API error 404: model: zz no such model was not found.',
+  }],
+].map(([name, fields]) => [name as string, Object.assign(new Error('zz no such model'), { type: 'invalid_request', retryable: false }, fields)]);
 /** The caller's provider admission refusing a call to a held model: no call was made. */
 const deferred = (retryAfterMs?: number) => Object.assign(
   new Error('zz the model is held; no call was made'),
@@ -344,6 +356,7 @@ describe('fallback-model rung: L1', () => {
       ["a stated wait that can't be held as an instant", rateLimited(Number.POSITIVE_INFINITY)],
       ['an admission deferral whose deadline is a week away', deferred(WEEK)],
       ['an admission deferral that gives no deadline', deferred()],
+      ...UNSERVED,
     ];
     for (const [name, hold] of holds) {
       const path = freshPath();
@@ -507,6 +520,7 @@ describe('fallback-model rung: merges', () => {
     const holds: Array<[string, unknown]> = [
       ["a week's stated wait", rateLimited(WEEK)],
       ['an admission deferral that gives no deadline', deferred()],
+      ...UNSERVED,
     ];
     for (const [name, hold] of holds) {
       // The compression model refuses the first merge's three attempts, then writes the second merge.
@@ -581,4 +595,61 @@ describe('fallback-model rung: merges', () => {
       await fx.manager.close();
     }
   });
+});
+
+describe('a compression model the provider does not serve', () => {
+  for (const [name, error] of UNSERVED) {
+    it(`${name}: no chunk is quarantined, the lane pauses, and every chunk is compressed once the model is back`, async () => {
+      const mock = byModel({ [OWN]: [{ throw: error }, { throw: error }, ok('a memory after the outage')] });
+      const strategy = new ProbeStrategy({
+        compressionModel: OWN, targetChunkTokens: 50, headWindowTokens: 0, recentWindowTokens: 0, autoTickOnNewMessage: false,
+        l1HoldbackChunks: 0, minChunkCharsForLLM: 0, mergeThreshold: 99, quarantineAlarmIntervalMs: 0, compressionRefusalCurveFallbacks: 0,
+      } as never);
+      const manager = await ContextManager.open({ path: freshPath(), strategy, membrane: mock.membrane });
+      const ids: string[] = [];
+      for (let i = 0; i < 8; i++) ids.push(manager.addMessage(i % 2 ? 'Claude' : 'User', [text(`raw-${i} ` + 'word '.repeat(30))]));
+      const tick = () => strategy.tick(managerContext(manager));
+      for (let failed = 1; failed <= 2; failed++) {
+        await assert.rejects(tick(), /zz no such model/);
+        await tick();
+        assert.equal(mock.calls.length, failed, 'the pause holds the lane');
+        strategy.expirePause();
+      }
+      assert.equal(strategy.getCompressionQuarantineStatus().count, 0);
+      for (let i = 0; i < 4; i++) await tick();
+      const covered = new Set(strategy.entries().filter((entry) => entry.content === 'a memory after the outage').flatMap((entry) => entry.sourceIds));
+      assert.deepEqual(ids.filter((id) => !covered.has(id)), [], 'both chunks have their memory');
+      await manager.close();
+    });
+
+    it(`${name}: a merge keeps its attempts and its place in the queue`, async () => {
+      const mock = byModel({ [OWN]: [{ throw: error }] });
+      const fx = await buildMerge(mock.membrane, { mergeAttemptLimit: 1 });
+      await assert.rejects(fx.tick(1), /zz no such model/);
+      await fx.tick(3);
+      assert.equal(mock.calls.length, 1, 'the pause holds the lane');
+      assert.equal(fx.strategy.getMergeQuarantineStatus().count, 0);
+      assert.deepEqual(fx.strategy.queue().map((merge) => merge.sourceIds), [fx.sourceIds]);
+      await fx.manager.close();
+    });
+  }
+
+  for (const [name, fields] of [
+    ['another invalid_request 400', { httpStatus: 400, providerErrorCode: 'invalid_value' }],
+    ["a 404 without a code, as OpenRouter's for content no endpoint takes", { httpStatus: 404 }],
+    ['a not_found_error about something else in the request', {
+      httpStatus: 404, providerErrorCode: 'not_found_error',
+      message: '404 {"type":"error","error":{"type":"not_found_error","message":"image not found: https://example.com/a.png"}}',
+    }],
+  ] as Array<[string, object]>) {
+    it(`control: ${name} still quarantines the chunk and pauses nothing`, async () => {
+      const error = Object.assign(new Error('zz bad request'), { type: 'invalid_request' }, fields);
+      const mock = byModel({ [OWN]: [{ throw: error }] });
+      const fx = await buildL1(mock.membrane);
+      await fx.strategy.run(fx.target, managerContext(fx.manager));
+      assert.equal(fx.strategy.getCompressionQuarantineStatus().count, 1);
+      assert.equal(fx.strategy.pause(), null);
+      await fx.manager.close();
+    });
+  }
 });

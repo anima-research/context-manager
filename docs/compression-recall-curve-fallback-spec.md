@@ -299,7 +299,8 @@ ways:
 - the canonical stage (the canonical, or its no-tools or tools-less retry)
   throws a request-attributable provider error (`context_length`,
   `invalid_request`, `safety`, `unsupported`; a provider's policy block is
-  not one, see Provider policy block), or one its failures decided:
+  not one, see Provider policy block, nor is a model it doesn't serve, which
+  pauses the lane), or one its failures decided:
   no hoist, variant or split is tried, since each variant only adds recall
   to the canonical request. Source-only-final is tried once where it is
   configured, and the family exhausts if it ends without a summary, or at
