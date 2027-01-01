@@ -3468,6 +3468,12 @@ export function getSummaryParentId(s: SummaryEntry): string | undefined {
  * - `kind: 'document'` — typically a single message containing a body of
  *   information the agent wants to keep; semantically identical to a
  *   single-message pin, distinguished by metadata for tooling.
+ *
+ * `AutobiographicalStrategy` stores either kind, made raw on one half of a
+ * tool call and its result, with a wider first and last id, over both, so a
+ * document mark can span several messages. A positive effective bound (a
+ * valid `level`, otherwise a valid `maxLevel`) keeps the ids the pin was made
+ * with, under every solver.
  */
 export interface ProtectedRange {
   /** Stable id assigned at pin time. */

@@ -75,7 +75,11 @@ export function generateStore(seed: number, mode: string): SweepStore {
     if (at < 0.52 && huge-- > 0) return { op: 'say', tokens: SUMMARIZER_LIMIT + 500 };
     if (at < 0.55) return { op: 'say', tokens: 450 + below(300) };
     if (at < 0.84) return { op: 'round', calls: 1 + below(4), apart: often(0.5), tokens: 20 + below(80), text: often(0.1) ? longest : below(30) };
-    if (at < 0.88) return { op: 'pin', back: below(12) };
+    if (at < 0.88) {
+      const back = below(12);
+      // A pin on one message only, where the strategy widens it to the whole call and its results (#564).
+      return { op: 'pin', back, ...(mode.startsWith('autobiographical') && back % 2 === 1 ? { alone: true } : {}) };
+    }
     if (at < 0.93) return { op: 'remove', back: below(20) };
     if (at < 0.98) return { op: 'reopen', ...(often(0.4) ? { head: 150 * below(4) } : {}), ...(often(0.3) ? { model: 'other-summarizer' } : {}) };
     return { op: 'new topic' };

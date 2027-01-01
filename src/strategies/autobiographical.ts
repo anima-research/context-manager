@@ -99,7 +99,7 @@ import type {
 } from '../adaptive/folding-strategy.js';
 import { chunkMessage, DEFAULT_CHUNKER_OPTIONS } from '../adaptive/chunker.js';
 import { observeStoreBranch } from '../branch-generation.js';
-import { bodyBoundsIn, bodyEnd, bodyStart } from '../body-runs.js';
+import { bodyBoundsIn, bodyEnd, bodyStart, continuesBody } from '../body-runs.js';
 import { canonicalJson } from '../canonical-json.js';
 import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
 import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
@@ -768,6 +768,39 @@ type StripReplay = {
 type AnsweredCall = { message: number; place: number; results: Array<{ message: MessageId; index: number }> };
 
 /**
+ * The tool calls and results of the messages at `from` to `to`, in order,
+ * with each one's message and its place in that message's content. A light
+ * message gives them from its facts, so its content isn't read; such a block
+ * holds only its type, its id and a call's name.
+ */
+function toolBlocksIn(
+  messages: readonly StoredMessage[],
+  from = 0,
+  to = messages.length - 1,
+): { blocks: ContentBlock[]; where: Array<{ message: number; index: number }> } {
+  // Only calls and results answer or are answered, and a place is only compared with another in its message.
+  const blocks: ContentBlock[] = [];
+  const where: Array<{ message: number; index: number }> = [];
+  for (let message = from; message <= to; message++) {
+    const m = messages[message]!;
+    const facts = factsOf(m);
+    if (facts) {
+      for (const [index, result, id, name] of facts.tools ?? []) {
+        blocks.push((result ? { type: 'tool_result', toolUseId: id } : { type: 'tool_use', id, name }) as ContentBlock);
+        where.push({ message, index });
+      }
+      continue;
+    }
+    m.content.forEach((block, index) => {
+      if (block.type !== 'tool_use' && block.type !== 'tool_result') return;
+      blocks.push(block);
+      where.push({ message, index });
+    });
+  }
+  return { blocks, where };
+}
+
+/**
  * Each tool's answered calls, as toolPruning counts them. A result answers
  * the nearest call with its id before it, in its own message or an earlier
  * one (answeredCallIndexes); a result whose call a result has already
@@ -776,24 +809,7 @@ type AnsweredCall = { message: number; place: number; results: Array<{ message: 
  * Epoch 4's predicate reads the same calls, so it sees what the count sees.
  */
 function answeredToolCalls(messages: readonly StoredMessage[]): Map<string, AnsweredCall[]> {
-  // Only calls and results answer or are answered, and a place is only compared with another in its message.
-  const blocks: ContentBlock[] = [];
-  const where: Array<{ message: number; index: number }> = [];
-  messages.forEach((m, message) => {
-    const facts = factsOf(m);
-    if (facts) {
-      for (const [index, result, id, name] of facts.tools ?? []) {
-        blocks.push((result ? { type: 'tool_result', toolUseId: id } : { type: 'tool_use', id, name }) as ContentBlock);
-        where.push({ message, index });
-      }
-      return;
-    }
-    m.content.forEach((block, index) => {
-      if (block.type !== 'tool_use' && block.type !== 'tool_result') return;
-      blocks.push(block);
-      where.push({ message, index });
-    });
-  });
+  const { blocks, where } = toolBlocksIn(messages);
   const calls = new Map<number, AnsweredCall>();
   const byTool = new Map<string, AnsweredCall[]>();
   answeredCallIndexes(blocks).forEach((callAt, place) => {
@@ -2424,6 +2440,8 @@ function cycleParts(content: ContentBlock[]): ContentBlock[][] {
 }
 
 const TOP_LEVEL_IMAGES = Symbol('top-level images');
+/** How many sent messages after its call pairing repair still finds a result (`lookAheadEnd`), and so how far a new pin follows a pair. */
+const PAIRING_REACH = 7;
 /** Which of its message's image groups a block's images belong to, for the
  *  verdicts postStripEstimates keeps: a tool result's are its call's, and a
  *  message's top-level images are one group. */
@@ -4347,22 +4365,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Anywhere else the range is raw. Where bounds are read and pins overlap at
    * a message, the bound `ProtectedRange` names holds it
    * (`resolvedPinBounds`), which can compress a message a raw pin covers.
-   * Returns the pin id.
+   * A raw pin that would cover only one half of a tool call and its result is
+   * stored wider, to cover both (`toolPairSpan`). Returns the pin id;
+   * `listPins` shows the stored span.
    */
   pinRange(firstMessageId: string, lastMessageId: string, opts?: PinLevelOptions): string {
-    this.requireLoadedBranch('pinRange');
-    const id = `pin-${this.pinIdCounter++}`;
-    this.pins.push({
-      id,
-      firstMessageId,
-      lastMessageId,
-      kind: 'pin',
-      name: opts?.name,
-      created: Date.now(),
-      ...normalizePinLevels(opts),
-    });
-    this.persistPins();
-    return id;
+    return this.storePin('pinRange', 'pin', firstMessageId, lastMessageId, opts);
   }
 
   /**
@@ -4376,21 +4384,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * Under `kv-stable`, a mark with `level` (not `maxLevel`) holds whole each
    * summary it reaches, so a locked part that shares a summary with a part
    * the mark covers renders at the level the mark holds that summary at.
+   * A raw mark on one half of a tool call and its result is stored as a range
+   * over both, as `pinRange` does.
    */
   markDocument(messageId: string, opts?: PinLevelOptions): string {
-    this.requireLoadedBranch('markDocument');
-    const id = `pin-${this.pinIdCounter++}`;
-    this.pins.push({
-      id,
-      firstMessageId: messageId,
-      lastMessageId: messageId,
-      kind: 'document',
-      name: opts?.name,
-      created: Date.now(),
-      ...normalizePinLevels(opts),
-    });
-    this.persistPins();
-    return id;
+    return this.storePin('markDocument', 'document', messageId, messageId, opts);
   }
 
   /**
@@ -4409,6 +4407,144 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    */
   pinAtLevel(firstMessageId: string, lastMessageId: string, level: number, opts?: { name?: string }): string {
     return this.pinRange(firstMessageId, lastMessageId, { name: opts?.name, level });
+  }
+
+  /**
+   * Store a new pin, for `pinRange` and `markDocument`. The options (which can
+   * have getters) are read before anything of the branch is, and the warning is
+   * logged once the pin is stored: either can run host code that unpins or
+   * switches the branch.
+   */
+  private storePin(
+    entrypoint: string,
+    kind: ProtectedRange['kind'],
+    firstMessageId: MessageId,
+    lastMessageId: MessageId,
+    opts?: PinLevelOptions,
+  ): string {
+    const name = opts?.name;
+    const bounds = normalizePinLevels(opts);
+    this.requireLoadedBranch(entrypoint);
+    const { span, warning } = this.toolPairSpan(firstMessageId, lastMessageId, bounds);
+    const id = `pin-${this.pinIdCounter++}`;
+    this.pins.push({ id, ...span, kind, name, created: Date.now(), ...bounds });
+    this.persistPins();
+    if (warning !== undefined) {
+      try {
+        this.diag.warn(`[autobiographical] ${id} ${warning}`);
+      } catch {
+        // The pin is stored: a logger that throws mustn't keep its id from the caller.
+      }
+    }
+    return id;
+  }
+
+  /** Whether a new pin over one half of a tool call and its result is stored
+   *  over both (`toolPairSpan`). */
+  protected get pinsWholeToolPairs(): boolean {
+    return true;
+  }
+
+  /**
+   * The ids a new pin is stored with: those it names, or a wider span where
+   * it covers only one half of a tool call and its result (#564). A result
+   * whose call is folded is dropped by pairing repair, and a call whose
+   * result is folded gets a stub.
+   *
+   * A pin is one range, so the messages between the halves are covered too,
+   * and the other halves of their calls and results in turn. Three things
+   * keep that short:
+   *  - a half more than PAIRING_REACH messages from its other half isn't
+   *    followed: with every message between them raw, pairing repair doesn't
+   *    reach that far;
+   *  - the span grows by at most PAIRING_REACH messages at each end;
+   *  - it doesn't grow over a message locked with `lockChunk`, whose lock a
+   *    pin would override or, under kv-unified, contradict. Locks are read
+   *    only under adaptive resolution, so a stored lock isn't seen without it.
+   * A message stored in parts counts as one under adaptive resolution, and
+   * what a span covers of it is what `pinPositions` says (`spanPositions`).
+   * Where a named message isn't in the strategy's view, the ids stay as named
+   * and `warning` says so. Otherwise the span grows for the pairs in view, and
+   * a covered half whose other half isn't covered still gives a warning. That
+   * checks for a covered partner, not that a compile sends every result. The
+   * caller logs the warning, after the pin's id.
+   *
+   * A positive effective bound (a valid `level`, otherwise a valid `maxLevel`)
+   * keeps the named ids, whether or not the solver reads it now: where one
+   * does, a bound takes a raw pin's place, so over more messages it could fold
+   * one that another pin keeps raw.
+   */
+  private toolPairSpan(
+    firstMessageId: MessageId,
+    lastMessageId: MessageId,
+    bounds: { level?: number; maxLevel?: number },
+  ): { span: { firstMessageId: MessageId; lastMessageId: MessageId }; warning?: string } {
+    const named = { firstMessageId, lastMessageId };
+    const store = this.hostContext?.messageStore;
+    if (!store || !this.pinsWholeToolPairs || (bounds.level ?? bounds.maxLevel ?? 0) > 0) return { span: named };
+    const messages = store.getAll();
+    const a = messages.findIndex((m) => m.id === firstMessageId);
+    const b = lastMessageId === firstMessageId ? a : messages.findIndex((m) => m.id === lastMessageId);
+    if (a < 0 || b < 0) {
+      return {
+        span: named,
+        warning: `names a message that isn't in the strategy's view (removed, filtered out or not presented yet), so it ` +
+          `is stored as named and doesn't follow tool calls to their results: once the message is there, remove the pin and pin again`,
+      };
+    }
+    const whole = this.config.adaptiveResolution === true;
+    const bodyOf = (i: number): { from: number; to: number } => (whole ? bodyBoundsIn(messages, i) : { from: i, to: i });
+
+    // How far the span may grow: `floor` to `ceiling` by count, `lowest` to `highest` with the locks.
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    let floor = bodyOf(lo).from;
+    let ceiling = bodyOf(hi).to;
+    for (let n = 0; n < PAIRING_REACH && floor > 0; n++) floor = bodyOf(floor - 1).from;
+    for (let n = 0; n < PAIRING_REACH && ceiling < messages.length - 1; n++) ceiling = bodyOf(ceiling + 1).to;
+    const isLocked = (i: number): boolean => whole && this.locked.has(messages[i]!.id);
+    let lowest = lo;
+    let highest = hi;
+    while (lowest > floor && !isLocked(lowest - 1)) lowest--;
+    while (highest < ceiling && !isLocked(highest + 1)) highest++;
+
+    // Each row's message, counted from the floor: the parts of one share a number.
+    const numbers = [0];
+    for (let i = floor + 1; i <= ceiling; i++) {
+      numbers.push(numbers.at(-1)! + (whole && continuesBody(messages[i - 1], messages[i]) ? 0 : 1));
+    }
+    const { blocks, where } = toolBlocksIn(messages, floor, ceiling);
+    const pairs = answeredCallIndexes(blocks).flatMap((call, result) => (call === undefined ? [] : [{ call, result }]));
+
+    // The rows whose ids the pin stores, and the rows it covers with them.
+    let first = lo;
+    let last = hi;
+    let covered = new Set(this.spanPositions(first, last, messages));
+    const isCovered = (k: number): boolean => covered.has(where[k]!.message);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const { call, result } of pairs) {
+        if (isCovered(call) === isCovered(result)) continue;
+        const other = where[isCovered(call) ? result : call]!.message;
+        if (other < lowest || other > highest) continue;
+        if (numbers[where[result]!.message - floor]! - numbers[where[call]!.message - floor]! > PAIRING_REACH) continue;
+        first = Math.min(first, other);
+        last = Math.max(last, other);
+        covered = new Set(this.spanPositions(first, last, messages));
+        grew = true;
+      }
+    }
+
+    const together = new Set(pairs.filter((p) => isCovered(p.call) && isCovered(p.result)).flatMap((p) => [p.call, p.result]));
+    const alone = blocks.some((_, k) => isCovered(k) && !together.has(k));
+    return {
+      span: first === lo && last === hi ? named : { firstMessageId: messages[first]!.id, lastMessageId: messages[last]!.id },
+      ...(alone && {
+        warning: `covers a tool call or a result without its other half, which is not in the strategy's view, outside ` +
+          `the limit of ${PAIRING_REACH} messages for a pair and at each end of the pin, or behind a locked message: a compile can leave ` +
+          `out the half that is pinned`,
+      }),
+    };
   }
 
   /** Remove a pin or document mark by id. Returns true if removed. */
@@ -4660,8 +4796,11 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     const first = positionOf.get(pin.firstMessageId);
     const last = positionOf.get(pin.lastMessageId);
     if (first === undefined || last === undefined) return undefined;
-    const lo = Math.min(first, last);
-    const hi = Math.max(first, last);
+    return this.spanPositions(Math.min(first, last), Math.max(first, last), messages);
+  }
+
+  /** `pinPositions` for a pin whose ids name the messages at `lo` and `hi`. */
+  private spanPositions(lo: number, hi: number, messages: readonly StoredMessage[]): number[] {
     const whole = this.config.adaptiveResolution === true;
     const from = whole ? bodyBoundsIn(messages, lo).from : lo;
     const to = whole ? bodyBoundsIn(messages, hi).to : hi;
@@ -24715,7 +24854,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
   }
 
   private lookAheadEnd(entries: ContextEntry[], afterIndex: number, unitOf: (entry: ContextEntry) => ContextEntry): number {
-    const LOOKAHEAD = 6;
+    const LOOKAHEAD = PAIRING_REACH - 1;
     let end = afterIndex + 1;
     for (let units = 0, unit = unitOf(entries[afterIndex]!); end < entries.length; end++) {
       const next = unitOf(entries[end]!);

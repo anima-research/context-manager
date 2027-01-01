@@ -383,6 +383,21 @@ describe('messages whose content stays in the store', () => {
     await manager.close();
   });
 
+  it('a pin follows calls to their results without reading the messages it covers', async () => {
+    const seen = placeItems();
+    const manager = await filled(200, (i) => (i === 9 ? [...text('looking'), { type: 'tool_use', id: 'c', name: 'look', input: {} }]
+      : i === 10 ? [{ type: 'tool_result', toolUseId: 'c', content: 'seen' }] : text(`line ${i}`)) as never);
+    await manager.close();
+    const again = await open();
+    const rows = all(again);
+    assert.ok(rows.slice(0, 190).every((row) => factsOf(row)), 'premise: the messages are light');
+    seen.read.length = 0;
+    again.pinRange(rows[10]!.id, rows[180]!.id);
+    assert.deepEqual(again.listPins().map((p) => [p.firstMessageId, p.lastMessageId]), [[rows[9]!.id, rows[180]!.id]]);
+    assert.equal(seen.read.length, 0, 'messages read');
+    await again.close();
+  });
+
   it('on a published chronicle one compression reads the summary list once', async () => {
     unplaceItems();
     clean();

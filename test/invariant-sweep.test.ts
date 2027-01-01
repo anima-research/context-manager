@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { KNOWN_FAILURES } from './_harness/sweep-known-failures.js';
 import type { WatchedCall, WatchedTurn } from './_harness/strategy-runner.js';
 import { commandFor, DRAIN_STEPS, generateStore, MODES, runStore, sweepSeed } from './_harness/sweep.js';
-import { SUMMARIZER_LIMIT } from './_harness/sweep-view.js';
+import { SUMMARIZER_LIMIT, unitsOf } from './_harness/sweep-view.js';
 
 const SEEDS = [10, 13, 17, 19, 32];
 
@@ -56,6 +56,23 @@ describe('invariant sweep over generated stores', () => {
     };
     assert.deepEqual(await run(), await run());
   });
+
+  for (const mode of MODES.keys()) {
+    if (!mode.startsWith('autobiographical')) continue;
+    it(`${mode}: a pin on one message of a call and its results covers them all (#564)`, async () => {
+      const known = KNOWN_FAILURES.find(({ kind }) => kind === 'a pin covers only part of a call and its results')!;
+      for (const store of [{ ...known.shownBy, mode }, generateStore(2, mode)]) {
+        assert.deepEqual(store.ops.flatMap((op) => (op.op === 'pin' ? [op.alone] : [])), [true], 'premise: the store makes one pin, on one message');
+        const { found, turns } = await runStore(store);
+        assert.ok(!found.some(({ kind }) => kind === known.kind || kind.startsWith('a crash')), JSON.stringify(found));
+        const { back } = store.ops.find((op) => op.op === 'pin')!;
+        const { stored } = turns.find(({ pins }) => pins.length > 0)!;
+        const { rows } = unitsOf(stored).find((unit) => unit.rows.includes(stored.at(-1 - back)!))!;
+        assert.ok(rows.length > 1, 'premise: the pinned message is one of a call and its results');
+        assert.deepEqual(turns.at(-1)!.pins, [[rows[0]!.id, rows.at(-1)!.id]], 'the pin is stored over that call and all its results');
+      }
+    });
+  }
 
   for (const { issue, kind, modes, shownBy } of KNOWN_FAILURES) {
     it(`known failure, ${issue}: ${kind} (${modes.source})`, async () => {

@@ -66,6 +66,17 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     return false;
   }
 
+  /**
+   * Off until #566: rebuildChunks here doesn't close a chunk at a gap a pin
+   * leaves, so a wider pin can give a store a summary with a gap in it, which
+   * kv-unified refuses at every compile, also once the pin is gone. Only new
+   * pins: ranges already stored in the namespace, widened ones included, are
+   * read as they are.
+   */
+  protected override get pinsWholeToolPairs(): boolean {
+    return false;
+  }
+
   protected mergeLiveL1Ids(stored?: ReadonlyMap<string, SummaryEntry | undefined>): ReadonlySet<string> {
     // Like rebuildChunks' coverage map, later archived L1s own shared rows,
     // even if already parented. Recut chunks need not link to those L1s.

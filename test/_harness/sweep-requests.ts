@@ -26,7 +26,7 @@ const isEdge = (view: StoreView, request: Request, a: StoredMessage, b: StoredMe
     step.owners.has(b.id) && step.owners.get(a.id) !== step.owners.get(b.id) && (step.owners.has(a.id) || wasInHead(step, a))));
 
 function causeOf(view: StoreView, request: Request, a: StoredMessage, b: StoredMessage | undefined): string {
-  // #564: pinPositions widens a pin to a message's shards, not to the other half of a call.
+  // #564: KnowledgeStrategy stores a pin on one half of a call as named; AutobiographicalStrategy widens it.
   if (b && view.now.pinned.has(a) !== view.now.pinned.has(b)) return 'a pin covers only part of a call and its results';
   // #315: headWindowTokens ends the head window at any message.
   if (b && isHeadEdge(view, request, b)) return `the head window ends ${has(a, 'call') ? 'between a call and its results' : 'between the results of a call'}`;

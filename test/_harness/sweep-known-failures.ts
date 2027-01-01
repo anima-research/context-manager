@@ -148,7 +148,7 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     shownBy: inStore('autobiographical/kv-stable', [say(120), together(1, 60, 560), say(150), say(150)]),
   },
   {
-    issue: '#457', kind: 'a pin covers only part of a call and its results', modes: FOLDING, avoided: true,
-    shownBy: inStore('autobiographical/kv-stable', [together(1, 60, 15), pinHalf(0), say(150), say(150)]),
+    issue: '#564', kind: 'a pin covers only part of a call and its results', modes: KNOWLEDGE, avoided: true,
+    shownBy: inStore('knowledge/kv-stable', [together(1, 60, 15), pinHalf(0), say(150), say(150)]),
   },
 ];

@@ -4239,7 +4239,19 @@ export class ContextManager {
    * `maxLevel`, as `ProtectedRange` describes. Anywhere else the range is
    * raw. Where bounds are read and pins overlap at a message, the bound
    * `ProtectedRange` names holds it, which can compress a message a raw pin
-   * covers. Returns the new pin id.
+   * covers.
+   *
+   * `AutobiographicalStrategy` widens a new raw pin that covers only one half
+   * of a tool call and its result, like a single range pin over both: it
+   * includes the messages between them, and follows the other pairs it meets,
+   * up to 7 messages per pair and 7 extra messages at each end. A positive
+   * effective bound (a valid `level`, otherwise a valid `maxLevel`) keeps the
+   * named ids under every solver. `KnowledgeStrategy` doesn't widen new pins,
+   * but still reads widened ranges already stored in its namespace. Pin after
+   * the calls and results are in the strategy's view (after `presentRows`
+   * where a host uses it): the pin widens for the pairs it finds, and later
+   * arrivals don't extend it. Returns the new pin id; `listPins` shows the
+   * range it was stored with.
    *
    * Throws if the active strategy doesn't support pins.
    */
@@ -4283,7 +4295,8 @@ export class ContextManager {
    * Under `kv-stable`, a mark with `level` (not `maxLevel`) holds whole each
    * summary it reaches, so a locked part that shares a summary with a part
    * the mark covers renders at the level the mark holds that summary at.
-   * Returns the new pin id.
+   * `AutobiographicalStrategy` widens a raw mark on one half of a tool call
+   * and its result as `pinRange` does. Returns the new pin id.
    */
   markDocument(messageId: MessageId, opts?: PinLevelOptions): string {
     this.requireInitialized('markDocument');
