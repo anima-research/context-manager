@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { OpenAIResponsesFormatter, type ContentBlock } from '@animalabs/membrane';
 import { AutobiographicalStrategy, OverBudgetError } from '../src/index.js';
 import type { StoredMessage } from '../src/types/index.js';
@@ -304,8 +305,13 @@ describe('a Responses reply stored in parts goes out of the middle in the item o
           assert.ok(place === 'raw in the middle' ? start > res! : start === 0, `premise: the reply renders ${place} (recent starts ${start})`);
 
           const compiled = (await o.manager.compile(BIG)).messages as Sent[];
-          const items = new OpenAIResponsesFormatter().buildMessages(compiled as never, { participantMode: 'multiuser', assistantParticipant: 'a' } as never).messages as unknown[];
-          assert.deepEqual(items.slice(1, 5), [
+          const items = new OpenAIResponsesFormatter().buildMessages(compiled as never, { participantMode: 'multiuser', assistantParticipant: 'a' } as never).messages as unknown as Array<Record<string, unknown>>;
+          // From 0.11.0 the formatter marks a cache breakpoint with `cache_control` on the item, which its adapter
+          // turns into the API's own field or takes off before it sends. Where kv-unified marks isn't this test's question.
+          // Only that mark comes off: any other `cache_control` would be a stray one, and fails the comparison.
+          const unmarked = items.map(({ cache_control: mark, ...item }) =>
+            mark === undefined || isDeepStrictEqual(mark, { type: 'ephemeral' }) ? item : { ...item, cache_control: mark });
+          assert.deepEqual(unmarked.slice(1, 5), [
             reasoning,
             fn,
             { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: said }] },
