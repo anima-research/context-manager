@@ -5100,7 +5100,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * authored node identity. With the list this instance holds as `stored`
    * (readStoredSummaries), memory is compared with itself. Recall variants
    * built that way are checked against the store only by storedRecallVariants,
-   * and only while nothing has written the list since.
+   * and only while this instance still holds the list as the store does.
    */
   private persistedCanonicalSummariesById(stored = this.storedSummaries()): Map<string, SummaryEntry> {
     if (!Array.isArray(stored)) return new Map();
@@ -5125,11 +5125,12 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * The recall variants whose parent, and every summary under it, the store itself holds as the variant was built from.
    * They were built before the first call, from the held list where it was the store's as of the revision `heldAt`. While
    * the store is still there, one read now says what it would have said then, and only a refused compression pays for it.
-   * Where they were built from the store itself, or something has written the list since, they stand as decided before the
-   * call: the canonical request's other recall pairs are as old as they are, so leaving one out could send older text.
+   * Where they were built from the store itself, or something has written the list since, or a write of this instance's
+   * failed (memory has that change, and the requests built before it don't), they stand as decided before the call: the
+   * canonical request's other recall pairs are as old as they are, so leaving one out could send older text.
    */
   private storedRecallVariants(variants: RecallCurveVariant[], position: ReadonlyMap<string, number>, heldAt: number | null | undefined): RecallCurveVariant[] {
-    if (heldAt === undefined || this.stateRevision(this.summariesStateId) !== heldAt) return variants;
+    if (heldAt === undefined || this.stateRevision(this.summariesStateId) !== heldAt || !this.stillHeldAsStored(this.summariesStateId)) return variants;
     const stored = this.persistedCanonicalSummariesById();
     const isStored = ({ parent, children }: RecallCurveVariant) => [parent, ...children].every((node) => {
       const held = stored.get(node.id);

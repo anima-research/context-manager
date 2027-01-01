@@ -14,11 +14,11 @@ const SUMMARIES = 'default/autobio:summaries';
 /** A summary only another writer knows. */
 const FOREIGN = { id: 'L9-900', level: 9, content: 'x', tokens: 1, sourceLevel: 8, sourceIds: ['gone'], sourceRange: { first: 'gone', last: 'gone' }, created: 1 };
 
-/** Answers in a later job, as a real call does, with `during` run before it. While `refuse` is set, every request is kept as text and refused. */
+/** Answers in a later job, as a real call does, with `during` run before it. While `refuse` is set, every request is kept whole, as text, and refused. */
 function model() {
   const state = { refuse: false, refused: [] as string[], text: 'A summary of what happened.', during: (): void => {} };
-  const complete = async (request: { messages: unknown }) => {
-    if (state.refuse) state.refused.push(JSON.stringify(request.messages));
+  const complete = async (request: unknown) => {
+    if (state.refuse) state.refused.push(JSON.stringify(request));
     await new Promise(setImmediate);
     state.during();
     return {
@@ -188,6 +188,18 @@ describe('summaries held as the store holds them', () => {
     ['another manager edits a child of its parent', (parent, other) => other.editSummaryText(parent.sourceIds[0]!, 'edited meanwhile', { by: 'another manager' }, { apply: true })],
     ['another manager takes out a row under its parent', (parent, other) => other.retractRows([parent.sourceRange.first], { undone: true })],
     ['the same manager takes out a row under its parent', (parent, _other, own) => own.retractRows([parent.sourceRange.first], { undone: true })],
+    ["the same manager's edit of a child of its parent is refused by the store", (parent, _other, own) => {
+      const store = own.getStore();
+      const write = store.editStateItem;
+      store.editStateItem = () => { throw new Error('zz no write'); };
+      try {
+        assert.throws(() => own.editSummaryText(parent.sourceIds[0]!, 'edited meanwhile', { by: 'test' }, { apply: true }), /zz no write/);
+      } finally {
+        store.editStateItem = write;
+      }
+      assert.equal(own.getSummary(parent.sourceIds[0]!)!.content, 'edited meanwhile', 'premise: only memory has the edit');
+      assert.ok(!stored(store).some((row) => row.content === 'edited meanwhile'), 'premise: only memory has the edit');
+    }],
   ] as Array<[string, (parent: SummaryEntry, other: ContextManager, own: ContextManager) => void]>) {
     it(`the newest parent's recall variant is sent as built before the first call where ${what} during it`, async (t) => {
       const calls = model();
@@ -203,11 +215,12 @@ describe('summaries held as the store holds them', () => {
       const second = await ContextManager.open({ store, strategy: new Counted(strategy['config']), membrane: model().membrane });
       t.after(() => second.close());
       let writes = 0;
-      calls.during = () => { if (calls.refuse && writes++ === 0) write(parent, second, manager); };
+      calls.during = () => { if (calls.refuse && writes === 0) { write(parent, second, manager); writes++; } };
       await refused(manager, strategy, calls);
       assert.ok(writes > 0, 'premise: the write came during the canonical call');
       // The whole request: the canonical one, with the parent's pair replaced by its children's.
-      const expected = JSON.parse(calls.refused[0]!) as Array<{ participant: string; content: unknown }>;
+      const request = JSON.parse(calls.refused[0]!) as { messages: Array<{ participant: string; content: unknown }> };
+      const expected = request.messages;
       const pair = expected.findIndex((message) => JSON.stringify(message.content).includes(`Recall memory ${parent.id}.`));
       assert.ok(JSON.stringify(expected[pair + 1]!.content).includes(parent.content), 'premise: the canonical request shows the parent');
       const { participant } = expected[pair + 1]!;
@@ -215,7 +228,7 @@ describe('summaries held as the store holds them', () => {
         { participant: 'Context Manager', content: [{ type: 'text', text: `[CM] Recall memory ${child.id}.` }] },
         { participant, content: [{ type: 'text', text: child.content }] },
       ]));
-      assert.deepEqual(JSON.parse(calls.refused[1]!), expected);
+      assert.deepEqual(JSON.parse(calls.refused[1]!), request);
       assert.ok(!calls.refused[1]!.includes(parent.content), "the parent's old text is not sent again");
     });
   }
@@ -235,7 +248,7 @@ describe('summaries held as the store holds them', () => {
       await manager.compile({ maxTokens: 100_000, reserveForResponse: 0 }); // queues the refused chunks again
       await manager.tick();
     }
-    assert.equal(new Set(calls.refused).size, calls.refused.length, 'no request was sent twice');
+    assert.equal(new Set(calls.refused.map((sent) => JSON.stringify((JSON.parse(sent) as { messages: unknown }).messages))).size, calls.refused.length, 'no request was sent twice');
   });
 
   // getSummary hands out memory's own entry, and nothing tells the strategy that a host changed it.
