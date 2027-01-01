@@ -153,14 +153,14 @@ describe('summaries held as the store holds them', () => {
     });
   }
 
-  it('a refused compression reads the stored list once for all its recall variants', async (t) => {
+  it('each refused compression reads the stored list once, for all its recall variants', async (t) => {
     const calls = model();
     const { manager, strategy } = await open(t, 3, calls);
     await take(manager, 60);
     strategy.reads = 0;
     const { variants, compressions } = await refused(manager, strategy, calls);
     assert.ok(variants.length > compressions, `premise: more variants (${variants.length}) than compressions (${compressions})`);
-    assert.ok(strategy.reads <= compressions, `${strategy.reads} reads for ${compressions} refused compressions`);
+    assert.equal(strategy.reads, compressions);
   });
 
   it('a recall variant the store does not hold leaves its turn to the next one, and is named once', async (t) => {
