@@ -1,11 +1,11 @@
 /**
  * The images a block list carries, as a provider receives them, and their
- * inline size. The live window's image strip (both strategies) and the
- * compression prompt's image cap count and strip with these, so the two
- * never disagree about what an image is or how large it is.
+ * inline size. The live window's image strip (both strategies), passthrough's
+ * image ceilings and the compression prompt's image cap count and strip with
+ * these, so they never disagree about what an image is or how large it is.
  */
 import type { ContentBlock } from '@animalabs/membrane';
-import { releaseEditedRawForms } from './raw-forms.js';
+import { noteReplacedSplitImages, releaseEditedRawForms } from './raw-forms.js';
 
 /**
  * True for a block a provider receives as an image: an `image` block, or a
@@ -99,11 +99,16 @@ export function strippedImageSaving(image: ContentBlock, placeholderPrice: numbe
  * replaced. A block is copied only when an image in it is replaced or it
  * gives up a raw form it shared with one; every other block keeps its
  * identity. Returns `content` itself when nothing was replaced.
+ *
+ * Compression requests use this one: they're identified by a hash of all
+ * they hold, raw forms included, so what it returns for a stored message
+ * must not change between versions. `release` is replaceLiveImages' own.
  */
 export function replaceImages(
   content: ContentBlock[],
   strip: (image: ContentBlock) => boolean,
   placeholder: string,
+  release = releaseEditedRawForms,
 ): ContentBlock[] {
   let changed = false;
   const next = content.map((block) => {
@@ -119,5 +124,21 @@ export function replaceImages(
     changed = true;
     return { ...block, content: inner } as ContentBlock;
   });
-  return changed ? releaseEditedRawForms(content, next) : content;
+  return changed ? release(content, next) : content;
+}
+
+/**
+ * replaceImages for the live request. A result membrane's XML loop split
+ * around its images keeps its `rawXml`, with the placeholder written into
+ * it, so the XML formatter still sends the images it has left.
+ */
+export function replaceLiveImages(
+  content: ContentBlock[],
+  strip: (image: ContentBlock) => boolean,
+  placeholder: string,
+): ContentBlock[] {
+  return replaceImages(content, strip, placeholder, (was, now) => {
+    const { before, after } = noteReplacedSplitImages(was, now, placeholder);
+    return releaseEditedRawForms(before, after);
+  });
 }

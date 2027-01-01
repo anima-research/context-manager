@@ -81,7 +81,10 @@ async function drain(manager: ContextManager): Promise<void> {
   throw new Error('drain: queue did not converge within 500 ticks');
 }
 
-async function runWorkload(maxCompressionImageBytes: number): Promise<NormalizedRequest[]> {
+/** A tool round's results, with an image inside. */
+const RESULTS = [{ type: 'tool_result', toolUseId: 'tu_1', content: [t('rendered:'), image()] } as unknown as ContentBlock];
+
+async function runWorkload(maxCompressionImageBytes: number, results = RESULTS): Promise<NormalizedRequest[]> {
   cleanup();
   const { membrane, calls } = createCapturingMembrane();
   const strategy = new AutobiographicalStrategy({
@@ -112,8 +115,8 @@ async function runWorkload(maxCompressionImageBytes: number): Promise<Normalized
       // strips. A top-level user image rides along two turns later.
       manager.addMessage('agent', [
         t('let me look at the plot'),
-        { type: 'tool_use', id: 'tu_1', name: 'render_plot', input: {} } as ContentBlock,
-        { type: 'tool_result', toolUseId: 'tu_1', content: [t('rendered:'), image()] } as unknown as ContentBlock,
+        ...results.map((r) => ({ type: 'tool_use', id: (r as { toolUseId: string }).toolUseId, name: 'render_plot', input: {} }) as ContentBlock),
+        ...results,
       ]);
     } else if (i === 5) {
       manager.addMessage('user', [t('here is a screenshot'), image()]);
@@ -155,5 +158,21 @@ describe('compression prompt image cap applies to the WIRE messages', () => {
       withImages.length >= 1,
       'expected at least one mint to carry the chunk images under a 20MB budget',
     );
+  });
+
+  // A request is identified by a hash of all it holds, serialized, key order
+  // included. Were these blocks to change, a chunk quarantined before an
+  // upgrade would be tried again, at a cost, though the provider would be sent
+  // the same.
+  it('a result split around its images gives up its raw text and keeps its offset, as in requests already quarantined', async () => {
+    const rawXml = '<function_results>\n<result>\n<stdout>\nrendered:\n</stdout>\n</result>\n<result>\n<stdout>\ntail\n</stdout>\n</result>\n</function_results>';
+    const split = { type: 'tool_result', toolUseId: 'tu_1', content: [t('rendered:'), image(), image()], rawXmlImagesAt: rawXml.indexOf('\n</stdout>') };
+    const beside = { type: 'tool_result', toolUseId: 'tu_2', content: 'tail' };
+    const calls = await runWorkload(PNG_DATA.length, // room for one of the two
+      [{ ...split, rawXml }, { ...beside, rawXml }] as unknown as ContentBlock[]);
+    const sent = calls.map((r) => blocksWhere(r, (b) => b.type === 'tool_result')).filter((found) => found.length > 0);
+    assert.ok(sent.length >= 1, 'a mint carried the round');
+    const expected = [{ ...split, content: [t('rendered:'), image(), t(IMAGE_PLACEHOLDER)] }, beside];
+    for (const found of sent) assert.equal(JSON.stringify(found), JSON.stringify(expected));
   });
 });

@@ -22,7 +22,7 @@ import type { ContentBlock } from '@animalabs/membrane';
 import type { JsStore } from '@animalabs/chronicle';
 import { OverBudgetError } from '../adaptive/picker.js';
 import { observeStoreBranch, type StoreBranchGeneration } from '../branch-generation.js';
-import { hasImage, imagesIn, inlineImageBytes, replaceImages, strippedImageSaving } from '../inline-images.js';
+import { hasImage, imagesIn, inlineImageBytes, replaceLiveImages, strippedImageSaving } from '../inline-images.js';
 import { capContent, cappedPriceExtra } from './message-cap.js';
 import {
   DEFAULT_IMAGE_CEILING,
@@ -123,7 +123,7 @@ export interface WindowedPassthroughOptions {
 /** Text substituted for an image block once it leaves the live-image window
  *  (identical to the autobiographical strategy's placeholder, so a merged
  *  timeline reads the same in both agents' windows). */
-const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
+export const IMAGE_PLACEHOLDER = '[image not shown: this context keeps only some images]';
 
 /** The live-image policy's verdicts, by message position (see liveImagePolicy). */
 interface ImagePolicy {
@@ -968,7 +968,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
   /**
    * The policy's verdict on every image of the messages from `from` to the
    * newest (`strips`, true where the placeholder replaces it, in the order
-   * `imagesIn` and `replaceImages` visit a message's images), and the tokens
+   * `imagesIn` and `replaceLiveImages` visit a message's images), and the tokens
    * each message's estimate gives back for the images it loses (`saved`).
    * `select` prices the window by `saved` and applies `strips` to what it
    * emits (stripImages), so the verdicts it prices are the ones the strip
@@ -1057,7 +1057,7 @@ export class WindowedPassthroughStrategy implements ContextStrategy {
       const strips = policy.strips[entry.index];
       if (!strips) continue;
       let k = 0;
-      entry.content = replaceImages(entry.content, () => strips[k++]!, IMAGE_PLACEHOLDER);
+      entry.content = replaceLiveImages(entry.content, () => strips[k++]!, IMAGE_PLACEHOLDER);
     }
   }
 

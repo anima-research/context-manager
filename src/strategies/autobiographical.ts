@@ -104,7 +104,7 @@ import { canonicalJson } from '../canonical-json.js';
 import { isThinkingBlock, withoutThinking } from '../thinking-binding.js';
 import { releaseEditedRawForms, releaseSharedRawFormsOnMove, releaseTrailingReasoning, releaseVanishedRawForms, withoutRawForms } from '../raw-forms.js';
 import { CompressionWithdrawn, isCompressionWithdrawn } from '../compression-withdrawn.js';
-import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, strippedImageSaving } from '../inline-images.js';
+import { hasImage, imagePayload, imagesIn, inlineImageBytes, isImageBlock, replaceImages, replaceLiveImages, strippedImageSaving } from '../inline-images.js';
 import { CAP_OMISSION_TEXT, capContent, cappedPriceExtra, cappedWhole, isCapMarker, isEmptyTextBlock } from './message-cap.js';
 import {
   DEFAULT_IMAGE_CEILING,
@@ -23006,9 +23006,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
             keeps.push(judged?.keep ?? false);
           }
         }
-        // replaceImages asks about each image once, in imagesIn's order.
+        // replaceLiveImages asks about each image once, in imagesIn's order.
         let next = 0;
-        entries[idx].content = replaceImages(entries[idx].content, () => !keeps[next++],
+        entries[idx].content = replaceLiveImages(entries[idx].content, () => !keeps[next++],
           AutobiographicalStrategy.IMAGE_PLACEHOLDER);
       }
       if (ruleReplaced) {
@@ -23066,8 +23066,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
       // Every image the entry carries, nested in a tool_result included, in
       // the order postStripEstimates and imageStripReplay count them. A block
       // is copied only when an image in it goes, and the raw forms an edited
-      // block carried are released, so a replay can't bring the image back.
-      entry.content = replaceImages(entry.content, () => {
+      // block carried are released, or for a split result rewritten, so a
+      // replay can't bring the image back.
+      entry.content = replaceLiveImages(entry.content, () => {
         if (imagesOf[k]![next++]?.keep) return false;
         // Stats-neutral: the bucket stays as its path tallied it (see the
         // doc above). selectAdaptive tallies at post-strip prices, so

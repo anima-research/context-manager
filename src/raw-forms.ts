@@ -7,7 +7,9 @@
  *   - the Anthropic XML (prefill) formatter replays `rawXml` on `tool_use` and
  *     `tool_result` blocks: the original `<function_calls>` or
  *     `<function_results>` text, shared by every block parsed from it, written
- *     once per run of blocks that carry it;
+ *     once per run of blocks that carry it. A result with `rawXmlImagesAt`
+ *     also sends the images in its `content`, at that offset in the text
+ *     (see {@link noteReplacedSplitImages});
  *   - the OpenAI Responses formatter emits `rawItem`, the provider-native item,
  *     from any block that carries one. A message item with several text parts
  *     gives each part's block the same item, written once per message, keyed
@@ -53,9 +55,9 @@
  * (stripEmptyTextBlocks), so there it doesn't ship at all.
  */
 
-import type { ContentBlock } from '@animalabs/membrane';
+import { AnthropicXmlFormatter, type ContentBlock } from '@animalabs/membrane';
 
-type RawFormCarrier = { rawXml?: unknown; rawItem?: unknown };
+type RawFormCarrier = { rawXml?: unknown; rawXmlImagesAt?: unknown; rawItem?: unknown };
 
 function xmlKey(block: ContentBlock): string | undefined {
   // The XML formatter replays `rawXml` only for runs of tool_use and
@@ -155,6 +157,70 @@ export function releaseEditedRawForms(
     return next;
   });
   return changed ? result : after;
+}
+
+/**
+ * Keep the replay of a split result true after images in it were replaced in
+ * the live request (replaceLiveImages).
+ *
+ * Membrane's XML tool loop sends a result's images between the two parts of
+ * its `<function_results>` text, so the text holds none of them: the
+ * formatter sends them from `content`, at `rawXmlImagesAt`, and only while
+ * the result carries both. Released, the images still in `content` would be
+ * described in text instead of sent. So here `note` is written into the text
+ * at the split, once for each image replaced, and every result of its round
+ * takes the new text. The offset moves past the notes, or goes when no image
+ * is left. Where the results that share the text aren't whole rounds, which
+ * of them are this one's can't be told, and the text is released.
+ *
+ * `after` is `before` with images replaced by text, block for block. Returns
+ * both for releaseEditedRawForms, which then leaves the new text alone, and
+ * the old text of another block that reads the same.
+ */
+export function noteReplacedSplitImages(
+  before: readonly ContentBlock[],
+  after: readonly ContentBlock[],
+  note: string,
+): { before: ContentBlock[]; after: ContentBlock[] } {
+  type Result = ContentBlock & RawFormCarrier & { content?: unknown };
+  const was = [...before] as Result[];
+  const now = [...after] as Result[];
+  before.forEach((block, i) => {
+    const { type, rawXml, rawXmlImagesAt: at, content } = block as Result;
+    if (after[i] === block || type !== 'tool_result' || typeof rawXml !== 'string' || typeof at !== 'number') return;
+    // Where the formatter wouldn't split the text, it sends no image from it.
+    if (at <= 0 || !['\n</stdout>', '\n</error>'].some((close) => rawXml.startsWith(close, at))) return;
+    const left = now[i]!.content as ContentBlock[];
+    const replaced = (content as ContentBlock[]).filter((sub, k) => sub !== left[k]).length;
+    const notes = (rawXml[at - 1] === '\n' ? '' : '\n') + Array(replaced).fill(note).join('\n');
+    const text = rawXml.slice(0, at) + notes + rawXml.slice(at);
+    // Another round's results can read the same and sit right beside these.
+    // Membrane replays such a run one block at a time, each as many results as
+    // it reads from the text, and starts a new block at a second split. Where
+    // the run is whole rounds, those blocks are the rounds.
+    const shares = (b: Result | undefined): boolean => b?.type === 'tool_result' && b.rawXml === rawXml;
+    let start = i;
+    let end = i + 1;
+    while (shares(before[start - 1])) start--;
+    while (shares(before[end])) end++;
+    const size = new AnthropicXmlFormatter().parseContentBlocks(rawXml).filter((b) => b.type === 'tool_result').length;
+    if ((end - start) % size !== 0) return; // NaN for a text with no result
+    const splitIn = new Set<number>();
+    for (let k = start; k < end; k++) {
+      if (typeof (before[k] as Result).rawXmlImagesAt !== 'number') continue;
+      const round = Math.floor((k - start) / size);
+      if (splitIn.has(round)) return;
+      splitIn.add(round);
+    }
+    const first = i - ((i - start) % size);
+    for (let k = first; k < first + size; k++) {
+      was[k] = withoutRawForms(was[k]!, new Set([xmlKey(block)!]));
+      now[k] = { ...now[k]!, rawXml: text } as Result;
+    }
+    if (left.some((sub) => sub.type === 'image')) now[i]!.rawXmlImagesAt = at + notes.length;
+    else delete now[i]!.rawXmlImagesAt;
+  });
+  return { before: was, after: now };
 }
 
 /**
