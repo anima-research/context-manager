@@ -28,6 +28,17 @@ export function withNamespace(message: string, namespace: string): string {
 }
 
 /**
+ * A namespace for the end of a line that must stay one line and name it:
+ * as it is, or quoted as JSON where it is empty or holds a line break or
+ * another control character.
+ */
+export function namespaceOnOneLine(namespace: string): string {
+  if (namespace !== '' && !/[\p{Cc}\u2028\u2029]/u.test(namespace)) return namespace;
+  // JSON leaves these as they are.
+  return JSON.stringify(namespace).replace(/[\x7f-\x9f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/**
  * Diagnostics for one namespace's work. The namespace is read as each line
  * is logged, since a strategy learns its own at initialize, and so is
  * `console`, so a test's mock of console.error or console.warn sees the line.
