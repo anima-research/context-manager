@@ -5098,8 +5098,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    * same: its id, level, source level, content, source range and source ids.
    * mergedInto isn't compared, because it is mutable graph state, not
    * authored node identity. With the list this instance holds as `stored`
-   * (readStoredSummaries), memory is compared with itself: never where the
-   * answer decides what is sent.
+   * (readStoredSummaries), memory is compared with itself. Recall variants
+   * built that way are checked against the store only by storedRecallVariants,
+   * and only while nothing has written the list since.
    */
   private persistedCanonicalSummariesById(stored = this.storedSummaries()): Map<string, SummaryEntry> {
     if (!Array.isArray(stored)) return new Map();
