@@ -15,6 +15,15 @@ const DEFAULT_RESEARCH_PREFIXES = ['mcpl:', 'zulip:'];
 const DEFAULT_SUBAGENT_PREFIXES = ['subagent:'];
 const DEFAULT_LESSON_NAMES = ['lessons:create', 'lessons:update'];
 
+// The names agent-framework gives the same tools today. Where the host set no
+// list of its own they decide what a new chunk is summarized as (summaryPhase),
+// but not where chunks end: chunks are cut again on every open, and other cuts
+// would no longer match the summaries a store holds. Cutting by these names
+// waits for #566 (a chunk across a pin or reset head in strict kv-unified).
+const CURRENT_RESEARCH_PREFIXES = ['mcpl--', 'zulip--'];
+const CURRENT_SUBAGENT_PREFIXES = ['subagent--'];
+const CURRENT_LESSON_NAMES = ['lessons--create', 'lessons--update'];
+
 /**
  * Domain-aware compression strategy for knowledge extraction workflows.
  *
@@ -33,6 +42,8 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
   override get plansFromFacts(): boolean { return false; }
 
   private knowledgeConfig: KnowledgeConfig;
+  /** Chunks summaryPhase gave another phase than the one they were cut as. */
+  private readonly rephased = new WeakSet<Chunk>();
 
   constructor(config: KnowledgeOptions = {}) {
     super(config);
@@ -132,7 +143,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         currentTokens,
         existingCompressed
       );
-      chunk.phaseType = currentPhase!;
+      this.setPhase(chunk, currentPhase!);
       this.chunks.push(chunk);
       if (!chunk.compressed) this.compressionQueue.push(chunk.index);
 
@@ -219,7 +230,7 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
         currentTokens,
         existingCompressed
       );
-      chunk.phaseType = currentPhase;
+      this.setPhase(chunk, currentPhase);
       this.chunks.push(chunk);
       if (!chunk.compressed) this.compressionQueue.push(chunk.index);
     }
@@ -401,6 +412,62 @@ export class KnowledgeStrategy extends AutobiographicalStrategy {
     if (toolNames.some(n => subagentPrefixes.some(p => n.startsWith(p)))) return 'subagent';
     if (toolNames.some(n => researchPrefixes.some(p => n.startsWith(p)))) return 'research';
 
+    return 'synthesis';
+  }
+
+  private setPhase(chunk: Chunk, cutAs: PhaseType): void {
+    chunk.phaseType = this.summaryPhase(chunk, cutAs);
+    if (chunk.phaseType !== cutAs) this.rephased.add(chunk);
+  }
+
+  /** Before today's names were read, a chunk was asked for by the phase it was cut as (summaryPhase). */
+  protected override formerRequestChunk(chunk: Chunk): Chunk | undefined {
+    return this.rephased.has(chunk) ? { ...chunk, phaseType: 'synthesis' } : undefined;
+  }
+
+  /**
+   * The phase a chunk is summarized as, given the one it was cut as. One cut
+   * as synthesis and not yet summarized gets another phase if all its tool
+   * work is of that one kind, by today's names too, and it holds no
+   * discussion, which the other phases' prompts could drop: a message without
+   * tool blocks, or text no call in its message follows. The research prompt
+   * asks only for what was learned, so there any text beside a call or result
+   * counts; elsewhere text ahead of a call goes with the call. A result whose
+   * call is in another chunk is work of unknown kind.
+   */
+  private summaryPhase({ messages, compressed }: Chunk, cutAs: PhaseType): PhaseType {
+    if (compressed || cutAs !== 'synthesis') return cutAs;
+    let kind: PhaseType | undefined;
+    let textAheadOfCall = false;
+    const calls = new Set<string>();
+    for (const { content } of messages) {
+      const lastCall = content.map((b) => b.type).lastIndexOf('tool_use');
+      if (lastCall < 0 && !content.some((b) => b.type === 'tool_result')) return cutAs;
+      for (const [i, block] of content.entries()) {
+        if (block.type === 'tool_use') {
+          const called = this.currentKind(block.name);
+          if (kind !== undefined && called !== kind) return cutAs;
+          kind = called;
+          calls.add(block.id);
+        } else if (block.type === 'tool_result') {
+          if (!calls.has(block.toolUseId)) return cutAs;
+        } else if (block.type === 'text' && block.text.trim()) {
+          if (i > lastCall) return cutAs;
+          textAheadOfCall = true;
+        }
+      }
+    }
+    return kind === undefined || (kind === 'research' && textAheadOfCall) ? cutAs : kind;
+  }
+
+  /** A tool's phase by the lists chunks are cut by, then by today's names for each list the host left unset. */
+  private currentKind(name: string): PhaseType {
+    const phase = this.classifyByToolNames([name]);
+    if (phase !== 'synthesis') return phase;
+    const { lessonToolNames, subagentToolPrefixes, researchToolPrefixes } = this.knowledgeConfig;
+    if (!lessonToolNames && CURRENT_LESSON_NAMES.includes(name)) return 'lesson';
+    if (!subagentToolPrefixes && CURRENT_SUBAGENT_PREFIXES.some(p => name.startsWith(p))) return 'subagent';
+    if (!researchToolPrefixes && CURRENT_RESEARCH_PREFIXES.some(p => name.startsWith(p))) return 'research';
     return 'synthesis';
   }
 

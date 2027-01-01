@@ -3542,16 +3542,28 @@ export type PhaseType = 'research' | 'synthesis' | 'lesson' | 'subagent';
 /**
  * Configuration for the Knowledge strategy.
  * Extends AutobiographicalConfig with phase-aware compression settings.
+ *
+ * The tool lists decide where a chunk ends and how it is summarized. While a
+ * list is unset, the names agent-framework gives those tools today (`mcpl--`,
+ * `zulip--`, `subagent--`, `lessons--create`, `lessons--update`) count too, but
+ * only for the prompt and `phaseType` of a new summary that would otherwise be
+ * `synthesis`, and only where all its calls are of one kind, each result
+ * follows its call, and no discussion is among them. For research, separate
+ * discussion or nonblank text beside a call or result keeps `synthesis`; for
+ * the other kinds, text ahead of a call in its message goes with the call.
+ * What a tool result holds is not discussion.
  */
 export interface KnowledgeConfig extends AutobiographicalConfig {
   /** Tool name prefixes that indicate research/retrieval activity.
-   *  Default: ['mcpl:', 'zulip:'] */
+   *  Default: ['mcpl:', 'zulip:'], and for new summaries today's names (above).
+   *  A list set here, even one equal to the default, replaces both. */
   researchToolPrefixes?: string[];
   /** Tool name prefixes that indicate subagent coordination.
-   *  Default: ['subagent:'] */
+   *  Default: ['subagent:'], with today's names as for researchToolPrefixes. */
   subagentToolPrefixes?: string[];
   /** Exact tool names that indicate lesson capture.
-   *  Default: ['lessons:create', 'lessons:update'] */
+   *  Default: ['lessons:create', 'lessons:update'], with today's names as for
+   *  researchToolPrefixes. */
   lessonToolNames?: string[];
 
   /** Max chunk tokens for research phases (default: 2x targetChunkTokens) */
