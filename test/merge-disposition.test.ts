@@ -136,8 +136,10 @@ for (const removed of ['interior', 'endpoint'] as const) {
       assert.equal(parent, undefined);
       assert.equal(strategy.getSummary(second!.id)?.mergedInto, undefined);
       const record = strategy.getMergeQuarantineStatus().records.find((r) => r.sourceIds[0] === first!.id);
-      assert.equal(record?.lastOutcome, 'topology_violation');
+      assert.equal(record?.lastOutcome, 'lineage_unverifiable');
       assert.equal(record?.attempts, 0, 'unplaceable pair refused before a provider attempt');
+      assert.equal(strategy.getCompressionDebt().topologyRefusals, 0);
+      assert.notEqual(strategy.getCompressionDebt().state, 'critical');
     }
   });
 }

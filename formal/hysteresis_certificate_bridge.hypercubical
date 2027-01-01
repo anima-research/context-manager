@@ -1,0 +1,181 @@
+-- formal/hysteresis_certificate_bridge.hypercubical — 0-postulate De Morgan cubical theorems
+-- proving the algebraic and order-theoretic soundness of @animalabs/context-manager's
+-- `HysteresisCertificate` (`kind: 'budget-tangent'` in `src/adaptive/kv-unified-certificate.ts`):
+--   * chem/algebra.hypercubical  (`al-id`, polynomial normal-form decision over Q)
+--   * lib/optimality.hypercubical (`le`, `le-trans`, `plus-assoc`, `symN`, `transN`, `congN`)
+--
+-- Proved identities & theorems (zero postulates):
+--   1. `budget-over-tangent-sos-id` & `budget-under-tangent-sos-id`:
+--      Exact Sum-of-Squares convexity of the piecewise-quadratic budget penalty B(t):
+--      for both over-budget B_over(t) = c*(t - h)^2 and under-budget B_under(t) = c*(l - t)^2,
+--        B(t) - (B(t0) + B'(t0)*(t - t0)) == c * (t - t0)^2 >= 0.
+--   2. `supporting-tangent-lower-bound-id`:
+--      For any cut with fidelity F(c) and tokens T(c), linear minimum L_lin = min_{c'} (F(c') + lam*T(c'))
+--      (with non-negative slack d_lin = (F(c) + lam*T(c)) - L_lin >= 0) and supporting-tangent slack
+--      d_conv = B(T(c)) - (B(t0) + lam*(T(c) - t0)) >= 0:
+--        (F(c) + B(T(c))) - (L_lin + (B(t0) - lam*t0)) == d_lin + d_conv >= 0.
+--   3. `hysteresis-margin-sound-id` & `hysteresis-margin-sound-nat`:
+--      If carriedScore - (lowerBound + rewriteFloor) <= adoptEpsilon, then every cut outside
+--      the carried family (scoring >= lowerBound + rewriteFloor) improves the total objective
+--      by at most adoptEpsilon (`carriedScore - altScore <= adoptEpsilon`).
+--   4. `roundoff-allowance-sound-id`:
+--      Subtracting conservative roundoffAllowance rho >= |delta| from the floating-point
+--      evaluation L_fp = L_exact + delta preserves exact soundness with additive margin
+--      m + g1 + g2 + (rho - delta) >= 0.
+
+import "/Users/hyperfounderm5touch/hyperactivity/chem/algebra.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/optimality.hypercubical"
+
+-- ── 1. Convex Supporting-Tangent Sum-of-Squares Identities for B(t) ──────────
+
+-- Over-budget quadratic branch: B(t) = c * (t - h)^2 with slope lam = 2 * c * (t0 - h).
+-- Exact gap: B(t) - (B(t0) + lam * (t - t0)) == c * (t - t0)^2.
+-- Variables (0..3): c, h, t0, t.
+budget-over-tangent-sos : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+budget-over-tangent-sos A ad mu q vs =
+  (λ g sub sq →
+    let c  = g 0
+        h  = g 1
+        t0 = g 2
+        t  = g 3
+        q2 = q (fn-q 2 1)
+        bt  = mu c (sq (sub t h))
+        bt0 = mu c (sq (sub t0 h))
+        slope = mu q2 (mu c (sub t0 h))
+        tangent = ad bt0 (mu slope (sub t t0))
+        lhs = sub bt tangent
+        rhs = mu c (sq (sub t t0))
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+budget-over-tangent-sos-id : al-id 4 budget-over-tangent-sos ≡ true
+budget-over-tangent-sos-id = λ i → true
+
+-- Under-budget quadratic branch: B(t) = c * (l - t)^2 with slope lam = -2 * c * (l - t0).
+-- Exact gap: B(t) - (B(t0) + lam * (t - t0)) == c * (t - t0)^2.
+-- Variables (0..3): c, l, t0, t.
+budget-under-tangent-sos : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+budget-under-tangent-sos A ad mu q vs =
+  (λ g sub sq →
+    let c  = g 0
+        l  = g 1
+        t0 = g 2
+        t  = g 3
+        q0 = q (fn-q 0 1)
+        q2 = q (fn-q 2 1)
+        bt  = mu c (sq (sub l t))
+        bt0 = mu c (sq (sub l t0))
+        slope = sub q0 (mu q2 (mu c (sub l t0)))
+        tangent = ad bt0 (mu slope (sub t t0))
+        lhs = sub bt tangent
+        rhs = mu c (sq (sub t t0))
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+budget-under-tangent-sos-id : al-id 4 budget-under-tangent-sos ≡ true
+budget-under-tangent-sos-id = λ i → true
+
+-- ── 2. Supporting-Tangent Lower Bound Identity for F(c) + B(T(c)) ────────────
+
+-- Let linMin = min_{c'} (F(c') + lam * T(c')), with dLin = (F(c) + lam*T(c)) - linMin >= 0
+-- and convexity slack dConv = B(T(c)) - (B0 + lam*(T(c) - t0)) >= 0.
+-- Writing F(c) = linMin + dLin - lam*T and B(T(c)) = B0 + lam*(T - t0) + dConv,
+-- the exact excess over `linMin + (B0 - lam*t0)` equals `dLin + dConv`.
+-- Variables (0..6): linMin, dLin, lam, T, B0, t0, dConv.
+supporting-tangent-lower-bound : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+supporting-tangent-lower-bound A ad mu q vs =
+  (λ g sub sq →
+    let linMin = g 0
+        dLin   = g 1
+        slope  = g 2
+        tv     = g 3
+        b0     = g 4
+        t0     = g 5
+        dConv  = g 6
+        fc     = sub (ad linMin dLin) (mu slope tv)
+        bt     = ad (ad b0 (mu slope (sub tv t0))) dConv
+        intercept = sub b0 (mu slope t0)
+        bound  = ad linMin intercept
+        lhs    = sub (ad fc bt) bound
+        rhs    = ad dLin dConv
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+supporting-tangent-lower-bound-id : al-id 7 supporting-tangent-lower-bound ≡ true
+supporting-tangent-lower-bound-id = λ i → true
+
+-- ── 3. Exact Hysteresis Margin Soundness (Algebraic + Constructive Nat) ──────
+
+-- Let carriedScore = lowerBound + rewriteFloor + eps - margin  (margin >= 0),
+-- and competing cut score altScore = (lowerBound + g1) + (rewriteFloor + g2)  (g1, g2 >= 0).
+-- Then eps - (carriedScore - altScore) == margin + g1 + g2 >= 0, proving no cut
+-- outside the carried family improves total score by more than adoptEpsilon (`eps`).
+-- Variables (0..5): lb, rf, eps, margin, g1, g2.
+hysteresis-margin-sound : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+hysteresis-margin-sound A ad mu q vs =
+  (λ g sub sq →
+    let lb     = g 0
+        rf     = g 1
+        eps    = g 2
+        margin = g 3
+        g1     = g 4
+        g2     = g 5
+        carried = sub (ad (ad lb rf) eps) margin
+        alt     = ad (ad lb g1) (ad rf g2)
+        improv  = sub carried alt
+        lhs     = sub eps improv
+        rhs     = ad margin (ad g1 g2)
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+hysteresis-margin-sound-id : al-id 6 hysteresis-margin-sound ≡ true
+hysteresis-margin-sound-id = λ i → true
+
+-- Constructive Nat order soundness (bridging `lib/optimality.hypercubical`'s `le` / `le-trans`):
+-- if `lowerBound + rewriteFloor <= altScore` and `carriedScore <= (lowerBound + rewriteFloor) + adoptEpsilon`,
+-- then `carriedScore <= altScore + adoptEpsilon` (no outside cut beats carried by > adoptEpsilon).
+le-plus-right : {a b : Nat} → (e : Nat) → le a b → le (plus a e) (plus b e)
+le-plus-right {a} {b} e p =
+  (fst p ,
+   transN (symN (plus-assoc (fst p) a e))
+          (congN (λ x → plus x e) (snd p)))
+
+hysteresis-margin-sound-nat : (lb rf alt carried eps : Nat) →
+  le (plus lb rf) alt →
+  le carried (plus (plus lb rf) eps) →
+  le carried (plus alt eps)
+hysteresis-margin-sound-nat lb rf alt carried eps altGe certHolds =
+  le-trans certHolds (le-plus-right eps altGe)
+
+-- ── 4. Roundoff Allowance Additive Error Bound Identity ──────────────────────
+
+-- In `certifyCarriedLayout`, floating-point evaluation produces `L_fp = L_exact + delta`
+-- with conservative guard `rho = roundoffAllowance >= |delta|`, and the certificate uses
+-- `bound = L_fp - rho`.
+-- For `carriedScore = (L_fp - rho + rf) + eps - margin` and any outside cut
+-- `altScore = (L_exact + g1) + (rf + g2)`:
+--   1. `L_exact - (L_fp - rho) == rho - delta >= 0` (the guarded bound never overestimates),
+--   2. `eps - (carriedScore - altScore) == margin + g1 + g2 + (rho - delta) >= 0`.
+-- Variables (0..7): lExact, delta, rho, rf, eps, margin, g1, g2.
+roundoff-allowance-sound : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+roundoff-allowance-sound A ad mu q vs =
+  (λ g sub sq →
+    let lExact = g 0
+        delta  = g 1
+        rho    = g 2
+        rf     = g 3
+        eps    = g 4
+        margin = g 5
+        g1     = g 6
+        g2     = g 7
+        lFp     = ad lExact delta
+        bound   = sub lFp rho
+        carried = sub (ad (ad bound rf) eps) margin
+        alt     = ad (ad lExact g1) (ad rf g2)
+        lhs     = sub eps (sub carried alt)
+        rhs     = ad margin (ad g1 (ad g2 (sub rho delta)))
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+roundoff-allowance-sound-id : al-id 8 roundoff-allowance-sound ≡ true
+roundoff-allowance-sound-id = λ i → true
